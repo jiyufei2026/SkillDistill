@@ -1,0 +1,72 @@
+"""
+Local LLM Adapter for PDF2Skills.
+
+Drop-in replacement for coze_coding_dev_sdk.LLMClient,
+backed by any OpenAI-compatible API (DeepSeek, OpenAI, Ollama, etc.)
+"""
+
+import os
+from typing import Any, List, Optional
+
+from langchain_core.messages import BaseMessage
+from langchain_openai import ChatOpenAI
+
+
+class LocalLLMClient:
+    """
+    Mimics the coze_coding_dev_sdk.LLMClient interface,
+    backed by langchain-openai.ChatOpenAI.
+    """
+
+    def __init__(self, ctx: Optional[Any] = None, **kwargs):
+        """
+        Initialize the local LLM client.
+
+        Args:
+            ctx: Ignored (kept for API compatibility with Coze LLMClient)
+        """
+        api_key = os.getenv("DEEPSEEK_API_KEY")
+        base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+        model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+
+        if not api_key:
+            raise ValueError("DEEPSEEK_API_KEY is not set")
+
+        self.client = ChatOpenAI(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            temperature=0.3,
+            max_tokens=3000,
+        )
+        self.model_name = model
+
+    def invoke(
+        self,
+        messages: List[BaseMessage],
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_completion_tokens: Optional[int] = None,
+        **kwargs
+    ) -> Any:
+        """
+        Invoke the LLM with messages.
+
+        Args:
+            messages: List of LangChain messages (SystemMessage, HumanMessage, etc.)
+            model: Ignored (uses the model configured at init)
+            temperature: Optional override for temperature
+            max_completion_tokens: Optional override for max tokens
+
+        Returns:
+            Response object with .content attribute (same shape as Coze LLMClient)
+        """
+        # Build kwargs for ChatOpenAI, only pass overrides
+        invoke_kwargs = {}
+        if temperature is not None:
+            invoke_kwargs["temperature"] = temperature
+        if max_completion_tokens is not None:
+            invoke_kwargs["max_tokens"] = max_completion_tokens
+
+        response = self.client.invoke(messages, **invoke_kwargs)
+        return response

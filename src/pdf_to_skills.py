@@ -29,6 +29,15 @@ import pdfplumber
 
 # LLM integration
 from coze_coding_dev_sdk import LLMClient
+
+
+def _get_llm_client(ctx):
+    """Get LLM client - either Coze or local (DeepSeek etc.)."""
+    import os
+    if os.getenv("USE_LOCAL_LLM", "false").lower() == "true":
+        from llm.local_llm import LocalLLMClient
+        return LocalLLMClient(ctx=ctx)
+    return LLMClient(ctx=ctx)
 from coze_coding_utils.runtime_ctx.context import Context
 from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -1170,7 +1179,7 @@ class PDF2SkillsPipeline:
             space_id=os.getenv('COZE_PROJECT_SPACE_ID', ''),
             project_id=os.getenv('COZE_PROJECT_ID', '')
         )
-        self.llm_client = LLMClient(ctx=ctx)
+        self.llm_client = _get_llm_client(ctx)
 
     def run(self) -> Dict:
         """

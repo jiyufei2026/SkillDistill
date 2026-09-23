@@ -40,6 +40,19 @@ from coze_coding_dev_sdk import LLMClient
 from coze_coding_utils.runtime_ctx.context import Context
 from langchain_core.messages import SystemMessage, HumanMessage
 
+
+def _use_local_llm() -> bool:
+    """Check if we should use local LLM instead of Coze."""
+    return os.getenv("USE_LOCAL_LLM", "false").lower() == "true"
+
+
+def _get_llm_client(ctx):
+    """Get LLM client - either Coze or local (DeepSeek etc.)."""
+    if _use_local_llm():
+        from llm.local_llm import LocalLLMClient
+        return LocalLLMClient(ctx=ctx)
+    return LLMClient(ctx=ctx)
+
 # PDF to Skills pipeline
 from pdf_to_skills import PDF2SkillsPipeline
 
@@ -320,7 +333,7 @@ def generate_skill_content_with_llm(chapter, language):
             space_id=os.getenv('COZE_PROJECT_SPACE_ID', ''),
             project_id=os.getenv('COZE_PROJECT_ID', '')
         )
-        client = LLMClient(ctx=ctx)
+        client = _get_llm_client(ctx)
 
         safe_log(f"[LLM] Client initialized successfully")
         
