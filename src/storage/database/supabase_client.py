@@ -7,6 +7,11 @@ from supabase import create_client, Client, ClientOptions
 _env_loaded = False
 
 
+def _use_local_db() -> bool:
+    """Check if we should use local SQLite instead of Supabase."""
+    return os.getenv("USE_LOCAL_DB", "false").lower() == "true"
+
+
 def _load_env() -> None:
     global _env_loaded
 
@@ -60,6 +65,11 @@ def get_supabase_client(token: Optional[str] = None, use_service_role: bool = Fa
         use_service_role: If True, use service_role key to bypass RLS.
                          Only use this for backend operations that need full DB access.
     """
+    # Local mode: return SQLite-backed client instead of real Supabase
+    if _use_local_db():
+        from storage.database.local_db import LocalSupabaseClient
+        return LocalSupabaseClient(token=token, use_service_role=use_service_role)
+
     url, anon_key = get_supabase_credentials()
 
     http_client = httpx.Client(

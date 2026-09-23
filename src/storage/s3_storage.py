@@ -13,10 +13,23 @@ Storage structure in S3 bucket:
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Optional
 
 from coze_coding_dev_sdk.s3 import S3SyncStorage
+
+
+def _use_local_storage() -> bool:
+    """Check if we should use local filesystem instead of S3."""
+    return os.getenv("USE_LOCAL_STORAGE", "false").lower() == "true"
+
+
+def _local_storage_root() -> Path:
+    """Get the local storage root directory."""
+    root = Path(os.getenv("LOCAL_DATA_DIR", "data")) / "storage"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
 
 
 def safe_log(msg: str) -> None:
@@ -69,6 +82,35 @@ def upload_job_outputs(user_id: str, job_id: str, output_dir: Path) -> dict:
                 'index_key': 'skills/xxx/yyy/index_a_b.md' (optional)
             }
     """
+    # Local mode: copy files to local storage directory
+    if _use_local_storage():
+        local_root = _local_storage_root()
+        keys = {}
+
+        zip_path = output_dir / "skills_output.zip"
+        if zip_path.exists():
+            dest = local_root / f"skills/{user_id}/{job_id}/output.zip"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(zip_path, dest)
+            keys["zip_key"] = f"skills/{user_id}/{job_id}/output.zip"
+
+        metadata_path = output_dir / "metadata.json"
+        if metadata_path.exists():
+            dest = local_root / f"skills/{user_id}/{job_id}/metadata.json"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(metadata_path, dest)
+            keys["metadata_key"] = f"skills/{user_id}/{job_id}/metadata.json"
+
+        index_path = output_dir / "index.md"
+        if index_path.exists():
+            dest = local_root / f"skills/{user_id}/{job_id}/index.md"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(index_path, dest)
+            keys["index_key"] = f"skills/{user_id}/{job_id}/index.md"
+
+        safe_log(f"[LocalStorage] Job {job_id}: copied {len(keys)} files to local storage")
+        return keys
+
     storage = get_s3_storage()
     keys = {}
 
@@ -126,11 +168,22 @@ def upload_original_file(user_id: str, job_id: str, file_path: Path) -> Optional
     Returns:
         S3 key of the uploaded file, or None if upload failed
     """
-    storage = get_s3_storage()
-
     if not file_path.exists():
-        safe_log(f"[S3Storage] Original file not found: {file_path}")
+        safe_log(f"[Storage] Original file not found: {file_path}")
         return None
+
+    # Local mode: copy to local storage
+    if _use_local_storage():
+        local_root = _local_storage_root()
+        filename = file_path.name
+        dest = local_root / f"uploads/{user_id}/{job_id}/{filename}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(file_path, dest)
+        key = f"uploads/{user_id}/{job_id}/{filename}"
+        safe_log(f"[LocalStorage] Copied original file: {key}")
+        return key
+
+    storage = get_s3_storage()
 
     filename = file_path.name
     # Determine content type
@@ -163,6 +216,36 @@ def generate_download_url(s3_key: str, expire_time: int = 86400) -> Optional[str
     Returns:
         Presigned URL string, or None if generation failed
     """
+    # Local mode: return a Flask route URL
+    if _use_local_storage():
+        try:
+            from flask import send_file
+            from app import app
+
+            # Register a local download route if not already registered
+            route_key = f"local_download_{hash(s3_key) % 100000}"
+            if route_key not in [r.endpoint for r in app.url_map.iter_rules()]:
+                local_root = _local_storage_root()
+                file_path = local_root / s3_key
+
+                def _local_download(path=file_path):
+                    if not path.exists():
+                        return "File not found", 404
+                    return send_file(str(path), as_attachment=True)
+
+                app.add_url_rule(
+                    f"/api/local-download/{s3_key.replace('/', '_')}",
+                    endpoint=route_key,
+                    view_func=_local_download,
+                )
+
+            url = f"/api/local-download/{s3_key.replace('/', '_')}"
+            safe_log(f"[LocalStorage] Generated local download URL: {url}")
+            return url
+        except Exception as e:
+            safe_log(f"[LocalStorage] Failed to generate local download URL: {e}")
+            return None
+
     try:
         storage = get_s3_storage()
         url = storage.generate_presigned_url(key=s3_key, expire_time=expire_time)
@@ -183,6 +266,21 @@ def delete_job_files(s3_keys: list[str]) -> int:
     Returns:
         Number of successfully deleted files
     """
+    # Local mode: delete from local filesystem
+    if _use_local_storage():
+        local_root = _local_storage_root()
+        deleted = 0
+        for key in s3_keys:
+            try:
+                path = local_root / key
+                if path.exists():
+                    path.unlink()
+                    deleted += 1
+                    safe_log(f"[LocalStorage] Deleted: {key}")
+            except Exception as e:
+                safe_log(f"[LocalStorage] Failed to delete {key}: {e}")
+        return deleted
+
     storage = get_s3_storage()
     deleted = 0
     for key in s3_keys:
@@ -205,6 +303,19 @@ def read_metadata_from_s3(s3_key: str) -> Optional[dict]:
     Returns:
         Parsed metadata dict, or None if read failed
     """
+    # Local mode: read from local filesystem
+    if _use_local_storage():
+        try:
+            local_root = _local_storage_root()
+            path = local_root / s3_key
+            if not path.exists():
+                return None
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            safe_log(f"[LocalStorage] Failed to read metadata from local: {e}")
+            return None
+
     try:
         storage = get_s3_storage()
         data = storage.read_file(file_key=s3_key)
