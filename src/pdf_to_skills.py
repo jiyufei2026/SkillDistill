@@ -1192,6 +1192,177 @@ Now convert the provided content into a standard Skill format. Output ONLY the J
         )
 
 
+
+# ============================================================================
+# Book Skill Builder (Layered Output)
+# ============================================================================
+
+class BookSkillBuilder:
+    """Build a layered book-level skill structure (Book-to-Skill style)."""
+
+    def __init__(self, llm_client, book_title: str, language: str = "zh"):
+        self.client = llm_client
+        self.book_title = book_title
+        self.language = language
+
+    def build(self, skills: List[Skill], chapter_groups: List[List[Chapter]]) -> Dict:
+        """
+        Build layered output structure from generated skills.
+
+        Returns:
+            Dict with all file paths and contents
+        """
+        files = {}
+
+        # 1. Core SKILL.md (index + overview)
+        files['SKILL.md'] = self._build_core_skill_md(skills)
+
+        # 2. Chapters (one file per skill/chapter group)
+        chapters_dir = {}
+        for i, skill in enumerate(skills):
+            chapter_name = f"{i+1:02d}-{skill.skill_id}.md"
+            chapters_dir[chapter_name] = skill.to_markdown()
+        files['chapters'] = chapters_dir
+
+        # 3. Glossary
+        files['glossary.md'] = self._build_glossary(skills)
+
+        # 4. Patterns
+        files['patterns.md'] = self._build_patterns(skills)
+
+        # 5. Cheatsheet
+        files['cheatsheet.md'] = self._build_cheatsheet(skills)
+
+        return files
+
+    def _build_core_skill_md(self, skills: List[Skill]) -> str:
+        """Build the core SKILL.md (index + overview)."""
+        lines = [
+            "---",
+            f"name: {self.book_title}",
+            f"description: Use this skill when working with topics from {self.book_title}. Covers core frameworks, decision rules, and mental models from the book.",
+            "---",
+            "",
+            f"# {self.book_title}",
+            "",
+            f'This skill is derived from the book "{self.book_title}". It contains the core frameworks, decision rules, and mental models extracted from the text.', 
+            "",
+            "## When to Use",
+            "- When you need to apply concepts from this book to a real situation",
+            "- When you're making decisions in this domain and need a framework",
+            "- When you want to reference the core principles from the book",
+            "",
+            "## Core Frameworks Index",
+        ]
+
+        for i, skill in enumerate(skills):
+            lines.append(f"{i+1}. **{skill.name}** — [details](chapters/{i+1:02d}-{skill.skill_id}.md)")
+            lines.append(f"   {skill.description[:120]}...")
+            lines.append("")
+
+        lines.extend([
+            "## Quick Decision Guide",
+            "",
+            "| If you're... | See |",
+            "|--------------|-----|",
+        ])
+
+        for i, skill in enumerate(skills):
+            scenario = skill.use_when[0] if skill.use_when else "Various scenarios"
+            lines.append(f"| {scenario[:60]} | [Chapter {i+1}](chapters/{i+1:02d}-{skill.skill_id}.md) |")
+
+        lines.extend([
+            "",
+            "## Additional Resources",
+            "- [Glossary](glossary.md) — Key terms and definitions",
+            "- [Patterns](patterns.md) — Common patterns and techniques",
+            "- [Cheatsheet](cheatsheet.md) — One-page quick reference",
+            "",
+            "---",
+            f"*Generated from {self.book_title}*",
+        ])
+
+        return "\n".join(lines)
+
+    def _build_glossary(self, skills: List[Skill]) -> str:
+        """Build glossary.md from all skills."""
+        lines = [
+            f"# Glossary — {self.book_title}",
+            "",
+            "Key terms and concepts from the book.",
+            "",
+        ]
+
+        # Extract terms from mental models and frameworks
+        terms = []
+        for skill in skills:
+            for model in skill.mental_models:
+                # Extract the name part (before the colon)
+                if ":" in model:
+                    name = model.split(":", 1)[0].strip()
+                    desc = model.split(":", 1)[1].strip()
+                    terms.append((name, desc))
+
+        for name, desc in terms:
+            lines.append(f"## {name}")
+            lines.append(f"{desc}")
+            lines.append("")
+
+        return "\n".join(lines) if terms else f"# Glossary — {self.book_title}\n\n(No glossary entries extracted.)"
+
+    def _build_patterns(self, skills: List[Skill]) -> str:
+        """Build patterns.md from all skills."""
+        lines = [
+            f"# Patterns & Techniques — {self.book_title}",
+            "",
+            "Common patterns, techniques, and best practices from the book.",
+            "",
+        ]
+
+        for skill in skills:
+            lines.append(f"## {skill.name}")
+            lines.append("")
+            for fw in skill.frameworks:
+                lines.append(f"- {fw}")
+            lines.append("")
+
+        return "\n".join(lines)
+
+    def _build_cheatsheet(self, skills: List[Skill]) -> str:
+        """Build cheatsheet.md (one-page quick reference)."""
+        lines = [
+            f"# Cheatsheet — {self.book_title}",
+            "",
+            "Quick reference: core rules at a glance.",
+            "",
+            "## Decision Rules",
+        ]
+
+        for skill in skills:
+            for rule in skill.decision_rules:
+                lines.append(f"- {rule}")
+
+        lines.extend([
+            "",
+            "## Common Pitfalls to Avoid",
+        ])
+
+        for skill in skills:
+            for pitfall in skill.common_pitfalls:
+                lines.append(f"- {pitfall}")
+
+        lines.extend([
+            "",
+            "## Mental Models",
+        ])
+
+        for skill in skills:
+            for model in skill.mental_models:
+                lines.append(f"- {model}")
+
+        return "\n".join(lines)
+
+
 # ============================================================================
 # Pipeline Orchestrator
 # ============================================================================
@@ -1322,7 +1493,17 @@ class PDF2SkillsPipeline:
 
     def save_results(self, results: Dict) -> Path:
         """
-        Save generated skills to standard directory structure.
+        Save generated skills to layered book-level directory structure.
+
+        Structure:
+            output/
+            ├── SKILL.md           # Core index + overview
+            ├── chapters/          # Per-skill detail files
+            │   ├── 01-xxx.md
+            │   └── 02-yyy.md
+            ├── glossary.md        # Key terms
+            ├── patterns.md        # Frameworks & techniques
+            └── cheatsheet.md      # One-page quick reference
 
         Args:
             results: Results from run()
@@ -1330,28 +1511,43 @@ class PDF2SkillsPipeline:
         Returns:
             Path to output directory
         """
-        safe_log(f"\n[Save] Saving skills to {self.output_dir}...")
-        safe_log(f"[Save] Skills in results: {len(results.get('skills', []))}")
+        safe_log(f"\n[Save] Saving layered skill structure to {self.output_dir}...")
+        skills_to_save = results.get('skills', [])
+        safe_log(f"[Save] Skills to save: {len(skills_to_save)}")
 
         # Create output directory
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save each skill
-        skills_to_save = results.get('skills', [])
-        for idx, skill in enumerate(skills_to_save):
-            skill_dir = self.output_dir / skill.skill_id
-            skill_dir.mkdir(exist_ok=True)
+        # Build layered structure
+        builder = BookSkillBuilder(
+            llm_client=self.llm_client,
+            book_title=self.pdf_path.stem.replace('-', ' ').title(),
+            language=self.language
+        )
+        layered = builder.build(skills_to_save, results.get('stages', {}).get('groups', []))
 
-            # Save SKILL.md
-            skill_path = skill_dir / "SKILL.md"
-            skill_path.write_text(skill.to_markdown(), encoding='utf-8')
-            if idx < 5 or idx >= len(skills_to_save) - 2:  # Show first 5 and last 2
-                safe_log(f"  Saved: {skill.skill_id}/SKILL.md")
+        # Save core SKILL.md
+        (self.output_dir / "SKILL.md").write_text(layered['SKILL.md'], encoding='utf-8')
+        safe_log("  Saved: SKILL.md (core index)")
 
-        safe_log(f"[Save] Total skills saved: {len(skills_to_save)}")
+        # Save chapters
+        chapters_dir = self.output_dir / "chapters"
+        chapters_dir.mkdir(exist_ok=True)
+        for fname, content in layered['chapters'].items():
+            (chapters_dir / fname).write_text(content, encoding='utf-8')
+        safe_log(f"  Saved: chapters/ ({len(layered['chapters'])} files)")
 
-        # Generate index.md
-        self._generate_index(results)
+        # Save glossary
+        (self.output_dir / "glossary.md").write_text(layered['glossary.md'], encoding='utf-8')
+        safe_log("  Saved: glossary.md")
+
+        # Save patterns
+        (self.output_dir / "patterns.md").write_text(layered['patterns.md'], encoding='utf-8')
+        safe_log("  Saved: patterns.md")
+
+        # Save cheatsheet
+        (self.output_dir / "cheatsheet.md").write_text(layered['cheatsheet.md'], encoding='utf-8')
+        safe_log("  Saved: cheatsheet.md")
 
         # Save metadata
         self._save_metadata(results)
