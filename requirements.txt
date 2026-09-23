@@ -3,6 +3,7 @@
 # Web Framework
 Flask==3.0.0
 Werkzeug==3.0.1
+python-dotenv>=1.0.0
 
 # PDF Processing
 pdfplumber==0.10.3
