@@ -1,0 +1,700 @@
+# PDF2Skills (沥金) API 接口文档
+
+> Base URL: `http://{host}:5000`
+> 所有请求/响应均使用 JSON 格式，编码 UTF-8。
+
+---
+
+## 目录
+
+1. [认证接口](#1-认证接口)
+   - [发送验证码](#11-发送验证码)
+   - [验证码登录/注册](#12-验证码登录注册)
+   - [退出登录](#13-退出登录)
+2. [用户接口](#2-用户接口)
+   - [获取用户状态](#21-获取用户状态)
+   - [获取用户技能列表](#22-获取用户技能列表)
+3. [文件处理接口](#3-文件处理接口)
+   - [上传文件](#31-上传文件)
+   - [查询任务进度](#32-查询任务进度)
+   - [停止任务](#33-停止任务)
+   - [删除任务](#34-删除任务)
+4. [结果获取接口](#4-结果获取接口)
+   - [下载 Skills ZIP](#41-下载-skills-zip)
+   - [获取任务元数据](#42-获取任务元数据)
+   - [获取技能文件内容](#43-获取技能文件内容)
+   - [获取精选技能](#44-获取精选技能)
+5. [通用说明](#5-通用说明)
+   - [认证方式](#51-认证方式)
+   - [错误码](#52-错误码)
+   - [管理员账号](#53-管理员账号)
+   - [开发模式](#54-开发模式)
+
+---
+
+## 1. 认证接口
+
+### 1.1 发送验证码
+
+向手机号发送短信验证码。开发模式下直接返回固定验证码。
+
+**请求**
+
+```
+POST /api/auth/send-code
+Content-Type: application/json
+```
+
+```json
+{
+  "phone": "13800138000"
+}
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| phone | string | 是 | 手机号，11 位中国大陆号码（自动补 +86 前缀） |
+
+**响应 — 成功**
+
+```json
+{
+  "success": true,
+  "message": "Verification code sent via Aliyun SMS",
+  "expires_in": 300,
+  "dev_mode": false
+}
+```
+
+**响应 — 开发模式**
+
+```json
+{
+  "success": true,
+  "message": "Verification code sent (Dev Mode)",
+  "dev_code": "123456",
+  "dev_mode": true
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| dev_code | string | 仅开发模式返回，固定验证码 `123456` |
+| expires_in | number | 验证码有效期（秒），仅生产模式返回 |
+
+**错误响应**
+
+| HTTP 状态码 | 场景 | 示例 |
+|-------------|------|------|
+| 400 | 手机号为空 | `{"error": "Phone number is required"}` |
+| 400 | 手机号格式无效 | `{"error": "Please enter a valid 11-digit mobile number"}` |
+| 500 | 短信服务未配置 | `{"error": "Aliyun SMS service not configured"}` |
+| 500 | 短信发送失败 | `{"error": "SMS sending failed"}` |
+
+---
+
+### 1.2 验证码登录/注册
+
+验证短信验证码，登录或自动注册用户。新用户默认 10 个免费任务。
+
+**请求**
+
+```
+POST /api/auth/verify-code
+Content-Type: application/json
+```
+
+```json
+{
+  "phone": "13800138000",
+  "token": "123456"
+}
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| phone | string | 是 | 手机号（同发送验证码格式） |
+| token | string | 是 | 短信验证码（开发模式固定 `123456`） |
+
+**响应 — 成功**
+
+```json
+{
+  "success": true,
+  "token": "dev_token_dev_user_+86_13800138000",
+  "user": {
+    "id": "dev_user_+86_13800138000",
+    "phone": "+8613800138000",
+    "remaining_tasks": 10,
+    "total_tasks_used": 0
+  },
+  "dev_mode": true
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| token | string | 认证令牌，后续请求通过 `Authorization: Bearer <token>` 携带 |
+| user.id | string | 用户唯一 ID |
+| user.phone | string | 手机号（含国际区号） |
+| user.remaining_tasks | number | 剩余任务数。管理员返回 `-1`（表示无限） |
+| user.total_tasks_used | number | 已使用任务数 |
+
+**错误响应**
+
+| HTTP 状态码 | code 字段 | 场景 |
+|-------------|-----------|------|
+| 400 | — | 手机号或验证码为空 |
+| 401 | `INVALID_TOKEN` | 开发模式下验证码错误 |
+| 404 | `NOT_FOUND` | 该手机号未发送过验证码 |
+| 401 | `EXPIRED` | 验证码已过期 |
+| 401 | `TOO_MANY_ATTEMPTS` | 验证码尝试次数过多（≥3次） |
+| 401 | `INVALID_CODE` | 验证码错误（含 `attempts_left` 字段） |
+| 500 | `SERVER_ERROR` | 服务器内部错误 |
+
+---
+
+### 1.3 退出登录
+
+使当前 token 失效。
+
+**请求**
+
+```
+POST /api/auth/logout
+Authorization: Bearer <token>
+```
+
+**响应 — 成功**
+
+```json
+{
+  "success": true,
+  "message": "Logged out successfully"
+}
+```
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 400 | 未提供 token |
+
+---
+
+## 2. 用户接口
+
+### 2.1 获取用户状态
+
+查询当前用户的配额和使用情况。
+
+**请求**
+
+```
+GET /api/user/status
+Authorization: Bearer <token>
+```
+
+**响应 — 成功**
+
+```json
+{
+  "success": true,
+  "user": {
+    "id": "dev_user_+86_13800138000",
+    "phone": "+8613800138000",
+    "remaining_tasks": 9,
+    "total_tasks_used": 1
+  }
+}
+```
+
+> `remaining_tasks` 为 `-1` 表示管理员账号，配额无限。
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 400 | 未提供 token |
+| 401 | token 无效或已过期 |
+
+---
+
+### 2.2 获取用户技能列表
+
+获取用户所有已处理和正在处理的任务/技能列表。
+
+**请求**
+
+```
+GET /api/user/skills
+Authorization: Bearer <token>
+```
+
+**响应 — 成功**
+
+```json
+{
+  "success": true,
+  "skills": [
+    {
+      "id": 1,
+      "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "user_id": "dev_user_+86_13800138000",
+      "pdf_name": "test.pdf",
+      "skills_count": 8,
+      "status": "completed",
+      "skills_data": "{\"skills\": [...]}",
+      "zip_storage_key": "users/xxx/jobs/xxx/output.zip",
+      "metadata_storage_key": "users/xxx/jobs/xxx/metadata.json",
+      "original_file_storage_key": "users/xxx/jobs/xxx/original.pdf",
+      "created_at": "2024-01-01T00:00:00Z"
+    },
+    {
+      "job_id": "b2c3d4e5-f6a7-8901-bcde-f12345678901",
+      "pdf_name": "processing.pdf",
+      "skills_count": 0,
+      "status": "processing",
+      "progress": 45,
+      "current_step": "Generating skill 3/8...",
+      "created_at": "2024-01-02T00:00:00Z"
+    }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| skills[].id | number | 数据库记录 ID（仅已入库的记录有） |
+| skills[].job_id | string | 任务唯一 ID |
+| skills[].pdf_name | string | 原始文件名 |
+| skills[].skills_count | number | 生成的技能数量 |
+| skills[].status | string | 任务状态：`completed` / `processing` / `failed` / `stopped` |
+| skills[].skills_data | string | JSON 字符串，包含技能详情（name/description 等） |
+| skills[].progress | number | 处理进度百分比（仅 processing 状态） |
+| skills[].current_step | string | 当前处理步骤描述（仅 processing 状态） |
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 400 | 未提供 token |
+| 401 | token 无效 |
+
+---
+
+## 3. 文件处理接口
+
+### 3.1 上传文件
+
+上传 PDF/EPUB 文件，自动开始后台处理。每次上传消耗 1 个任务配额（管理员不受限）。
+
+**请求**
+
+```
+POST /api/upload
+Authorization: Bearer <token>
+Content-Type: multipart/form-data
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| file | File | 是 | PDF 或 EPUB 文件，最大 100MB |
+| language | string | 否 | 输出语言，默认 `en`。可选 `en` / `ch` |
+
+**响应 — 成功**
+
+```json
+{
+  "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "status": "queued",
+  "message": "File uploaded successfully. Processing started.",
+  "remaining_tasks": 9
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| job_id | string | 任务 ID，用于后续查询进度、下载结果 |
+| status | string | 初始状态为 `queued` |
+| remaining_tasks | number | 剩余任务数。`-1` 表示管理员无限配额 |
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 401 | 未认证（token 缺失或无效） |
+| 403 | 配额已用完 |
+| 400 | 未提供文件 / 文件格式不支持 |
+| 500 | 服务器错误 |
+
+**典型调用流程**
+
+```
+1. POST /api/upload        → 获得 job_id
+2. GET  /api/status/<id>   → 轮询进度（建议间隔 3-5 秒）
+3. GET  /download/<id>     → 完成后下载 ZIP
+```
+
+---
+
+### 3.2 查询任务进度
+
+查询任务处理状态和进度。支持服务重启后的任务恢复。
+
+**请求**
+
+```
+GET /api/status/<job_id>
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| job_id | string | 是 | 路径参数，上传时返回的任务 ID |
+
+**响应 — 处理中**
+
+```json
+{
+  "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "status": "processing",
+  "progress": 50,
+  "current_step": "Analyzing semantic density...",
+  "filename": "test.pdf"
+}
+```
+
+**响应 — 已完成**
+
+```json
+{
+  "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "status": "completed",
+  "progress": 100,
+  "current_step": "Completed",
+  "filename": "test.pdf",
+  "download_url": "/download/a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+}
+```
+
+**响应 — 失败**
+
+```json
+{
+  "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "status": "failed",
+  "progress": 30,
+  "current_step": "Failed",
+  "filename": "test.pdf",
+  "error": "Error details here"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| status | string | `queued` / `processing` / `completed` / `failed` / `stopped` |
+| progress | number | 进度百分比 0-100 |
+| current_step | string | 当前步骤文字描述 |
+| download_url | string | 仅 completed 状态返回，下载路径 |
+| error | string | 仅 failed 状态返回，错误信息 |
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 404 | 任务不存在 |
+
+**进度阶段参考**
+
+| progress | 阶段 | current_step 示例 |
+|----------|------|-------------------|
+| 0-20 | 文本提取 | `Extracting text from PDF...` |
+| 20-50 | 语义密度分析 | `Analyzing semantic density...` |
+| 50-70 | 知识融合 | `Fusing knowledge...` |
+| 70-90 | 技能生成 | `Generating skill 3/8...` |
+| 90-100 | 保存结果 | `Saving results...` |
+
+---
+
+### 3.3 停止任务
+
+停止正在处理的任务。仅 `queued` 和 `processing` 状态的任务可以停止。
+
+**请求**
+
+```
+POST /api/stop/<job_id>
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| job_id | string | 是 | 路径参数，任务 ID |
+
+**响应 — 成功**
+
+```json
+{
+  "success": true,
+  "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+}
+```
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 404 | 任务不存在 |
+| 400 | 任务状态不允许停止（已完成/已停止等） |
+
+---
+
+### 3.4 删除任务
+
+删除任务及其所有关联文件（本地文件、S3 对象存储、数据库记录）。
+如果任务正在处理中，会先自动停止。
+
+**请求**
+
+```
+DELETE /api/delete/<job_id>
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| job_id | string | 是 | 路径参数，任务 ID |
+
+**响应 — 成功**
+
+```json
+{
+  "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "message": "Job deleted successfully"
+}
+```
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 404 | 任务不存在且无残留文件 |
+
+---
+
+## 4. 结果获取接口
+
+### 4.1 下载 Skills ZIP
+
+下载任务生成的 Skills ZIP 包。优先返回 S3 签名 URL，回退到本地文件直接下载。
+
+**请求**
+
+```
+GET /download/<job_id>
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| job_id | string | 是 | 路径参数，任务 ID |
+
+**响应 — S3 签名 URL 模式**
+
+```json
+{
+  "download_url": "https://s3.xxx.com/...?X-Amz-Expires=3600&...",
+  "filename": "test_skills.zip"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| download_url | string | S3 预签名下载链接，有效期 1 小时 |
+| filename | string | 建议保存的文件名 |
+
+> **注意**：获得签名 URL 后需自行发起 GET 请求下载文件内容，该 URL 可直接在浏览器打开。
+
+**响应 — 本地文件模式**
+
+```
+Content-Type: application/zip
+Content-Disposition: attachment; filename="test_skills.zip"
+```
+
+直接返回 ZIP 文件二进制流。
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 404 | 任务不存在 / 输出文件不存在 |
+| 400 | 任务未完成 |
+
+---
+
+### 4.2 获取任务元数据
+
+获取已完成任务的元数据（技能总数、来源文件等）。
+
+**请求**
+
+```
+GET /api/metadata/<job_id>
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| job_id | string | 是 | 路径参数，任务 ID |
+
+**响应 — 成功**
+
+```json
+{
+  "source": "test.pdf",
+  "total_skills": 8,
+  "generated_at": "2024-01-01T12:00:00",
+  "language": "en"
+}
+```
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 404 | 任务不存在 / 元数据文件不存在 |
+| 400 | 任务未完成 |
+
+---
+
+### 4.3 获取技能文件内容
+
+读取指定任务下某个技能目录的 SKILL.md 内容。
+
+**请求**
+
+```
+GET /api/skill/<job_id>/<skill_file>
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| job_id | string | 是 | 路径参数，任务 ID |
+| skill_file | string | 是 | 路径参数，技能目录名（如 `skill-name`），自动读取其中的 `SKILL.md` |
+
+**响应 — 成功**
+
+```
+Content-Type: text/plain; charset=utf-8
+```
+
+返回 SKILL.md 的原始 Markdown 文本。
+
+**示例**
+
+```
+GET /api/skill/a1b2c3d4.../my-skill-name
+→ 返回 /output/a1b2c3d4.../my-skill-name/SKILL.md 的内容
+```
+
+**错误响应**
+
+| HTTP 状态码 | 场景 |
+|-------------|------|
+| 400 | 非法路径（目录穿越） |
+| 404 | 技能目录或 SKILL.md 不存在 |
+
+---
+
+### 4.4 获取精选技能
+
+获取首页展示的精选技能列表。已登录用户优先返回自己的技能，未登录用户返回任意可用技能。
+
+**请求**
+
+```
+GET /api/featured-skills?limit=6
+Authorization: Bearer <token>   (可选)
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| limit | number | 否 | 返回数量上限，默认 6 |
+
+**响应 — 成功**
+
+```json
+{
+  "success": true,
+  "skills": [
+    {
+      "skill_id": "project-management",
+      "name": "项目管理",
+      "description": "掌握项目管理核心方法论",
+      "source": "PMBOK Guide.pdf"
+    }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| skill_id | string | 技能唯一标识 |
+| name | string | 技能名称 |
+| description | string | 技能描述 |
+| source | string | 来源文件名 |
+
+---
+
+## 5. 通用说明
+
+### 5.1 认证方式
+
+除明确标注"无需认证"的接口外，所有需要认证的接口均通过 HTTP Header 携带 token：
+
+```
+Authorization: Bearer <token>
+```
+
+token 在调用 `/api/auth/verify-code` 登录成功后获取。
+
+**认证失败统一响应**：
+
+```json
+{"error": "No token provided"}     // 400：未提供 token
+{"error": "Invalid token"}          // 401：token 无效或已过期
+```
+
+---
+
+### 5.2 错误码
+
+所有错误响应均包含 `error` 字段（字符串），部分认证接口额外包含 `code` 字段用于程序化处理：
+
+| code 值 | 含义 |
+|---------|------|
+| `INVALID_TOKEN` | 验证码错误（开发模式） |
+| `NOT_FOUND` | 未找到验证请求 |
+| `EXPIRED` | 验证码已过期 |
+| `TOO_MANY_ATTEMPTS` | 验证码尝试次数过多 |
+| `INVALID_CODE` | 验证码错误（含 `attempts_left`） |
+| `SERVER_ERROR` | 服务器内部错误 |
+
+---
+
+### 5.3 管理员账号
+
+管理员账号拥有无限任务配额，`remaining_tasks` 返回 `-1`。管理员上传不消耗配额。
+
+---
+
+### 5.4 开发模式
+
+环境变量 `DEV_MODE=true` 时进入开发模式：
+
+- 验证码固定为 `123456`，发送验证码接口直接在响应中返回
+- 不依赖阿里云短信服务
+- token 格式为 `dev_token_dev_user_<phone>`，非 JWT
+
+生产模式（`DEV_MODE=false`）：
+
+- 通过阿里云短信发送真实验证码
+- 验证码有效期 300 秒，最多尝试 3 次
+- token 格式为 `token_<user_id>_<random_hex>`

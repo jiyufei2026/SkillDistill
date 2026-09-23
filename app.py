@@ -1,0 +1,1773 @@
+#!/usr/bin/env python3
+"""
+PDF2Skills Web Application
+Web interface for converting PDF books to Skills
+"""
+
+import os
+import sys
+import json
+import uuid
+import zipfile
+import re
+from pathlib import Path
+from datetime import datetime
+from flask import Flask, request, jsonify, send_file, render_template_string
+from werkzeug.utils import secure_filename
+from werkzeug.middleware.proxy_fix import ProxyFix
+import threading
+import time
+
+# Load environment variables from .env file
+try:
+    from dotenv import load_dotenv
+    # Load .env from the same directory as app.py
+    app_dir = Path(__file__).parent
+    env_file = app_dir / '.env'
+    load_dotenv(env_file)
+except ImportError:
+    pass  # .env file is optional
+
+# Add src directory to path
+sys.path.insert(0, str(Path(__file__).parent / 'src'))
+
+# PDF processing
+import pdfplumber
+from PyPDF2 import PdfReader
+
+# LLM integration
+from coze_coding_dev_sdk import LLMClient
+from coze_coding_utils.runtime_ctx.context import Context
+from langchain_core.messages import SystemMessage, HumanMessage
+
+# PDF to Skills pipeline
+from pdf_to_skills import PDF2SkillsPipeline
+
+# Supabase integration
+from storage.database.supabase_client import get_supabase_client
+
+# S3 Object Storage
+from storage.s3_storage import (
+    upload_job_outputs,
+    upload_original_file,
+    generate_download_url,
+    delete_job_files,
+    read_metadata_from_s3,
+)
+
+# SMS integration
+import random
+from datetime import datetime, timedelta
+
+# Enable dev mode for testing (set to False in production)
+DEV_MODE = os.getenv('DEV_MODE', 'true').lower() == 'true'
+
+# Admin account with unlimited tasks
+ADMIN_PHONE = '13994239422'
+
+# Aliyun SMS configuration
+ALIYUN_ACCESS_KEY_ID = os.getenv('ALIYUN_ACCESS_KEY_ID')
+ALIYUN_ACCESS_KEY_SECRET = os.getenv('ALIYUN_ACCESS_KEY_SECRET')
+ALIYUN_SMS_SIGN_NAME = os.getenv('ALIYUN_SMS_SIGN_NAME')
+ALIYUN_SMS_TEMPLATE_CODE = os.getenv('ALIYUN_SMS_TEMPLATE_CODE')
+
+# Verification code settings
+VERIFICATION_CODE_EXPIRY = int(os.getenv('VERIFICATION_CODE_EXPIRY', '300'))  # 5 minutes default
+VERIFICATION_CODE_LENGTH = int(os.getenv('VERIFICATION_CODE_LENGTH', '6'))    # 6 digits default
+
+# Store verification codes in memory (for production, consider using Redis or database)
+verification_codes = {}  # {phone: {'code': '123456', 'expiry': datetime, 'attempts': 0}}
+
+# Store active tokens in memory (maps token -> user_info)
+active_tokens = {}
+
+app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.secret_key = 'pdf2skills-secret-key-change-in-production'
+
+# Configure logging to reduce noise
+import logging
+from logging.handlers import RotatingFileHandler
+
+# Safe logging function to prevent BrokenPipeError in background processes
+def safe_log(msg: str):
+    """Safe logging that won't crash on BrokenPipeError."""
+    try:
+        app.logger.info(msg)
+    except (BrokenPipeError, OSError):
+        pass
+    except Exception:
+        pass
+
+# Set Werkzeug (Flask's WSGI server) log level to WARNING to reduce log noise
+logging.getLogger('werkzeug').setLevel(logging.WARNING)
+
+# Configure Flask logging
+LOGS_DIR = '/tmp/pdf2skills_logs'
+if not os.path.exists(LOGS_DIR):
+    os.makedirs(LOGS_DIR, exist_ok=True)
+
+file_handler = RotatingFileHandler(
+    os.path.join(LOGS_DIR, 'app.log'),
+    maxBytes=10*1024*1024,  # 10MB
+    backupCount=5,
+    encoding='utf-8'
+)
+file_handler.setLevel(logging.INFO)
+file_handler.setFormatter(logging.Formatter(
+    '%(asctime)s %(levelname)s: %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+))
+
+# Suppress duplicate log handlers
+if not app.logger.handlers:
+    app.logger.addHandler(file_handler)
+    app.logger.setLevel(logging.INFO)
+
+# Also suppress the root logger to avoid duplicate logs
+logging.getLogger().setLevel(logging.WARNING)
+
+# Configuration
+UPLOAD_FOLDER = Path('/tmp/pdf2skills_uploads')
+OUTPUT_FOLDER = Path('/tmp/pdf2skills_outputs')
+ALLOWED_EXTENSIONS = {'pdf', 'epub'}
+MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
+
+# Ensure folders exist
+UPLOAD_FOLDER.mkdir(exist_ok=True)
+OUTPUT_FOLDER.mkdir(exist_ok=True)
+
+app.config['UPLOAD_FOLDER'] = str(UPLOAD_FOLDER)
+app.config['OUTPUT_FOLDER'] = str(OUTPUT_FOLDER)
+app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_SIZE
+
+# Store job statuses
+jobs = {}
+
+def restore_jobs_from_disk():
+    """
+    Restore job statuses from output directory on startup.
+    This prevents job status loss when server restarts.
+    """
+    safe_log("\n" + "="*70)
+    safe_log(" Restoring job statuses from disk...")
+    safe_log("="*70)
+
+    restored_count = 0
+
+    try:
+        # Scan output directory for completed jobs
+        for job_dir in OUTPUT_FOLDER.iterdir():
+            if not job_dir.is_dir():
+                continue
+
+            job_id = job_dir.name
+
+            # Check if metadata.json exists (indicates completed job)
+            metadata_file = job_dir / 'metadata.json'
+            if metadata_file.exists():
+                try:
+                    with open(metadata_file, 'r', encoding='utf-8') as f:
+                        metadata = json.load(f)
+
+                    # Restore job status
+                    jobs[job_id] = {
+                        'status': 'completed',
+                        'filename': metadata.get('source', Path(metadata.get('source', '')).name),
+                        'uploaded_at': metadata.get('generated_at', ''),
+                        'progress': 100,
+                        'current_step': 'Completed',
+                        'output_file': str(job_dir / 'skills_output.zip'),
+                        'download_url': f'/download/{job_id}',
+                        'total_skills': metadata.get('total_skills', 0)
+                    }
+
+                    restored_count += 1
+                    safe_log(f"  ✓ Restored job: {job_id} ({jobs[job_id]['total_skills']} skills)")
+
+                except Exception as e:
+                    safe_log(f"  ✗ Failed to restore job {job_id}: {e}")
+
+    except Exception as e:
+        safe_log(f"  ✗ Error restoring jobs: {e}")
+
+    safe_log(f"\n  Restored {restored_count} completed job(s)")
+    safe_log("="*70 + "\n")
+
+def restore_jobs_from_database():
+    """
+    Restore job statuses from Supabase database + S3.
+    This complements restore_jobs_from_disk() and works even when
+    /tmp has been cleaned up, as long as S3 keys exist in the database.
+    """
+    safe_log("\n" + "="*70)
+    safe_log(" Restoring job statuses from database...")
+    safe_log("="*70)
+
+    restored_count = 0
+
+    try:
+        client = get_supabase_client(use_service_role=True)
+        # Get all completed skills records
+        skills_response = client.table('user_skills').select('*').eq('status', 'completed').execute()
+
+        for record in (skills_response.data or []):
+            job_id = record.get('job_id')
+            if not job_id:
+                continue
+
+            # Skip if already restored from disk
+            if job_id in jobs:
+                continue
+
+            # Restore job from database record
+            jobs[job_id] = {
+                'status': 'completed',
+                'filename': record.get('pdf_name', 'unknown.pdf'),
+                'uploaded_at': record.get('created_at', ''),
+                'progress': 100,
+                'current_step': 'Completed',
+                'output_file': str(OUTPUT_FOLDER / job_id / 'skills_output.zip'),
+                'download_url': f'/download/{job_id}',
+                'total_skills': record.get('skills_count', 0),
+                'user_id': record.get('user_id', ''),
+                'zip_storage_key': record.get('zip_storage_key'),
+                'metadata_storage_key': record.get('metadata_storage_key'),
+            }
+
+            restored_count += 1
+            safe_log(f"  ✓ Restored job from DB: {job_id} ({record.get('skills_count', 0)} skills)")
+
+    except Exception as e:
+        safe_log(f"  ✗ Error restoring jobs from database: {e}")
+
+    safe_log(f"\n  Restored {restored_count} job(s) from database")
+    safe_log("="*70 + "\n")
+
+# Restore jobs on startup: first from disk, then from database
+restore_jobs_from_disk()
+restore_jobs_from_database()
+
+def allowed_file(filename):
+    """Check if file has allowed extension"""
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def extract_text_from_pdf(pdf_path):
+    """
+    Extract text from PDF using pdfplumber
+    Returns structured content with chapters
+    """
+    structured_content = []
+    current_chapter = None
+    
+    try:
+        with pdfplumber.open(pdf_path) as pdf:
+            total_pages = len(pdf.pages)
+            
+            for page_num, page in enumerate(pdf.pages, 1):
+                text = page.extract_text()
+                if text:
+                    # Try to detect chapter headings (simple heuristic)
+                    lines = text.split('\n')
+                    for line in lines:
+                        line = line.strip()
+                        if line and (
+                            re.match(r'^(Chapter|第|CHAPTER).*\d+', line) or
+                            re.match(r'^\d+\.\s+', line) or
+                            (len(line) < 100 and line[0].isupper() and line[-1].isdigit())
+                        ):
+                            # This might be a chapter heading
+                            if current_chapter:
+                                structured_content.append(current_chapter)
+                            current_chapter = {
+                                'title': line,
+                                'content': [],
+                                'page': page_num
+                            }
+                        elif current_chapter:
+                            current_chapter['content'].append(line)
+                        else:
+                            # Content before first chapter
+                            if not structured_content:
+                                structured_content.append({
+                                    'title': 'Introduction',
+                                    'content': [],
+                                    'page': 1
+                                })
+                            structured_content[0]['content'].append(line)
+            
+            # Add the last chapter if exists
+            if current_chapter:
+                structured_content.append(current_chapter)
+                    
+    except Exception as e:
+        safe_log(f"Error extracting text from PDF: {e}")
+        return [], 0
+    
+    return structured_content, 30
+
+def generate_skill_content_with_llm(chapter, language):
+    """
+    Use LLM to generate complete skill content from chapter
+    Returns: skill_id, description, use_when, full_content
+    """
+    try:
+        safe_log(f"[LLM] Generating skill content for chapter: {chapter['title']}")
+
+        # Initialize Context with required parameters
+        ctx = Context(
+            run_id=str(uuid.uuid4()),
+            space_id=os.getenv('COZE_PROJECT_SPACE_ID', ''),
+            project_id=os.getenv('COZE_PROJECT_ID', '')
+        )
+        client = LLMClient(ctx=ctx)
+
+        safe_log(f"[LLM] Client initialized successfully")
+        
+        # Combine chapter content (limit to avoid token limit)
+        chapter_text = ' '.join(chapter['content'][:50])  # First 50 lines for more context
+        safe_log(f"[LLM] Chapter text length: {len(chapter_text)} characters")
+        
+        system_prompt = f"""You are an expert in creating professional Skill documents. 
+Your task is to convert the provided chapter content into a structured Skill format.
+
+Language: {language}
+
+Your response MUST be in the following JSON format:
+{{
+    "skill_id": "skill-name-in-lowercase-with-hyphens",
+    "description": "A concise 2-3 sentence description of what this skill does",
+    "use_when": "When to use this skill - specific scenarios and situations",
+    "content": "Detailed content explaining the skill, including key concepts, methods, examples, and practical applications. This should be comprehensive and actionable."
+}}
+
+Requirements:
+1. skill_id: Must be lowercase, use hyphens instead of spaces, English only
+2. description: Clear, concise, 2-3 sentences
+3. use_when: Specific, actionable scenarios
+4. content: Detailed explanation with sections and examples"""
+
+        messages = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=f"Chapter Title: {chapter['title']}\n\nContent:\n{chapter_text}")
+        ]
+        
+        safe_log(f"[LLM] Invoking LLM with model: doubao-seed-2-0-lite-260215")
+        
+        response = client.invoke(
+            messages=messages,
+            model="doubao-seed-2-0-lite-260215",
+            temperature=0.3,
+            max_completion_tokens=3000
+        )
+        
+        safe_log(f"[LLM] LLM response received")
+        
+        # Extract text from response
+        if isinstance(response.content, str):
+            result_text = response.content
+        elif isinstance(response.content, list):
+            if response.content and isinstance(response.content[0], str):
+                result_text = " ".join(response.content)
+            else:
+                result_text = " ".join(item.get("text", "") for item in response.content if isinstance(item, dict) and item.get("type") == "text")
+        else:
+            result_text = str(response.content)
+        
+        safe_log(f"[LLM] Raw response length: {len(result_text)}")
+        
+        # Parse JSON from response
+        import json
+        try:
+            # Try to find JSON in the response
+            json_start = result_text.find('{')
+            json_end = result_text.rfind('}') + 1
+            if json_start >= 0 and json_end > json_start:
+                json_str = result_text[json_start:json_end]
+                result_data = json.loads(json_str)
+                safe_log(f"[LLM] JSON parsed successfully")
+                return (
+                    result_data.get('skill_id', f'skill-{uuid.uuid4().hex[:8]}'),
+                    result_data.get('description', 'A skill extracted from the chapter'),
+                    result_data.get('use_when', 'When working with this topic'),
+                    result_data.get('content', result_text)
+                )
+        except json.JSONDecodeError as e:
+            safe_log(f"[LLM] JSON parse error: {e}")
+        
+        # Fallback if JSON parsing fails
+        safe_log(f"[LLM] Using fallback content")
+        skill_id = f'skill-{uuid.uuid4().hex[:8]}'
+        description = f"Skill based on chapter: {chapter['title']}"
+        use_when = "When working with concepts from this chapter"
+        content = f"""# {chapter['title']}
+
+## Overview
+This skill is based on the chapter content extracted from the PDF.
+
+## Content
+{result_text}
+
+---
+
+Generated from: {chapter['title']}
+Language: {language}
+"""
+        return skill_id, description, use_when, content
+        
+    except Exception as e:
+        error_msg = f"Error generating skill content: {str(e)}"
+        safe_log(f"[LLM ERROR] {error_msg}")
+        import traceback
+        safe_log(f"[LLM ERROR] Traceback:\n{traceback.format_exc()}")
+        
+        # Return fallback content
+        skill_id = f'skill-{uuid.uuid4().hex[:8]}'
+        description = f"Skill based on chapter: {chapter['title']} (Fallback)"
+        use_when = "When working with concepts from this chapter"
+        content = f"""# {chapter['title']}
+
+## Overview
+This skill was extracted from the chapter but AI processing encountered an error. Please review the original content.
+
+## Error Details
+{str(e)}
+
+## Original Content
+The chapter contains text that was extracted from the PDF but could not be fully processed by the AI.
+
+---
+
+Generated from: {chapter['title']}
+Language: {language}
+"""
+        return skill_id, description, use_when, content
+
+
+def process_pdf(job_id, pdf_path, language, user_id, token):
+    """
+    Process PDF and generate Skills using Standard Pipeline
+
+    Pipeline stages:
+    1. Extract text from PDF
+    2. Analyze semantic density
+    3. Fuse knowledge (group similar chapters)
+    4. Generate standard Skills (YAML frontmatter + Markdown)
+    5. Create standard file structure (skill-name/SKILL.md)
+    
+    Args:
+        job_id: Unique job identifier
+        pdf_path: Path to PDF file
+        language: Output language
+        user_id: User ID (from Supabase Auth)
+        token: JWT token for database operations
+    """
+
+    # Define progress callback function
+    def update_progress(progress, step):
+        """Update job progress in jobs dictionary"""
+        # Check if job should be stopped
+        if jobs.get(job_id, {}).get('should_stop', False):
+            safe_log(f"[Process] Job {job_id} stop requested at {progress}%")
+            return False  # Signal to stop
+
+        jobs[job_id]['progress'] = progress
+        jobs[job_id]['current_step'] = step
+        safe_log(f"[Process] Job {job_id}: {step} (progress: {progress}%)")
+        return True  # Continue processing
+
+    try:
+        output_dir = OUTPUT_FOLDER / job_id
+
+        # Create output directory (fail if already exists to prevent overwrite)
+        if output_dir.exists():
+            safe_log(f"[Process] Output directory {output_dir} already exists, cleaning up...")
+            import shutil
+            shutil.rmtree(output_dir)
+            output_dir.mkdir(exist_ok=True)
+        else:
+            output_dir.mkdir(exist_ok=True)
+
+        # Initialize pipeline with progress callback
+        jobs[job_id]['status'] = 'processing'
+        jobs[job_id]['current_step'] = 'Initializing pipeline...'
+        jobs[job_id]['progress'] = 5
+        safe_log(f"[Process] Job {job_id}: Starting pipeline (progress: 5%)")
+
+        # Check if should stop before starting
+        if jobs[job_id].get('should_stop', False):
+            jobs[job_id]['status'] = 'stopped'
+            jobs[job_id]['current_step'] = 'Stopped by user'
+            safe_log(f"[Process] Job {job_id} stopped before starting")
+            return
+
+        # Create pipeline instance with progress callback
+        pipeline = PDF2SkillsPipeline(
+            pdf_path,
+            output_dir,
+            language,
+            progress_callback=update_progress
+        )
+
+        # Update progress
+        if not update_progress(10, "Extracting text from PDF..."):
+            return
+        safe_log(f"[Process] Job {job_id}: Extracting PDF (progress: 10%)")
+
+        # Run the pipeline (this will do all the work and update progress via callback)
+        results = pipeline.run()
+
+        safe_log(f"[Process] Pipeline returned {len(results.get('skills', []))} skills")
+
+        # Check if should stop after pipeline run
+        if jobs[job_id].get('should_stop', False):
+            jobs[job_id]['status'] = 'stopped'
+            jobs[job_id]['current_step'] = 'Stopped by user'
+            safe_log(f"[Process] Job {job_id} stopped after pipeline run")
+            return
+
+        # Update progress
+        jobs[job_id]['current_step'] = 'Saving generated skills...'
+        jobs[job_id]['progress'] = 90
+        safe_log(f"[Process] Job {job_id}: Saving skills (progress: 90%)")
+
+        pipeline.save_results(results)
+
+        # Create ZIP file
+        jobs[job_id]['current_step'] = 'Creating download package...'
+        jobs[job_id]['progress'] = 95
+        safe_log(f"[Process] Job {job_id}: Creating ZIP (progress: 95%)")
+
+        zip_path = output_dir / 'skills_output.zip'
+        create_zip(output_dir, zip_path, exclude=['skills_output.zip'])
+
+        # Complete
+        jobs[job_id]['status'] = 'completed'
+        jobs[job_id]['progress'] = 100
+        jobs[job_id]['current_step'] = 'Completed'
+        jobs[job_id]['output_file'] = str(zip_path)
+        jobs[job_id]['download_url'] = f'/download/{job_id}'
+        jobs[job_id]['total_skills'] = results['stages']['generation']['skills']
+
+        safe_log(f"[Process] Job {job_id} completed: {results['stages']['generation']['skills']} skills generated")
+        
+        # Upload outputs to S3 for persistent storage
+        s3_keys = {}
+        try:
+            jobs[job_id]['current_step'] = 'Uploading to cloud storage...'
+            s3_keys = upload_job_outputs(user_id, job_id, output_dir)
+            safe_log(f"[S3] Job {job_id}: uploaded {len(s3_keys)} files to S3")
+        except Exception as s3_error:
+            safe_log(f"[S3] Job {job_id}: upload failed (non-fatal): {s3_error}")
+            # S3 upload failure is non-fatal, local files still exist
+
+        # Save skill to user account in database
+        try:
+            client = get_supabase_client(use_service_role=True)
+            
+            # Get current user info
+            user_response = client.table('users').select('*').eq('id', user_id).execute()
+            if user_response.data:
+                user_info = user_response.data[0]
+            else:
+                user_info = {}
+            
+            # Read metadata file
+            metadata_file = output_dir / 'metadata.json'
+            skills_data = None
+            if metadata_file.exists():
+                with open(metadata_file, 'r', encoding='utf-8') as f:
+                    skills_data = json.load(f)
+            
+            # Create user skill record with S3 keys
+            skill_record = {
+                'user_id': user_id,
+                'job_id': job_id,
+                'pdf_name': jobs[job_id].get('original_filename', jobs[job_id]['filename']),
+                'skills_count': results['stages']['generation']['skills'],
+                'skills_data': skills_data,
+                'status': 'completed',
+                'zip_storage_key': s3_keys.get('zip_key'),
+                'metadata_storage_key': s3_keys.get('metadata_key'),
+                'original_file_storage_key': jobs[job_id].get('original_s3_key'),
+            }
+            
+            client.table('user_skills').insert(skill_record).execute()
+            safe_log(f"[Database] Skill saved to user account: {user_id}")
+            
+            # Decrease user's remaining tasks (admin accounts don't consume quota)
+            if is_admin(user_info):
+                new_remaining = user_info.get('remaining_tasks', 999)
+            else:
+                new_remaining = user_info.get('remaining_tasks', 10) - 1
+            client.table('users').update({
+                'remaining_tasks': new_remaining,
+                'total_tasks_used': user_info.get('total_tasks_used', 0) + 1
+            }).eq('id', user_id).execute()
+            safe_log(f"[Database] User tasks updated: {user_id}")
+            
+        except Exception as db_error:
+            safe_log(f"[Database] Error saving skill to user account: {db_error}")
+            # Don't fail the job if database save fails
+
+    except Exception as e:
+        import traceback
+        error_msg = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
+        jobs[job_id]['status'] = 'failed'
+        jobs[job_id]['error'] = error_msg
+        jobs[job_id]['current_step'] = 'Error occurred'
+        safe_log(f"Error in process_pdf: {error_msg}")
+
+def create_zip(source_dir, zip_path, exclude=None):
+    """Create a ZIP file from directory"""
+    if exclude is None:
+        exclude = []
+
+    exclude_set = set(exclude)
+    files_to_zip = []
+
+    for root, dirs, files in os.walk(source_dir):
+        # Filter out excluded files
+        files = [f for f in files if f not in exclude_set]
+
+        for file in files:
+            file_path = Path(root) / file
+            files_to_zip.append(file_path)
+
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        for file_path in files_to_zip:
+            arcname = file_path.relative_to(source_dir)
+            zipf.write(file_path, arcname)
+
+@app.route('/')
+def index():
+    """Serve the main HTML page"""
+    html_path = Path(__file__).parent / 'templates' / 'index.html'
+    return send_file(html_path)
+
+@app.route('/api/upload', methods=['POST'])
+def upload_pdf():
+    """Handle PDF upload with user authentication"""
+    try:
+        # Check if user is authenticated
+        token = request.headers.get('Authorization', '').replace('Bearer ', '')
+        if not token:
+            return jsonify({'error': 'Authentication required'}), 401
+        
+        # Get user info
+        user_info = get_user_from_token(token)
+        if not user_info:
+            return jsonify({'error': 'Invalid token'}), 401
+        
+        user_id = user_info['id']
+        remaining_tasks = user_info['remaining_tasks']
+        
+        # Check if user has remaining tasks (admin bypass)
+        if not is_admin(user_info) and remaining_tasks <= 0:
+            return jsonify({
+                'error': 'You have used all your free tasks. Please contact support for more.',
+                'remaining_tasks': 0
+            }), 403
+        
+        # Check if file is in request
+        if 'file' not in request.files:
+            return jsonify({'error': 'No file provided'}), 400
+
+        file = request.files['file']
+
+        if file.filename == '':
+            return jsonify({'error': 'No file selected'}), 400
+
+        if not allowed_file(file.filename):
+            return jsonify({'error': 'Only PDF and EPUB files are allowed'}), 400
+
+        # Generate unique job ID
+        job_id = str(uuid.uuid4())
+
+        # Save file
+        filename = secure_filename(file.filename)
+        file_path = UPLOAD_FOLDER / f"{job_id}_{filename}"
+        file.save(str(file_path))
+
+        # Upload original file to S3 in background (non-blocking)
+        original_s3_key = None
+        try:
+            original_s3_key = upload_original_file(user_id, job_id, file_path)
+            if original_s3_key:
+                safe_log(f"[Upload] Original file backed up to S3: {original_s3_key}")
+        except Exception as s3_err:
+            safe_log(f"[Upload] S3 backup of original file failed (non-fatal): {s3_err}")
+
+        # Get language preference
+        language = request.form.get('language', 'en')
+
+        # Create job entry with user info
+        jobs[job_id] = {
+            'status': 'queued',
+            'filename': filename,
+            'original_filename': file.filename,
+            'uploaded_at': datetime.now().isoformat(),
+            'progress': 0,
+            'current_step': 'Waiting to start...',
+            'language': language,
+            'thread': None,  # Store thread reference
+            'should_stop': False,  # Flag to stop processing
+            'user_id': user_id,  # Store user ID
+            'token': token,  # Store token for database operations
+            'original_s3_key': original_s3_key  # S3 key for original file
+        }
+
+        # Start processing in background thread
+        thread = threading.Thread(target=process_pdf, args=(job_id, file_path, language, user_id, token))
+        thread.daemon = True
+        thread.start()
+        jobs[job_id]['thread'] = thread
+
+        # Admin accounts don't consume quota
+        shown_remaining = -1 if is_admin(user_info) else (remaining_tasks - 1)
+        
+        return jsonify({
+            'job_id': job_id,
+            'status': 'queued',
+            'message': 'File uploaded successfully. Processing started.',
+            'remaining_tasks': shown_remaining  # Show tasks after this one
+        })
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/status/<job_id>')
+def get_status(job_id):
+    """Get job status. Robust to server restarts."""
+    if job_id not in jobs:
+        safe_log(f"[Status] Job not found: {job_id}")
+        safe_log(f"[Status] Current jobs: {list(jobs.keys())}")
+
+        # Check if this is an orphaned job (output directory exists but job not in memory)
+        output_dir = OUTPUT_FOLDER / job_id
+        if output_dir.exists():
+            # Check if job completed successfully (has metadata.json)
+            metadata_file = output_dir / 'metadata.json'
+            if metadata_file.exists():
+                safe_log(f"[Status] Found orphaned completed job, restoring status")
+                try:
+                    with open(metadata_file, 'r', encoding='utf-8') as f:
+                        metadata = json.load(f)
+
+                    # Restore job to memory
+                    jobs[job_id] = {
+                        'status': 'completed',
+                        'filename': metadata.get('source', Path(metadata.get('source', '')).name),
+                        'uploaded_at': metadata.get('generated_at', ''),
+                        'progress': 100,
+                        'current_step': 'Completed',
+                        'output_file': str(output_dir / 'skills_output.zip'),
+                        'download_url': f'/download/{job_id}',
+                        'total_skills': metadata.get('total_skills', 0)
+                    }
+
+                    safe_log(f"[Status] ✓ Restored job: {job_id}")
+
+                    # Return the restored status
+                    return jsonify({
+                        'job_id': job_id,
+                        'status': 'completed',
+                        'progress': 100,
+                        'current_step': 'Completed',
+                        'filename': jobs[job_id]['filename'],
+                        'download_url': jobs[job_id]['download_url'],
+                        'total_skills': jobs[job_id]['total_skills']
+                    })
+                except Exception as e:
+                    safe_log(f"[Status] Failed to restore job {job_id}: {e}")
+            else:
+                # Output directory exists but no metadata - job was interrupted
+                safe_log(f"[Status] Found orphaned incomplete job")
+                return jsonify({
+                    'job_id': job_id,
+                    'status': 'failed',
+                    'progress': 0,
+                    'current_step': 'Processing interrupted (server restarted)',
+                    'filename': 'unknown',
+                    'error': 'Processing was interrupted when server restarted'
+                })
+
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+    response = {
+        'job_id': job_id,
+        'status': job['status'],
+        'progress': job['progress'],
+        'current_step': job['current_step'],
+        'filename': job['filename'],
+        'original_filename': job.get('original_filename', job['filename'])
+    }
+
+    if job['status'] == 'completed':
+        response['download_url'] = job['download_url']
+
+    if job['status'] == 'failed':
+        response['error'] = job.get('error', 'Unknown error')
+
+    return jsonify(response)
+
+@app.route('/api/stop/<job_id>', methods=['POST'])
+def stop_job(job_id):
+    """
+    Stop a processing job.
+    This function is robust to server restarts.
+    """
+    safe_log(f"[Stop] Attempting to stop job: {job_id}")
+
+    if job_id not in jobs:
+        safe_log(f"[Stop] ✗ Job {job_id} not found")
+        # Check if output directory exists (might be an orphaned job from server restart)
+        output_dir = OUTPUT_FOLDER / job_id
+        if output_dir.exists():
+            safe_log(f"[Stop] Found orphaned job directory, marking as stopped")
+            # Create a minimal job entry to allow deletion
+            jobs[job_id] = {
+                'status': 'stopped',
+                'progress': 0,
+                'current_step': 'Stopped (server restarted)',
+                'filename': 'unknown',
+                'thread': None,
+                'should_stop': True
+            }
+            return jsonify({'success': True, 'job_id': job_id, 'message': 'Job marked as stopped (server restart detected)'})
+
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+
+    if job['status'] not in ['queued', 'processing']:
+        safe_log(f"[Stop] Job {job_id} cannot be stopped (status: {job['status']})")
+        return jsonify({'error': 'Job cannot be stopped (status: {})'.format(job['status'])}), 400
+
+    # Set stop flag
+    job['should_stop'] = True
+    job['status'] = 'stopped'
+    job['current_step'] = 'Stopped by user'
+
+    safe_log(f"[Stop] ✓ Job {job_id} stopped by user")
+
+    return jsonify({'success': True, 'job_id': job_id})
+
+    # Set stop flag
+    job['should_stop'] = True
+    job['status'] = 'stopped'
+    job['current_step'] = 'Stopped by user'
+    safe_log(f"[Stop] Job {job_id} stopped by user")
+
+    return jsonify({
+        'job_id': job_id,
+        'status': 'stopped',
+        'message': 'Job stopped successfully'
+    })
+
+@app.route('/api/delete/<job_id>', methods=['DELETE'])
+def delete_job(job_id):
+    """
+    Delete a job and its files.
+    This function is robust to server restarts - it will clean up files
+    even if the job is not in the jobs dictionary.
+    """
+    job_found = job_id in jobs
+    job = jobs.get(job_id)
+
+    safe_log(f"[Delete] Attempting to delete job: {job_id}")
+    safe_log(f"[Delete] Job in jobs dict: {job_found}")
+
+    if job_found:
+        # Stop the job if it's running
+        if job['status'] in ['queued', 'processing']:
+            job['should_stop'] = True
+            job['status'] = 'stopped'
+            safe_log(f"[Delete] Stopping running job {job_id}")
+
+        # Remove job from jobs dictionary first
+        del jobs[job_id]
+        safe_log(f"[Delete] Job {job_id} removed from jobs dict")
+
+    # Always try to delete files, even if job not found
+    # This handles the case where server restarted and job was lost from memory
+
+    # Delete output directory
+    output_dir = OUTPUT_FOLDER / job_id
+    files_deleted = False
+
+    if output_dir.exists():
+        try:
+            import shutil
+            shutil.rmtree(output_dir)
+            safe_log(f"[Delete] ✓ Deleted output directory: {output_dir}")
+            files_deleted = True
+        except Exception as e:
+            safe_log(f"[Delete] ✗ Failed to delete output directory: {e}")
+
+    # Delete uploaded file (if it exists)
+    # Note: uploaded file format is {job_id}_{filename}
+    if job and job.get('filename'):
+        uploaded_file = UPLOAD_FOLDER / f"{job_id}_{job['filename']}"
+        if uploaded_file.exists():
+            try:
+                uploaded_file.unlink()
+                safe_log(f"[Delete] ✓ Deleted uploaded file: {uploaded_file}")
+                files_deleted = True
+            except Exception as e:
+                safe_log(f"[Delete] ✗ Failed to delete uploaded file: {e}")
+
+    # Delete S3 files from database record
+    try:
+        client = get_supabase_client(use_service_role=True)
+        skill_response = client.table('user_skills').select('zip_storage_key, metadata_storage_key, original_file_storage_key').eq('job_id', job_id).execute()
+        if skill_response.data:
+            s3_keys_to_delete = []
+            record = skill_response.data[0]
+            for key_field in ['zip_storage_key', 'metadata_storage_key', 'original_file_storage_key']:
+                if record.get(key_field):
+                    s3_keys_to_delete.append(record[key_field])
+            if s3_keys_to_delete:
+                deleted_count = delete_job_files(s3_keys_to_delete)
+                safe_log(f"[Delete] Deleted {deleted_count} S3 files for job {job_id}")
+            # Delete database record
+            client.table('user_skills').delete().eq('job_id', job_id).execute()
+            safe_log(f"[Delete] Deleted database record for job {job_id}")
+    except Exception as e:
+        safe_log(f"[Delete] S3/database cleanup error (non-fatal): {e}")
+
+    # If job was not found and no files were deleted, return error
+    if not job_found and not files_deleted:
+        safe_log(f"[Delete] ✗ Job {job_id} not found and no files to delete")
+        return jsonify({'error': 'Job not found'}), 404
+
+    safe_log(f"[Delete] ✓ Job {job_id} deletion completed")
+    return jsonify({
+        'job_id': job_id,
+        'message': 'Job deleted successfully'
+    })
+
+@app.route('/download/<job_id>')
+def download_result(job_id):
+    """Download processed results - prefer S3 signed URL, fallback to local file"""
+    # Try S3 first: look up zip_storage_key from database
+    try:
+        client = get_supabase_client(use_service_role=True)
+        skill_response = client.table('user_skills').select('zip_storage_key, pdf_name').eq('job_id', job_id).execute()
+        if skill_response.data and skill_response.data[0].get('zip_storage_key'):
+            s3_key = skill_response.data[0]['zip_storage_key']
+            pdf_name = skill_response.data[0].get('pdf_name', 'output')
+            download_url = generate_download_url(s3_key, expire_time=3600)
+            if download_url:
+                safe_log(f"[Download] Redirecting to S3 signed URL for job {job_id}")
+                # Return the signed URL for the frontend to fetch
+                return jsonify({
+                    'download_url': download_url,
+                    'filename': f"{Path(pdf_name).stem}_skills.zip"
+                })
+    except Exception as e:
+        safe_log(f"[Download] S3 lookup failed, falling back to local: {e}")
+
+    # Fallback: local file
+    if job_id not in jobs:
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+
+    if job['status'] != 'completed':
+        return jsonify({'error': 'Processing not completed'}), 400
+
+    output_file = Path(job['output_file'])
+
+    if not output_file.exists():
+        return jsonify({'error': 'Output file not found'}), 404
+
+    return send_file(
+        output_file,
+        as_attachment=True,
+        download_name=f"{Path(job['filename']).stem}_skills.zip",
+        mimetype='application/zip'
+    )
+
+@app.route('/api/jobs')
+def list_jobs():
+    """List all jobs (for debugging)"""
+    return jsonify(list(jobs.values()))
+
+@app.route('/api/metadata/<job_id>')
+def get_metadata(job_id):
+    """Get metadata for a completed job"""
+    if job_id not in jobs:
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+
+    if job['status'] != 'completed':
+        return jsonify({'error': 'Processing not completed'}), 400
+
+    output_dir = OUTPUT_FOLDER / job_id
+    metadata_file = output_dir / 'metadata.json'
+
+    if not metadata_file.exists():
+        return jsonify({'error': 'Metadata not found'}), 404
+
+    with open(metadata_file, 'r', encoding='utf-8') as f:
+        metadata = json.load(f)
+
+    return jsonify(metadata)
+
+@app.route('/api/skill/<job_id>/<skill_file>')
+def get_skill_file(job_id, skill_file):
+    """Get content of a specific skill file"""
+    output_dir = OUTPUT_FOLDER / job_id
+    skills_dir = output_dir
+    skill_path = skills_dir / skill_file
+
+    # Security check - ensure skill_file doesn't escape the skills directory
+    try:
+        skill_path.resolve().relative_to(skills_dir.resolve())
+    except ValueError:
+        return jsonify({'error': 'Invalid skill file path'}), 400
+
+    if not skill_path.exists():
+        return jsonify({'error': 'Skill file not found'}), 404
+
+    # If skill_file is a directory, try to read SKILL.md from it
+    if skill_path.is_dir():
+        skill_path = skill_path / 'SKILL.md'
+
+    if not skill_path.exists():
+        return jsonify({'error': 'SKILL.md not found in skill directory'}), 404
+
+    with open(skill_path, 'r', encoding='utf-8') as f:
+        content = f.read()
+
+    return content, 200, {'Content-Type': 'text/plain; charset=utf-8'}
+
+
+# ============================================================================
+# User Authentication APIs
+# ============================================================================
+
+def is_admin(user_info):
+    """Check if user is an admin with unlimited tasks"""
+    if not user_info:
+        return False
+    phone = user_info.get('phone', '')
+    # Match with or without country code prefix
+    return phone.endswith(ADMIN_PHONE)
+
+def get_user_from_token(token):
+    """Get user information from token"""
+    try:
+        # Check if it's a dev mode token
+        if token and token.startswith('dev_token_'):
+            # Extract user info from dev token
+            user_id = token.replace('dev_token_', '')
+            app.logger.info(f"[Dev Mode] Using dev token for user: {user_id}")
+            
+            # Try to get real user info from database
+            try:
+                svc_client = get_supabase_client(use_service_role=True)
+                users_response = svc_client.table('users').select('*').eq('id', user_id).execute()
+                if users_response.data:
+                    return users_response.data[0]
+            except Exception:
+                pass
+            
+            # Fallback to mock info
+            return {
+                'id': user_id,
+                'phone': user_id.replace('dev_user_', '').replace('_', '+'),
+                'remaining_tasks': 10,
+                'total_tasks_used': 0
+            }
+        
+        # Check if it's a custom token from active_tokens cache
+        if token and token in active_tokens:
+            cached_info = active_tokens[token]
+            app.logger.info(f"[Auth] Using cached token for user: {cached_info['id']}")
+            
+            # Try to get fresh user info from database
+            try:
+                svc_client = get_supabase_client(use_service_role=True)
+                users_response = svc_client.table('users').select('*').eq('id', cached_info['id']).execute()
+                if users_response.data:
+                    return users_response.data[0]
+            except Exception:
+                pass
+            
+            # Return cached info as fallback
+            return cached_info
+
+        # Check if it's a Supabase Auth JWT token (starts with eyJ)
+        if token and token.startswith('eyJ'):
+            try:
+                client = get_supabase_client(token)
+                user_response = client.auth.get_user()
+                if not user_response or not user_response.user:
+                    return None
+                
+                user_id = user_response.user.id
+                
+                # Try to get user info from our users table
+                try:
+                    svc_client = get_supabase_client(use_service_role=True)
+                    users_response = svc_client.table('users').select('*').eq('id', user_id).execute()
+                    if not users_response.data:
+                        return {
+                            'id': user_id,
+                            'phone': user_response.user.phone or '',
+                            'remaining_tasks': 10,
+                            'total_tasks_used': 0
+                        }
+                    return users_response.data[0]
+                except Exception as db_error:
+                    return {
+                        'id': user_id,
+                        'phone': user_response.user.phone or '',
+                        'remaining_tasks': 10,
+                        'total_tasks_used': 0
+                    }
+            except Exception:
+                return None
+
+        # Unknown token format
+        app.logger.warning(f"[Auth] Unrecognized token format: {token[:20]}...")
+        return None
+
+    except Exception as e:
+        app.logger.error(f"Error getting user from token: {e}")
+        return None
+
+
+def send_aliyun_sms(phone_number, code):
+    """
+    Send verification code via Aliyun SMS
+    
+    Args:
+        phone_number: Phone number with country code (e.g., +8613800138000)
+        code: Verification code
+    
+    Returns:
+        dict: Success status and message
+    """
+    try:
+        from alibabacloud_dysmsapi20170525.client import Client as DysmsClient
+        from alibabacloud_tea_openapi import models as open_api_models
+        from alibabacloud_dysmsapi20170525 import models as dysms_models
+        
+        # Check if Aliyun credentials are configured
+        if not ALIYUN_ACCESS_KEY_ID or not ALIYUN_ACCESS_KEY_SECRET:
+            app.logger.error("Aliyun credentials not configured")
+            return {
+                'success': False,
+                'error': 'Aliyun credentials not configured'
+            }
+        
+        if not ALIYUN_SMS_SIGN_NAME or not ALIYUN_SMS_TEMPLATE_CODE:
+            app.logger.error("Aliyun SMS sign name or template code not configured")
+            return {
+                'success': False,
+                'error': 'Aliyun SMS sign name or template code not configured'
+            }
+        
+        # Create Aliyun client
+        config = open_api_models.Config(
+            access_key_id=ALIYUN_ACCESS_KEY_ID,
+            access_key_secret=ALIYUN_ACCESS_KEY_SECRET
+        )
+        config.endpoint = f'dysmsapi.aliyuncs.com'
+        client = DysmsClient(config)
+        
+        # Prepare request
+        send_sms_request = dysms_models.SendSmsRequest(
+            sign_name=ALIYUN_SMS_SIGN_NAME,
+            template_code=ALIYUN_SMS_TEMPLATE_CODE,
+            phone_numbers=phone_number,
+            template_param=json.dumps({'code': code})
+        )
+        
+        # Send SMS (without RuntimeOptions)
+        response = client.send_sms(send_sms_request)
+        
+        app.logger.info(f"Aliyun SMS sent to {phone_number}, RequestId: {response.body.request_id}, Code: {response.body.code}, Message: {response.body.message}")
+        
+        if response.body.code == 'OK':
+            return {
+                'success': True,
+                'request_id': response.body.request_id
+            }
+        else:
+            app.logger.error(f"Aliyun SMS failed: {response.body.code} - {response.body.message}")
+            return {
+                'success': False,
+                'error': f"{response.body.code}: {response.body.message}"
+            }
+    
+    except Exception as e:
+        app.logger.error(f"Error sending Aliyun SMS: {e}")
+        import traceback
+        app.logger.error(f"Traceback: {traceback.format_exc()}")
+        return {
+            'success': False,
+            'error': str(e)
+        }
+
+
+@app.route('/api/auth/send-code', methods=['POST'])
+def send_verification_code():
+    """
+    Send verification code to phone number (using Aliyun SMS or dev mode)
+    
+    Request body:
+    {
+        "phone": "13800138000"  // Phone number (11 digits, auto-add +86)
+    }
+    
+    Response:
+    {
+        "success": true,
+        "message": "Verification code sent",
+        "dev_code": "123456"  // Only in dev mode
+    }
+    """
+    try:
+        data = request.get_json()
+        phone = data.get('phone')
+        
+        if not phone:
+            return jsonify({'error': 'Phone number is required'}), 400
+        
+        # Auto-add +86 prefix if not present
+        if not phone.startswith('+'):
+            # Validate 11-digit Chinese mobile number
+            if len(phone) == 11 and phone.startswith('1'):
+                phone = '+86' + phone
+            else:
+                return jsonify({'error': 'Please enter a valid 11-digit mobile number'}), 400
+        
+        # Dev mode: Return a fixed verification code for testing
+        if DEV_MODE:
+            dev_code = "123456"  # Fixed verification code for testing
+            app.logger.info(f"[DEV MODE] Verification code for {phone}: {dev_code}")
+            return jsonify({
+                'success': True,
+                'message': 'Verification code sent (Dev Mode)',
+                'dev_code': dev_code,  # Include code in response for testing
+                'dev_mode': True
+            })
+        
+        # Production mode: Send SMS via Aliyun
+        # Generate random verification code
+        code = ''.join([str(random.randint(0, 9)) for _ in range(VERIFICATION_CODE_LENGTH)])
+        expiry_time = datetime.now() + timedelta(seconds=VERIFICATION_CODE_EXPIRY)
+        
+        # Store verification code
+        verification_codes[phone] = {
+            'code': code,
+            'expiry': expiry_time,
+            'attempts': 0,
+            'created_at': datetime.now()
+        }
+        
+        # Send SMS via Aliyun
+        if not ALIYUN_ACCESS_KEY_ID or not ALIYUN_ACCESS_KEY_SECRET:
+            app.logger.error("Aliyun credentials not configured")
+            return jsonify({'error': 'Aliyun SMS service not configured. Please contact administrator.'}), 500
+        
+        if not ALIYUN_SMS_SIGN_NAME or not ALIYUN_SMS_TEMPLATE_CODE:
+            app.logger.error("Aliyun SMS sign name or template code not configured")
+            return jsonify({'error': 'Aliyun SMS sign name or template code not configured. Please contact administrator.'}), 500
+        
+        # Send SMS via Aliyun
+        result = send_aliyun_sms(phone, code)
+        
+        if result['success']:
+            return jsonify({
+                'success': True,
+                'message': 'Verification code sent via Aliyun SMS',
+                'expires_in': VERIFICATION_CODE_EXPIRY,
+                'dev_mode': False
+            })
+        else:
+            return jsonify({'error': result.get('error', 'SMS sending failed')}), 500
+    
+    except Exception as e:
+        app.logger.error(f"Error sending verification code: {e}")
+        import traceback
+        app.logger.error(f"Traceback: {traceback.format_exc()}")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/auth/verify-code', methods=['POST'])
+def verify_code_and_login():
+    """
+    Verify code and login/register user
+    
+    Request body:
+    {
+        "phone": "13800138000",  // Phone number (11 digits, auto-add +86)
+        "token": "123456"  // Verification code from SMS
+    }
+    
+    Response:
+    {
+        "success": true,
+        "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+        "user": {
+            "id": "user-uuid",
+            "phone": "+8613800138000",
+            "remaining_tasks": 10
+        }
+    }
+    """
+    try:
+        data = request.get_json()
+        phone = data.get('phone')
+        token = data.get('token')
+        
+        if not phone or not token:
+            return jsonify({'error': '手机号和验证码是必填项'}), 400
+        
+        # Auto-add +86 prefix if not present
+        if not phone.startswith('+'):
+            if len(phone) == 11 and phone.startswith('1'):
+                phone = '+86' + phone
+            else:
+                return jsonify({'error': '请输入正确的11位手机号'}), 400
+        
+        app.logger.info(f"[Auth] Verifying code for phone: {phone}, token: {token[:3]}***")
+        
+        # Dev mode: Accept fixed verification code
+        if DEV_MODE:
+            if token == "123456":
+                app.logger.info(f"[DEV MODE] Verification successful for {phone}")
+                # In dev mode, we'll create a mock user session
+                mock_user_id = f"dev_user_{phone.replace('+', '_')}"
+                mock_token = f"dev_token_{mock_user_id}"
+                
+                # Use service_role to bypass RLS for backend DB operations
+                try:
+                    client = get_supabase_client(use_service_role=True)
+                    users_response = client.table('users').select('*').eq('id', mock_user_id).execute()
+                    
+                    if not users_response.data:
+                        # Create new user
+                        new_user = {
+                            'id': mock_user_id,
+                            'phone': phone,
+                            'remaining_tasks': 10,
+                            'total_tasks_used': 0,
+                            'is_active': True
+                        }
+                        create_response = client.table('users').insert(new_user).execute()
+                        user_info = create_response.data[0]
+                        safe_log(f"[DEV MODE] New user created in DB: {mock_user_id}")
+                    else:
+                        user_info = users_response.data[0]
+                        safe_log(f"[DEV MODE] Existing user logged in: {mock_user_id}")
+                except Exception as db_error:
+                    # If database error, use mock user info
+                    safe_log(f"[DEV MODE] Database error, using mock user info: {db_error}")
+                    user_info = {
+                        'id': mock_user_id,
+                        'phone': phone,
+                        'remaining_tasks': 10,
+                        'total_tasks_used': 0
+                    }
+                
+                # Cache dev token
+                active_tokens[mock_token] = user_info
+                
+                # Admin accounts get unlimited task indicator
+                remaining = -1 if is_admin(user_info) else user_info['remaining_tasks']
+                
+                return jsonify({
+                    'success': True,
+                    'token': mock_token,
+                    'user': {
+                        'id': user_info['id'],
+                        'phone': user_info['phone'],
+                        'remaining_tasks': remaining,
+                        'total_tasks_used': user_info['total_tasks_used']
+                    },
+                    'dev_mode': True
+                })
+            else:
+                return jsonify({
+                    'error': '验证码无效（开发模式下验证码为 123456）',
+                    'code': 'INVALID_TOKEN'
+                }), 401
+        
+        # Production mode: Verify OTP from our verification_codes storage
+        if phone not in verification_codes:
+            app.logger.warning(f"[Auth] No verification code found for {phone}")
+            return jsonify({
+                'error': '未找到该手机号的验证请求，请先发送验证码',
+                'code': 'NOT_FOUND'
+            }), 404
+        
+        code_data = verification_codes[phone]
+        
+        # Check if code has expired
+        if datetime.now() > code_data['expiry']:
+            app.logger.warning(f"[Auth] Verification code expired for {phone}")
+            # Remove expired code
+            del verification_codes[phone]
+            return jsonify({
+                'error': '验证码已过期，请重新获取验证码',
+                'code': 'EXPIRED'
+            }), 401
+        
+        # Check if too many attempts
+        if code_data['attempts'] >= 3:
+            app.logger.warning(f"[Auth] Too many attempts for {phone}")
+            del verification_codes[phone]
+            return jsonify({
+                'error': '验证码尝试次数过多，请重新获取验证码',
+                'code': 'TOO_MANY_ATTEMPTS'
+            }), 401
+        
+        # Verify code
+        if token != code_data['code']:
+            code_data['attempts'] += 1
+            app.logger.warning(f"[Auth] Invalid code for {phone}, attempt {code_data['attempts']}/3")
+            return jsonify({
+                'error': f'验证码无效，还剩 {3 - code_data["attempts"]} 次尝试机会',
+                'code': 'INVALID_CODE',
+                'attempts_left': 3 - code_data['attempts']
+            }), 401
+        
+        # Code is valid, remove it from storage
+        del verification_codes[phone]
+        
+        app.logger.info(f"[Auth] Verification successful for {phone}")
+        
+        # Generate user ID and token
+        user_id = f"user_{phone.replace('+', '_')}_{uuid.uuid4().hex[:8]}"
+        access_token = f"token_{user_id}_{uuid.uuid4().hex}"
+        
+        # Check if user exists in our users table
+        try:
+            client = get_supabase_client(use_service_role=True)
+            users_response = client.table('users').select('*').eq('phone', phone).execute()
+            
+            if not users_response.data:
+                # Create new user
+                new_user = {
+                    'id': user_id,
+                    'phone': phone,
+                    'remaining_tasks': 10,
+                    'total_tasks_used': 0,
+                    'is_active': True
+                }
+                create_response = client.table('users').insert(new_user).execute()
+                user_info = create_response.data[0]
+                safe_log(f"[Auth] New user created: {user_id}")
+            else:
+                user_info = users_response.data[0]
+                user_id = user_info['id']  # Use existing user ID
+                safe_log(f"[Auth] Existing user logged in: {user_id}")
+        except Exception as db_error:
+            # If database table doesn't exist, create a mock user info
+            app.logger.warning(f"[Auth] Database table 'users' not found, using mock user info: {db_error}")
+            user_info = {
+                'id': user_id,
+                'phone': phone,
+                'remaining_tasks': 10,
+                'total_tasks_used': 0
+            }
+        
+        # Store token in active_tokens cache
+        active_tokens[access_token] = user_info
+        
+        # Admin accounts get unlimited task indicator
+        remaining = -1 if is_admin(user_info) else user_info['remaining_tasks']
+        
+        # Return user info and token
+        return jsonify({
+            'success': True,
+            'token': access_token,
+            'user': {
+                'id': user_info['id'],
+                'phone': user_info['phone'],
+                'remaining_tasks': remaining,
+                'total_tasks_used': user_info['total_tasks_used']
+            },
+            'dev_mode': False
+        })
+        
+    except Exception as e:
+        import traceback
+        error_details = traceback.format_exc()
+        app.logger.error(f"[Auth] Error verifying code: {e}\n{error_details}")
+        return jsonify({
+            'error': f'验证失败：{str(e)}',
+            'code': 'SERVER_ERROR'
+        }), 500
+
+
+@app.route('/api/auth/logout', methods=['POST'])
+def logout():
+    """
+    Logout user
+    
+    Request headers:
+    Authorization: Bearer <token>
+    
+    Response:
+    {
+        "success": true,
+        "message": "Logged out successfully"
+    }
+    """
+    try:
+        token = request.headers.get('Authorization', '').replace('Bearer ', '')
+        
+        if not token:
+            return jsonify({'error': 'No token provided'}), 400
+        
+        # Remove from active_tokens cache
+        if token in active_tokens:
+            del active_tokens[token]
+        
+        # Revoke session with Supabase Auth (for JWT tokens)
+        if token.startswith('eyJ'):
+            try:
+                client = get_supabase_client(token)
+                client.auth.sign_out()
+            except Exception:
+                pass
+        
+        return jsonify({
+            'success': True,
+            'message': 'Logged out successfully'
+        })
+    
+    except Exception as e:
+        app.logger.error(f"Error logging out: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/user/status', methods=['GET'])
+def get_user_status():
+    """
+    Get user status (remaining tasks, etc.)
+    
+    Request headers:
+    Authorization: Bearer <token>
+    
+    Response:
+    {
+        "success": true,
+        "user": {
+            "id": "user-uuid",
+            "phone": "+8613800138000",
+            "remaining_tasks": 10,
+            "total_tasks_used": 0
+        }
+    }
+    """
+    try:
+        token = request.headers.get('Authorization', '').replace('Bearer ', '')
+        
+        if not token:
+            return jsonify({'error': 'No token provided'}), 400
+        
+        user_info = get_user_from_token(token)
+        
+        if not user_info:
+            return jsonify({'error': 'Invalid token'}), 401
+        
+        # Admin accounts get unlimited task indicator
+        remaining = -1 if is_admin(user_info) else user_info['remaining_tasks']
+        
+        return jsonify({
+            'success': True,
+            'user': {
+                'id': user_info['id'],
+                'phone': user_info['phone'],
+                'remaining_tasks': remaining,
+                'total_tasks_used': user_info['total_tasks_used']
+            }
+        })
+    
+    except Exception as e:
+        app.logger.error(f"Error getting user status: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/user/skills', methods=['GET'])
+def get_user_skills():
+    """
+    Get user's skill list
+    
+    Request headers:
+    Authorization: Bearer <token>
+    
+    Response:
+    {
+        "success": true,
+        "skills": [
+            {
+                "id": 1,
+                "job_id": "xxx",
+                "pdf_name": "test.pdf",
+                "skills_count": 10,
+                "status": "completed",
+                "created_at": "2024-01-01T00:00:00Z"
+            }
+        ]
+    }
+    """
+    try:
+        token = request.headers.get('Authorization', '').replace('Bearer ', '')
+        
+        if not token:
+            return jsonify({'error': 'No token provided'}), 400
+        
+        user_info = get_user_from_token(token)
+        
+        if not user_info:
+            return jsonify({'error': 'Invalid token'}), 401
+        
+        user_id = user_info['id']
+        
+        # Get completed skills from database
+        client = get_supabase_client(use_service_role=True)
+        skills_response = client.table('user_skills').select('*').eq('user_id', user_id).order('created_at', desc=True).execute()
+        
+        # Enrich skills data: if skills_data is null but S3 metadata key exists, try to load from S3
+        skills_list = skills_response.data or []
+        for skill in skills_list:
+            if not skill.get('skills_data') and skill.get('metadata_storage_key'):
+                try:
+                    s3_metadata = read_metadata_from_s3(skill['metadata_storage_key'])
+                    if s3_metadata:
+                        skill['skills_data'] = s3_metadata
+                        # Update database record for future queries
+                        client.table('user_skills').update({
+                            'skills_data': s3_metadata
+                        }).eq('job_id', skill['job_id']).execute()
+                        safe_log(f"[Skills] Restored skills_data from S3 for job {skill['job_id']}")
+                except Exception as e:
+                    safe_log(f"[Skills] Failed to restore skills_data from S3: {e}")
+        
+        # Fix pdf_name for old records where secure_filename stripped Chinese characters
+        for skill in skills_list:
+            raw_name = (skill.get('pdf_name') or '').strip()
+            # If pdf_name is just a file extension (e.g. "pdf", "epub"), try to recover from skills_data
+            if raw_name.lower() in ('pdf', 'epub', '') and skill.get('skills_data'):
+                try:
+                    sd = skill['skills_data'] if isinstance(skill['skills_data'], dict) else json.loads(skill['skills_data'])
+                    # Only recover pdf_name from skills_data if it's still the broken "pdf" value
+                    if skill['pdf_name'] in ('pdf', 'epub', 'PDF', 'EPUB', ''):
+                        first_skill = (sd.get('skills') or [{}])[0]
+                        if first_skill.get('name'):
+                            skill['pdf_name'] = first_skill['name']
+                except (json.JSONDecodeError, IndexError, KeyError):
+                    pass
+
+        # Also include processing/pending jobs from memory that are not yet in database
+        completed_job_ids = {s['job_id'] for s in skills_list}
+        for job_id, job_data in jobs.items():
+            if (job_data.get('user_id') == user_id and 
+                job_id not in completed_job_ids and
+                job_data.get('status') in ('processing', 'pending', 'queued')):
+                skills_list.append({
+                    'job_id': job_id,
+                    'pdf_name': job_data.get('original_filename', os.path.basename(job_data.get('filename', ''))),
+                    'skills_count': 0,
+                    'status': job_data.get('status', 'processing'),
+                    'progress': job_data.get('progress', 0),
+                    'current_step': job_data.get('current_step', ''),
+                    'created_at': job_data.get('created_at', ''),
+                })
+        
+        return jsonify({
+            'success': True,
+            'skills': skills_list
+        })
+    
+    except Exception as e:
+        app.logger.error(f"Error getting user skills: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/featured-skills', methods=['GET'])
+def get_featured_skills():
+    """
+    Get featured skills for homepage preview.
+    Returns up to 6 skills from completed jobs.
+    If user is authenticated, return their skills first;
+    otherwise, return any available completed skills.
+    """
+    try:
+        limit = int(request.args.get('limit', 6))
+        featured = []
+        
+        # Try to get user-specific skills first
+        user_id = None
+        auth_header = request.headers.get('Authorization', '')
+        token = auth_header.replace('Bearer ', '') if auth_header.startswith('Bearer ') else ''
+        if token:
+            user_info = get_user_from_token(token)
+            if user_info:
+                user_id = user_info.get('id')
+        
+        # Query completed skills from database
+        supabase = get_supabase_client(use_service_role=True)
+        
+        if user_id:
+            # User's own skills first
+            result = supabase.table('user_skills').select(
+                'job_id, pdf_name, skills_count, skills_data, created_at'
+            ).eq('user_id', user_id).eq('status', 'completed').order('created_at', desc=True).limit(limit).execute()
+        else:
+            # Any available completed skills for anonymous users
+            result = supabase.table('user_skills').select(
+                'job_id, pdf_name, skills_count, skills_data, created_at'
+            ).eq('status', 'completed').order('created_at', desc=True).limit(limit).execute()
+        
+        for row in result.data:
+            skills_data = row.get('skills_data', {})
+            if not skills_data:
+                # Try to read from S3
+                if row.get('metadata_storage_key'):
+                    skills_data = read_metadata_from_s3(row['metadata_storage_key']) or {}
+            
+            skills_list = skills_data.get('skills', [])
+            source_name = row.get('pdf_name', '')
+            
+            for skill in skills_list:
+                if len(featured) >= limit:
+                    break
+                featured.append({
+                    'skill_id': skill.get('skill_id', ''),
+                    'name': skill.get('name', ''),
+                    'description': skill.get('description', ''),
+                    'source': source_name,
+                })
+        
+        return jsonify({
+            'success': True,
+            'skills': featured
+        })
+    
+    except Exception as e:
+        safe_log(f"Error getting featured skills: {e}")
+        return jsonify({'success': True, 'skills': []})
+
+
+if __name__ == '__main__':
+    safe_log("=" * 60)
+    safe_log("PDF2Skills Web Application")
+    safe_log("=" * 60)
+    safe_log(f"Upload folder: {UPLOAD_FOLDER}")
+    safe_log(f"Output folder: {OUTPUT_FOLDER}")
+    safe_log("Starting server on http://localhost:5000")
+    safe_log("=" * 60)
+
+    app.run(host='0.0.0.0', port=5000, debug=False)

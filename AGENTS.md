@@ -1,0 +1,71 @@
+# PDF2Skills - 项目说明
+
+## 项目概览
+PDF/EPUB 转 Skills 的 Web 应用，支持文件上传、AI 处理生成知识技能单元、在线预览和下载。
+
+## 技术栈
+- **后端**: Python 3.12 + Flask
+- **PDF 解析**: pdfplumber, PyPDF2, PyMuPDF (OCR fallback)
+- **LLM 集成**: coze-coding-dev-sdk
+- **短信服务**: 阿里云 SMS (alibabacloud_dysmsapi20170525)
+- **数据库**: Supabase (Auth + Database)
+- **对象存储**: S3 兼容存储 (coze-coding-dev-sdk S3SyncStorage)
+- **前端**: 原生 HTML/CSS/JavaScript (SPA)
+
+## 构建和运行命令
+```bash
+# 安装依赖
+pip install -r requirements.txt
+
+# 开发模式启动 (固定验证码 123456)
+DEV_MODE=true python3 app.py
+
+# 生产模式启动 (阿里云短信)
+DEV_MODE=false python3 app.py
+```
+应用监听 5000 端口。
+
+## 核心文件结构
+- `app.py` - Flask 主应用 (路由、认证、任务管理、S3 持久化、日志安全输出)
+- `src/pdf_to_skills.py` - PDF 提取、语义密度分析、知识融合、Skill 生成
+- `src/storage/database/supabase_client.py` - Supabase 客户端封装
+- `src/storage/database/model.py` - 数据库模型定义
+- `src/storage/s3_storage.py` - S3 对象存储服务层 (上传、下载、签名 URL)
+- `templates/index.html` - 前端 SPA 页面
+- `.env` - 环境变量配置 (阿里云 SMS 凭证等)
+
+## API 接口
+| 路由 | 方法 | 说明 |
+|------|------|------|
+| `/api/auth/send-code` | POST | 发送短信验证码 |
+| `/api/auth/verify-code` | POST | 验证码登录/注册 |
+| `/api/auth/logout` | POST | 退出登录 |
+| `/api/user/status` | GET | 获取用户状态 |
+| `/api/user/skills` | GET | 获取用户技能列表 |
+| `/api/upload` | POST | 上传 PDF/EPUB (需认证) |
+| `/api/status/<job_id>` | GET | 查询任务进度 |
+| `/api/stop/<job_id>` | POST | 停止任务 |
+| `/api/delete/<job_id>` | POST | 删除任务 |
+| `/download/<job_id>` | GET | 下载生成的 Skills ZIP |
+
+## 关键逻辑
+- **PDF 提取**: 先用 pdfplumber 提取文本，检测到 CID 编码乱码时自动切换 OCR 采样 + 页面分割策略
+- **Skill 生成**: 章节检测 → 语义密度分析 → LLM 生成结构化 Skill
+- **认证流程**: 开发模式用固定验证码，生产模式用阿里云短信
+- **任务配额**: 新用户默认 10 个免费任务
+- **日志安全**: 使用 `safe_log()` 替代 `print()`，防止后台进程 BrokenPipeError
+- **持久化存储**: 处理结果双写——本地 /tmp + S3 对象存储，数据库存储 S3 key
+  - 本地文件用于即时访问和热数据处理
+  - S3 用于长期持久化，即使 /tmp 被清理也能恢复
+  - 数据库 user_skills 表存储 zip_storage_key、metadata_storage_key、original_file_storage_key
+  - 下载接口优先从 S3 生成签名 URL，本地文件作为兼容回退
+  - 启动时先从磁盘恢复 jobs，再从数据库补充恢复（S3 数据不受 /tmp 清理影响）
+
+## 配置文件
+- `.env` - 环境变量 (不提交到 Git)
+- `.env.example` - 配置模板
+
+## 常见问题
+- **BrokenPipeError**: 已通过 `safe_log()` 修复，不要在后台进程中使用 `print()`
+- **PDF 中文乱码**: 自动检测 CID 编码，切换到 OCR 采样模式
+- **阿里云短信流控**: 新账号默认每小时 5 条，可在控制台申请提升

@@ -1,0 +1,36 @@
+# PDF2Skills Web Application Dependencies
+
+# Web Framework
+Flask==3.0.0
+Werkzeug==3.0.1
+
+# PDF Processing
+pdfplumber==0.10.3
+PyPDF2==3.0.1
+pypdf==3.17.0
+
+# LLM Integration
+coze-coding-dev-sdk>=0.5.0
+langchain-core>=0.1.0
+langchain>=0.1.0
+langchain-openai>=0.1.0
+
+# Additional LLM dependencies
+langgraph>=0.1.0
+pydantic>=2.0.0
+httpx>=0.24.0
+
+# Document Generation (required by coze-coding-dev_sdk)
+python-pptx==0.6.23
+python-docx>=0.8.11
+openpyxl>=3.1.0
+beautifulsoup4>=4.12.0
+lxml>=4.9.0
+markdown>=3.5.0
+reportlab>=4.0.0
+
+# Additional dependencies
+numpy>=1.24.0
+Pillow>=10.0.0
+requests>=2.31.0
+cssutils>=2.8.0

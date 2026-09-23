@@ -1,0 +1,214 @@
+"""
+S3 Object Storage Service for PDF2Skills.
+
+Provides persistent file storage using S3-compatible object storage,
+replacing the volatile /tmp directory for long-term data retention.
+
+Storage structure in S3 bucket:
+  skills/{user_id}/{job_id}/metadata.json  - Skill metadata
+  skills/{user_id}/{job_id}/output.zip     - Generated skills ZIP
+  skills/{user_id}/{job_id}/index.md       - Skills index file
+  uploads/{user_id}/{job_id}/{filename}    - Original uploaded PDF/EPUB
+"""
+
+import json
+import os
+from pathlib import Path
+from typing import Optional
+
+from coze_coding_dev_sdk.s3 import S3SyncStorage
+
+
+def safe_log(msg: str) -> None:
+    """Log safely, ignoring BrokenPipeError."""
+    try:
+        from app import app
+        app.logger.info(msg)
+    except (BrokenPipeError, OSError):
+        pass
+    except Exception:
+        try:
+            print(msg, flush=True)
+        except Exception:
+            pass
+
+
+# Module-level singleton
+_storage_instance: Optional[S3SyncStorage] = None
+
+
+def get_s3_storage() -> S3SyncStorage:
+    """Get or create the S3SyncStorage singleton instance."""
+    global _storage_instance
+    if _storage_instance is None:
+        _storage_instance = S3SyncStorage(
+            endpoint_url=os.getenv("COZE_BUCKET_ENDPOINT_URL"),
+            access_key="",
+            secret_key="",
+            bucket_name=os.getenv("COZE_BUCKET_NAME"),
+            region="cn-beijing",
+        )
+        safe_log("[S3Storage] Initialized S3SyncStorage client")
+    return _storage_instance
+
+
+def upload_job_outputs(user_id: str, job_id: str, output_dir: Path) -> dict:
+    """
+    Upload all job outputs to S3 after processing is complete.
+
+    Args:
+        user_id: User ID for organizing storage path
+        job_id: Job ID for unique identification
+        output_dir: Local directory containing job outputs
+
+    Returns:
+        dict with S3 keys for each uploaded file:
+            {
+                'zip_key': 'skills/xxx/yyy/output_a_b.zip',
+                'metadata_key': 'skills/xxx/yyy/metadata_a_b.json',
+                'index_key': 'skills/xxx/yyy/index_a_b.md' (optional)
+            }
+    """
+    storage = get_s3_storage()
+    keys = {}
+
+    # Upload ZIP file
+    zip_path = output_dir / "skills_output.zip"
+    if zip_path.exists():
+        with open(zip_path, "rb") as f:
+            zip_key = storage.upload_file(
+                file_content=f.read(),
+                file_name=f"skills/{user_id}/{job_id}/output.zip",
+                content_type="application/zip",
+            )
+        keys["zip_key"] = zip_key
+        safe_log(f"[S3Storage] Uploaded ZIP: {zip_key}")
+
+    # Upload metadata.json
+    metadata_path = output_dir / "metadata.json"
+    if metadata_path.exists():
+        with open(metadata_path, "r", encoding="utf-8") as f:
+            metadata_content = json.load(f)
+        metadata_bytes = json.dumps(metadata_content, ensure_ascii=False, indent=2).encode("utf-8")
+        metadata_key = storage.upload_file(
+            file_content=metadata_bytes,
+            file_name=f"skills/{user_id}/{job_id}/metadata.json",
+            content_type="application/json",
+        )
+        keys["metadata_key"] = metadata_key
+        safe_log(f"[S3Storage] Uploaded metadata: {metadata_key}")
+
+    # Upload index.md
+    index_path = output_dir / "index.md"
+    if index_path.exists():
+        with open(index_path, "rb") as f:
+            index_key = storage.upload_file(
+                file_content=f.read(),
+                file_name=f"skills/{user_id}/{job_id}/index.md",
+                content_type="text/markdown",
+            )
+        keys["index_key"] = index_key
+        safe_log(f"[S3Storage] Uploaded index: {index_key}")
+
+    safe_log(f"[S3Storage] Job {job_id}: uploaded {len(keys)} files to S3")
+    return keys
+
+
+def upload_original_file(user_id: str, job_id: str, file_path: Path) -> Optional[str]:
+    """
+    Upload the original PDF/EPUB file to S3 for potential re-processing.
+
+    Args:
+        user_id: User ID
+        job_id: Job ID
+        file_path: Local path to the uploaded file
+
+    Returns:
+        S3 key of the uploaded file, or None if upload failed
+    """
+    storage = get_s3_storage()
+
+    if not file_path.exists():
+        safe_log(f"[S3Storage] Original file not found: {file_path}")
+        return None
+
+    filename = file_path.name
+    # Determine content type
+    ext = file_path.suffix.lower()
+    content_types = {
+        ".pdf": "application/pdf",
+        ".epub": "application/epub+zip",
+    }
+    content_type = content_types.get(ext, "application/octet-stream")
+
+    with open(file_path, "rb") as f:
+        key = storage.upload_file(
+            file_content=f.read(),
+            file_name=f"uploads/{user_id}/{job_id}/{filename}",
+            content_type=content_type,
+        )
+
+    safe_log(f"[S3Storage] Uploaded original file: {key}")
+    return key
+
+
+def generate_download_url(s3_key: str, expire_time: int = 86400) -> Optional[str]:
+    """
+    Generate a presigned URL for downloading a file from S3.
+
+    Args:
+        s3_key: S3 object key
+        expire_time: URL expiration time in seconds (default: 24 hours)
+
+    Returns:
+        Presigned URL string, or None if generation failed
+    """
+    try:
+        storage = get_s3_storage()
+        url = storage.generate_presigned_url(key=s3_key, expire_time=expire_time)
+        safe_log(f"[S3Storage] Generated download URL (expires in {expire_time}s)")
+        return url
+    except Exception as e:
+        safe_log(f"[S3Storage] Failed to generate download URL: {e}")
+        return None
+
+
+def delete_job_files(s3_keys: list[str]) -> int:
+    """
+    Delete multiple files from S3.
+
+    Args:
+        s3_keys: List of S3 object keys to delete
+
+    Returns:
+        Number of successfully deleted files
+    """
+    storage = get_s3_storage()
+    deleted = 0
+    for key in s3_keys:
+        try:
+            storage.delete_file(file_key=key)
+            deleted += 1
+            safe_log(f"[S3Storage] Deleted: {key}")
+        except Exception as e:
+            safe_log(f"[S3Storage] Failed to delete {key}: {e}")
+    return deleted
+
+
+def read_metadata_from_s3(s3_key: str) -> Optional[dict]:
+    """
+    Read and parse metadata.json from S3.
+
+    Args:
+        s3_key: S3 object key for metadata.json
+
+    Returns:
+        Parsed metadata dict, or None if read failed
+    """
+    try:
+        storage = get_s3_storage()
+        data = storage.read_file(file_key=s3_key)
+        return json.loads(data.decode("utf-8"))
+    except Exception as e:
+        safe_log(f"[S3Storage] Failed to read metadata from S3: {e}")
+        return None
