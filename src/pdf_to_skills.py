@@ -91,6 +91,9 @@ class Skill:
     how_to_execute: str
     common_pitfalls: List[str]
     examples: List[str]
+    frameworks: List[str]        # Named frameworks from the book
+    decision_rules: List[str]    # Actionable decision rules
+    mental_models: List[str]     # Underlying mental models
     source_chapters: List[str]
 
     def to_markdown(self) -> str:
@@ -119,6 +122,24 @@ description: {self.description}
 
 {self.how_to_execute}
 
+## Key Frameworks
+"""
+        for fw in self.frameworks:
+            content += f"- {fw}\n"
+
+        content += """
+## Decision Rules
+"""
+        for rule in self.decision_rules:
+            content += f"- {rule}\n"
+
+        content += """
+## Mental Models
+"""
+        for model in self.mental_models:
+            content += f"- {model}\n"
+
+        content += """
 ## Common Pitfalls
 """
 
@@ -139,6 +160,7 @@ Generated from: {', '.join(self.source_chapters)}
 """
 
         return content
+
 
 
 # ============================================================================
@@ -962,8 +984,8 @@ class StandardSkillGenerator:
         full_text = '\n\n'.join(combined_content)
 
         # Limit text length
-        if len(full_text) > 3000:
-            full_text = full_text[:3000] + "..."
+        if len(full_text) > 8000:
+            full_text = full_text[:8000] + "..."
 
         safe_log(f"[SkillGenerator] Generating skill: {combined_title}")
 
@@ -991,6 +1013,19 @@ Your response MUST be in the following JSON format:
     ],
     "core_principle": "Explain the core concept or principle in 2-3 sentences",
     "how_to_execute": "Step-by-step instructions using imperative form (Analyze, Create, Validate, etc.)",
+    "frameworks": [
+        "Framework name: one-sentence explanation of what this framework is and when to use it",
+        "Another framework: ...",
+        "... (extract 3-5 named frameworks from the book)"
+    ],
+    "decision_rules": [
+        "Actionable rule: when X happens, do Y (or don't do Z)",
+        "... (extract 3-5 concrete decision rules)"
+    ],
+    "mental_models": [
+        "Mental model name: one-sentence explanation of the underlying principle",
+        "... (extract 2-4 core mental models)"
+    ],
     "common_pitfalls": [
         "Pitfall 1 and how to avoid it",
         "Pitfall 2 and how to avoid it",
@@ -1029,12 +1064,27 @@ Your response MUST be in the following JSON format:
    - Explain how to avoid each pitfall
    - Focus on practical issues developers face
 
-6. **Examples**:
+6. **Key Frameworks**:
+   - Extract 3-5 named frameworks from the book
+   - Each must have a clear name and one-sentence explanation
+   - Frameworks are reusable, structured ways of thinking (e.g., "SWOT", "Porter's Five Forces")
+
+7. **Decision Rules**:
+   - Extract 3-5 concrete, actionable decision rules
+   - Rules should be specific enough to apply directly (not vague advice)
+   - Format: "When X, do Y" or "Don't do Z because..."
+
+8. **Mental Models**:
+   - Extract 2-4 core mental models underlying the book's ideas
+   - These are deep, transferable principles that work across contexts
+   - Each should have a name and a one-sentence explanation
+
+9. **Examples**:
    - Provide 2-3 concrete examples
    - Examples should be realistic and detailed
    - Show when and how to apply the skill
 
-7. **Writing Style**:
+10. **Writing Style**:
    - Use imperative form throughout ("Analyze" not "Analyzing")
    - Be concise and actionable
    - Avoid generic filler content
@@ -1044,6 +1094,9 @@ Your response MUST be in the following JSON format:
 - [ ] skill_id is lowercase with hyphens
 - [ ] description starts with "Use this skill when"
 - [ ] use_when has 5+ specific scenarios
+- [ ] frameworks has 3+ named frameworks with explanations
+- [ ] decision_rules has 3+ actionable rules
+- [ ] mental_models has 2+ core models
 - [ ] how_to_execute uses imperative form
 - [ ] common_pitfalls includes 3+ items
 - [ ] examples are concrete and specific
@@ -1061,7 +1114,7 @@ Now convert the provided content into a standard Skill format. Output ONLY the J
                 messages=messages,
                 model="doubao-seed-2-0-lite-260215",
                 temperature=0.3,
-                max_completion_tokens=3000
+                max_completion_tokens=4000
             )
 
             result_text = self._extract_text_from_response(response)
@@ -1075,6 +1128,9 @@ Now convert the provided content into a standard Skill format. Output ONLY the J
                     use_when=result_data.get('use_when', []),
                     core_principle=result_data.get('core_principle', ''),
                     how_to_execute=result_data.get('how_to_execute', ''),
+                    frameworks=result_data.get('frameworks', []),
+                    decision_rules=result_data.get('decision_rules', []),
+                    mental_models=result_data.get('mental_models', []),
                     common_pitfalls=result_data.get('common_pitfalls', []),
                     examples=result_data.get('examples', []),
                     source_chapters=[c.title for c in chapter_group]
@@ -1127,6 +1183,9 @@ Now convert the provided content into a standard Skill format. Output ONLY the J
             use_when=chapter.trigger_scenarios if chapter.trigger_scenarios else ["When working with this topic"],
             core_principle=f"This skill covers key concepts from {chapter.title}.",
             how_to_execute="1. Understand the context\n2. Apply the relevant principles\n3. Validate the results",
+            frameworks=[],
+            decision_rules=[],
+            mental_models=[],
             common_pitfalls=["Not understanding the context", "Skipping validation steps", "Overlooking edge cases"],
             examples=[f"Example: Apply this to {chapter.title}"],
             source_chapters=[c.title for c in chapter_group]
