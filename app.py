@@ -983,25 +983,60 @@ def download_result(job_id):
         safe_log(f"[Download] S3 lookup failed, falling back to local: {e}")
 
     # Fallback: local file
-    if job_id not in jobs:
-        return jsonify({'error': 'Job not found'}), 404
+    output_file = None
+    filename = 'skills_output.zip'
 
-    job = jobs[job_id]
+    if job_id in jobs:
+        job = jobs[job_id]
+        if job['status'] != 'completed':
+            return jsonify({'error': 'Processing not completed'}), 400
+        output_file = Path(job['output_file'])
+        filename = f"{Path(job['filename']).stem}_skills.zip"
+    else:
+        # Flask restarted - try to find on disk directly
+        safe_log(f"[Download] Job {job_id} not in memory, searching disk...")
+        candidate = OUTPUT_FOLDER / job_id / 'skills_output.zip'
+        if candidate.exists():
+            output_file = candidate
+            # Try to get filename from metadata
+            metadata_file = OUTPUT_FOLDER / job_id / 'metadata.json'
+            if metadata_file.exists():
+                try:
+                    with open(metadata_file, 'r', encoding='utf-8') as f:
+                        meta = json.load(f)
+                    source = meta.get('source', '')
+                    if source:
+                        filename = f"{Path(source).stem}_skills.zip"
+                except Exception:
+                    pass
 
-    if job['status'] != 'completed':
-        return jsonify({'error': 'Processing not completed'}), 400
-
-    output_file = Path(job['output_file'])
-
-    if not output_file.exists():
+    if not output_file or not output_file.exists():
         return jsonify({'error': 'Output file not found'}), 404
 
     return send_file(
         output_file,
         as_attachment=True,
-        download_name=f"{Path(job['filename']).stem}_skills.zip",
+        download_name=filename,
         mimetype='application/zip'
     )
+
+@app.route('/api/local-download/<path:filename>')
+def local_download(filename):
+    """General local file download route (for local storage mode)."""
+    from pathlib import Path
+    local_root = Path("data") / "storage"
+    file_path = local_root / filename
+
+    if not file_path.exists():
+        return jsonify({'error': f'File not found: {filename}'}), 404
+
+    return send_file(
+        str(file_path),
+        as_attachment=True,
+        download_name=Path(filename).name,
+        mimetype='application/zip' if filename.endswith('.zip') else None
+    )
+
 
 @app.route('/api/jobs')
 def list_jobs():

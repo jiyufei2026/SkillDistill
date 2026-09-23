@@ -234,12 +234,12 @@ def generate_download_url(s3_key: str, expire_time: int = 86400) -> Optional[str
                     return send_file(str(path), as_attachment=True)
 
                 app.add_url_rule(
-                    f"/api/local-download/{s3_key.replace('/', '_')}",
+                    f"/api/local-download/{s3_key}",
                     endpoint=route_key,
                     view_func=_local_download,
                 )
 
-            url = f"/api/local-download/{s3_key.replace('/', '_')}"
+            url = f"/api/local-download/{s3_key}"
             safe_log(f"[LocalStorage] Generated local download URL: {url}")
             return url
         except Exception as e:
