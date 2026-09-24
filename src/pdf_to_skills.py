@@ -126,7 +126,18 @@ description: {self.description}
             for i, step in enumerate(self.how_to_execute, 1):
                 content += f"{i}. {step}\n"
         else:
-            content += f"{self.how_to_execute}\n"
+            # It's a string - try to split into numbered steps
+            import re
+            step_text = str(self.how_to_execute).strip()
+            # Check if it has numbered steps like "1. xxx 2. yyy"
+            if re.search(r'\d+\.', step_text):
+                # Split by numbered pattern
+                steps = re.split(r'\d+\.\s*', step_text)
+                steps = [s.strip() for s in steps if s.strip()]
+                for i, step in enumerate(steps, 1):
+                    content += f"{i}. {step}\n"
+            else:
+                content += f"{step_text}\n"
 
         content += """
 ## 关键框架
@@ -158,7 +169,11 @@ description: {self.description}
 """
 
         for i, example in enumerate(self.examples, 1):
-            content += f"案例 {i}: {example}\n"
+            # Strip existing "案例 X:" or "Example X:" prefix from the content
+            import re
+            cleaned = re.sub(r'^案例\s*\d+[：:]\s*', '', str(example).strip())
+            cleaned = re.sub(r'^Example\s*\d+:\s*', '', cleaned, flags=re.IGNORECASE)
+            content += f"案例 {i}: {cleaned}\n"
 
         content += f"""
 ---
@@ -1305,20 +1320,46 @@ class BookSkillBuilder:
 
         # Extract terms from mental models and frameworks
         terms = []
+        seen = set()
         for skill in skills:
+            # Extract from mental models
             for model in skill.mental_models:
-                # Extract the name part (before the colon)
-                if ":" in model:
-                    name = model.split(":", 1)[0].strip()
-                    desc = model.split(":", 1)[1].strip()
-                    terms.append((name, desc))
+                # Support both Chinese and English colons
+                parts = None
+                if "：" in model:
+                    parts = model.split("：", 1)
+                elif ":" in model:
+                    parts = model.split(":", 1)
+                if parts and len(parts) == 2:
+                    name = parts[0].strip()
+                    desc = parts[1].strip()
+                    if name not in seen and len(name) > 1:
+                        seen.add(name)
+                        terms.append((name, desc))
+
+            # Also extract from frameworks
+            for fw in skill.frameworks:
+                parts = None
+                if "：" in fw:
+                    parts = fw.split("：", 1)
+                elif ":" in fw:
+                    parts = fw.split(":", 1)
+                if parts and len(parts) == 2:
+                    name = parts[0].strip()
+                    desc = parts[1].strip()
+                    if name not in seen and len(name) > 1:
+                        seen.add(name)
+                        terms.append((name, desc))
 
         for name, desc in terms:
             lines.append(f"## {name}")
             lines.append(f"{desc}")
             lines.append("")
 
-        return "\n".join(lines) if terms else f"# 词汇表 — 《{self.book_title}》\n\n（暂未提取到关键术语）"
+        if not terms:
+            lines.append("（暂未提取到关键术语）")
+
+        return "\n".join(lines)
 
     def _build_patterns(self, skills: List[Skill]) -> str:
         """Build patterns.md from all skills."""
