@@ -642,11 +642,30 @@ def process_pdf(job_id, pdf_path, language, user_id, token):
 
     except Exception as e:
         import traceback
+        import shutil
         error_msg = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
         jobs[job_id]['status'] = 'failed'
         jobs[job_id]['error'] = error_msg
         jobs[job_id]['current_step'] = 'Error occurred'
         safe_log(f"Error in process_pdf: {error_msg}")
+
+        # Clean up partial output files to save disk space
+        try:
+            output_dir = OUTPUT_FOLDER / job_id
+            if output_dir.exists():
+                # Don't delete the whole directory - just clean up partial outputs
+                # Keep the directory structure for debugging, but remove large files
+                for item in output_dir.iterdir():
+                    if item.is_file() and item.name != 'metadata.json':
+                        item.unlink()
+                        safe_log(f"[Cleanup] Removed partial file: {item.name}")
+                # Also clean up chapters directory if it exists
+                chapters_dir = output_dir / "chapters"
+                if chapters_dir.exists():
+                    shutil.rmtree(chapters_dir)
+                    safe_log(f"[Cleanup] Removed partial chapters directory")
+        except Exception as cleanup_error:
+            safe_log(f"[Cleanup] Warning: failed to clean up temp files: {cleanup_error}")
 
 def create_zip(source_dir, zip_path, exclude=None):
     """Create a ZIP file from directory"""
