@@ -97,69 +97,77 @@ class Skill:
     source_chapters: List[str]
 
     def to_markdown(self) -> str:
-        """Convert skill to standard Markdown format with YAML frontmatter."""
+        """Convert skill to standard Markdown format (Chinese)."""
         content = f"""---
 name: {self.name}
 description: {self.description}
 ---
 
-# {self.name.replace('-', ' ').title()}
+# {self.name}
 
 {self.description}
 
-## When to Use
+## 什么时候用
 """
 
         for scenario in self.use_when:
             content += f"- {scenario}\n"
 
         content += f"""
-## Core Principle
+## 核心原则
 
 {self.core_principle}
 
-## How to Execute
+## 执行步骤
 
-{self.how_to_execute}
+"""
+        # Handle how_to_execute: could be a string or a list
+        if isinstance(self.how_to_execute, list):
+            for i, step in enumerate(self.how_to_execute, 1):
+                content += f"{i}. {step}\n"
+        else:
+            content += f"{self.how_to_execute}\n"
 
-## Key Frameworks
+        content += """
+## 关键框架
 """
         for fw in self.frameworks:
             content += f"- {fw}\n"
 
         content += """
-## Decision Rules
+## 决策规则
 """
         for rule in self.decision_rules:
             content += f"- {rule}\n"
 
         content += """
-## Mental Models
+## 心智模型
 """
         for model in self.mental_models:
             content += f"- {model}\n"
 
         content += """
-## Common Pitfalls
+## 常见坑点
 """
 
         for pitfall in self.common_pitfalls:
             content += f"- {pitfall}\n"
 
         content += """
-## Examples
+## 案例
 """
 
         for i, example in enumerate(self.examples, 1):
-            content += f"Example {i}: {example}\n"
+            content += f"案例 {i}: {example}\n"
 
         content += f"""
 ---
 
-Generated from: {', '.join(self.source_chapters)}
+来源章节: {', '.join(self.source_chapters)}
 """
 
         return content
+
 
 
 
@@ -990,51 +998,51 @@ class StandardSkillGenerator:
         safe_log(f"[SkillGenerator] Generating skill: {combined_title}")
 
         # Use LLM to generate standard skill
-        system_prompt = f"""You are an expert at creating Claude Code Skills that follow Anthropic's official Skill guide.
+        system_prompt = f"""你是一个擅长创建 Claude Code 技能的专家，熟悉 Anthropic 官方的技能指南。
 
-Your task is to convert the provided chapter content into a structured Skill format.
+你的任务是把提供的章节内容转换成结构化的技能格式。
 
-## Language
-{self.language}
+## 语言要求
+所有输出内容必须用中文填写。
 
-## Skill Format Requirements
+## 技能格式要求
 
-Your response MUST be in the following JSON format:
+你的回复必须是以下 JSON 格式：
 {{
-    "skill_id": "skill-name-in-kebab-case",
-    "name": "Skill Name (descriptive and memorable)",
-    "description": "Use this skill when [specific scenarios]. This skill covers [what it does].",
+    "skill_id": "skill-name-用连字符连接的英文",
+    "name": "技能名称（简洁好记）",
+    "description": "当遇到[具体场景]时使用这个技能。这个技能涵盖了[主要内容]。",
     "use_when": [
-        "Specific scenario 1",
-        "Specific scenario 2",
-        "Specific scenario 3",
-        "Specific scenario 4",
-        "Specific scenario 5"
+        "具体场景 1",
+        "具体场景 2",
+        "具体场景 3",
+        "具体场景 4",
+        "具体场景 5"
     ],
-    "core_principle": "Explain the core concept or principle in 2-3 sentences",
-    "how_to_execute": "Step-by-step instructions using imperative form (Analyze, Create, Validate, etc.)",
+    "core_principle": "用 2-3 句话解释核心概念或原则",
+    "how_to_execute": "用祈使句写的分步操作指南（分析、创建、验证等）",
     "frameworks": [
-        "Framework name: one-sentence explanation of what this framework is and when to use it",
-        "Another framework: ...",
-        "... (extract 3-5 named frameworks from the book)"
+        "框架名称：一句话解释这个框架是什么、什么时候用",
+        "另一个框架：...",
+        "...（从书中提取 3-5 个命名框架）"
     ],
     "decision_rules": [
-        "Actionable rule: when X happens, do Y (or don't do Z)",
-        "... (extract 3-5 concrete decision rules)"
+        "可执行的规则：当发生 X 时，做 Y（或者不要做 Z）",
+        "...（提取 3-5 条具体的决策规则）"
     ],
     "mental_models": [
-        "Mental model name: one-sentence explanation of the underlying principle",
-        "... (extract 2-4 core mental models)"
+        "心智模型名称：一句话解释底层原理",
+        "...（提取 2-4 个核心心智模型）"
     ],
     "common_pitfalls": [
-        "Pitfall 1 and how to avoid it",
-        "Pitfall 2 and how to avoid it",
-        "Pitfall 3 and how to avoid it"
+        "坑点 1：以及如何避免",
+        "坑点 2：以及如何避免",
+        "坑点 3：以及如何避免"
     ],
     "examples": [
-        "Example 1: [Concrete example]",
-        "Example 2: [Concrete example]",
-        "Example 3: [Concrete example]"
+        "案例 1：[具体例子]",
+        "案例 2：[具体例子]",
+        "案例 3：[具体例子]"
     ]
 }}
 
@@ -1289,9 +1297,9 @@ class BookSkillBuilder:
     def _build_glossary(self, skills: List[Skill]) -> str:
         """Build glossary.md from all skills."""
         lines = [
-            f"# Glossary — {self.book_title}",
+            f"# 词汇表 — 《{self.book_title}》",
             "",
-            "Key terms and concepts from the book.",
+            "本书的关键术语和概念解释。",
             "",
         ]
 
@@ -1310,7 +1318,7 @@ class BookSkillBuilder:
             lines.append(f"{desc}")
             lines.append("")
 
-        return "\n".join(lines) if terms else f"# Glossary — {self.book_title}\n\n(No glossary entries extracted.)"
+        return "\n".join(lines) if terms else f"# 词汇表 — 《{self.book_title}》\n\n（暂未提取到关键术语）"
 
     def _build_patterns(self, skills: List[Skill]) -> str:
         """Build patterns.md from all skills."""
