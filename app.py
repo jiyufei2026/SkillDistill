@@ -989,15 +989,22 @@ def get_skill_file(job_id, skill_file):
     except ValueError:
         return jsonify({'error': 'Invalid skill file path'}), 400
 
+    # If file not found directly, try searching in chapters/ directory
     if not skill_path.exists():
-        return jsonify({'error': 'Skill file not found'}), 404
+        chapters_dir = skills_dir / 'chapters'
+        if chapters_dir.exists():
+            # Find chapter file that contains the skill_file name (ignoring number prefix)
+            for chapter_file in chapters_dir.glob('*.md'):
+                if skill_file.lower() in chapter_file.stem.lower():
+                    skill_path = chapter_file
+                    break
 
     # If skill_file is a directory, try to read SKILL.md from it
-    if skill_path.is_dir():
+    if skill_path.exists() and skill_path.is_dir():
         skill_path = skill_path / 'SKILL.md'
 
     if not skill_path.exists():
-        return jsonify({'error': 'SKILL.md not found in skill directory'}), 404
+        return jsonify({'error': 'Skill file not found'}), 404
 
     with open(skill_path, 'r', encoding='utf-8') as f:
         content = f.read()
