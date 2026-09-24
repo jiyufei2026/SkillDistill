@@ -4311,7 +4311,7 @@
                                 pdfName: skill.pdf_name || '',
                                 originalName: skill.original_filename || '',
                                 skills: skill.skills_count || 0,
-                                date: skill.created_at ? new Date(skill.created_at).toLocaleDateString('zh-CN') : '',
+                                date: skill.created_at ? new Date(skill.created_at).toLocaleString('zh-CN', {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '',
                                 status: status,
                                 progress: skill.progress || 0,
                                 currentStep: skill.current_step || '',
