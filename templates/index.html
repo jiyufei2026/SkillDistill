@@ -4059,9 +4059,24 @@
 
         <!-- My Skills Page -->
         <div class="page" id="myskillsPage">
-            <!-- Skills Count -->
-            <div style="margin-bottom: 24px;">
+            <!-- Skills Count + Refresh -->
+            <div style="margin-bottom: 24px; display: flex; justify-content: space-between; align-items: center;">
                 <span class="books-count" id="booksCount">共 0 锭藏金</span>
+                <button onclick="refreshBookList()" style="
+                    background: rgba(212, 175, 55, 0.1);
+                    border: 1px solid rgba(212, 175, 55, 0.3);
+                    color: rgba(212, 175, 55, 0.8);
+                    padding: 6px 12px;
+                    border-radius: 6px;
+                    cursor: pointer;
+                    font-size: 13px;
+                    display: flex;
+                    align-items: center;
+                    gap: 6px;
+                " title="刷新列表">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+                    刷新
+                </button>
             </div>
 
             <!-- Books Grid -->
@@ -4390,6 +4405,12 @@
                 statusText.textContent = `处理中 (${progress}%)`;
                 console.log(`✓ Updated status text to: 处理中 (${progress}%)`);
             }
+        }
+
+        // Refresh book list from server
+        async function refreshBookList() {
+            await loadUserSkills();
+            showAlert('列表已刷新', 'success');
         }
 
         // Render books — 金锭卡片
