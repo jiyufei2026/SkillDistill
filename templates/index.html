@@ -2065,6 +2065,19 @@
             line-height: 1.4;
         }
 
+        .book-card-delete {
+            position: absolute;
+            bottom: 8px;
+            right: 12px;
+            font-size: 11px;
+            color: rgba(255, 255, 255, 0.3);
+            cursor: pointer;
+            transition: color 0.2s;
+        }
+        .book-card-delete:hover {
+            color: rgba(255, 100, 100, 0.8);
+        }
+
         /* Card-internal progress bar */
         .book-card-processing .progress-bar-container {
             background: rgba(255, 255, 255, 0.06);
@@ -4533,6 +4546,7 @@
                     ${processingHtml}
                     ${errorHtml}
                     ${ingotBarHtml}
+                    <div class="book-card-delete" onclick="event.stopPropagation(); deleteBook(${index})">删除</div>
                 </div>
                 `;
             }).join('');
