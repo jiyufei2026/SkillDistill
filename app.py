@@ -515,11 +515,15 @@ def process_pdf(job_id, pdf_path, language, user_id, token):
             return
 
         # Create pipeline instance with progress callback
+        # Use original filename (without extension) as book title
+        original_filename = jobs[job_id].get('original_filename', jobs[job_id]['filename'])
+        book_title = Path(original_filename).stem
         pipeline = PDF2SkillsPipeline(
             pdf_path,
             output_dir,
             language,
-            progress_callback=update_progress
+            progress_callback=update_progress,
+            book_title=book_title
         )
 
         # Update progress

@@ -1236,53 +1236,55 @@ class BookSkillBuilder:
         return files
 
     def _build_core_skill_md(self, skills: List[Skill]) -> str:
-        """Build the core SKILL.md (index + overview)."""
+        """Build the core SKILL.md (index + overview) in Chinese."""
         lines = [
             "---",
             f"name: {self.book_title}",
-            f"description: Use this skill when working with topics from {self.book_title}. Covers core frameworks, decision rules, and mental models from the book.",
+            f"description: 从《{self.book_title}》提炼的核心技能包，包含关键框架、决策规则和心智模型。",
             "---",
             "",
-            f"# {self.book_title}",
+            f"# 《{self.book_title}》",
             "",
-            f'This skill is derived from the book "{self.book_title}". It contains the core frameworks, decision rules, and mental models extracted from the text.', 
+            f"本技能包从《{self.book_title}》中提炼而成，包含全书的核心框架、决策规则和心智模型，可直接用于实战决策。",
             "",
-            "## When to Use",
-            "- When you need to apply concepts from this book to a real situation",
-            "- When you're making decisions in this domain and need a framework",
-            "- When you want to reference the core principles from the book",
+            "## 什么时候用",
+            "- 当你需要把书中的理念应用到实际场景时",
+            "- 当你在这个领域做决策，需要一个思考框架时",
+            "- 当你想快速回顾这本书的核心原则时",
             "",
-            "## Core Frameworks Index",
+            "## 核心框架索引",
         ]
 
         for i, skill in enumerate(skills):
-            lines.append(f"{i+1}. **{skill.name}** — [details](chapters/{i+1:02d}-{skill.skill_id}.md)")
-            lines.append(f"   {skill.description[:120]}...")
+            lines.append(f"{i+1}. **{skill.name}** — [详情](chapters/{i+1:02d}-{skill.skill_id}.md)")
+            desc = skill.description[:100] if skill.description else ""
+            lines.append(f"   {desc}...")
             lines.append("")
 
         lines.extend([
-            "## Quick Decision Guide",
+            "## 快速决策指南",
             "",
-            "| If you're... | See |",
-            "|--------------|-----|",
+            "| 如果你在... | 看这里 |",
+            "|--------------|--------|",
         ])
 
         for i, skill in enumerate(skills):
-            scenario = skill.use_when[0] if skill.use_when else "Various scenarios"
-            lines.append(f"| {scenario[:60]} | [Chapter {i+1}](chapters/{i+1:02d}-{skill.skill_id}.md) |")
+            scenario = skill.use_when[0] if skill.use_when else "各种场景"
+            lines.append(f"| {scenario[:50]} | [第{i+1}章](chapters/{i+1:02d}-{skill.skill_id}.md) |")
 
         lines.extend([
             "",
-            "## Additional Resources",
-            "- [Glossary](glossary.md) — Key terms and definitions",
-            "- [Patterns](patterns.md) — Common patterns and techniques",
-            "- [Cheatsheet](cheatsheet.md) — One-page quick reference",
+            "## 附加资源",
+            "- [词汇表](glossary.md) — 关键术语和定义",
+            "- [模式与技巧](patterns.md) — 常见模式和方法论",
+            "- [速查表](cheatsheet.md) — 一页纸快速参考",
             "",
             "---",
-            f"*Generated from {self.book_title}*",
+            f"*从《{self.book_title}》生成*",
         ])
 
         return "\n".join(lines)
+
 
     def _build_glossary(self, skills: List[Skill]) -> str:
         """Build glossary.md from all skills."""
@@ -1313,9 +1315,9 @@ class BookSkillBuilder:
     def _build_patterns(self, skills: List[Skill]) -> str:
         """Build patterns.md from all skills."""
         lines = [
-            f"# Patterns & Techniques — {self.book_title}",
+            f"# 模式与技巧 — 《{self.book_title}》",
             "",
-            "Common patterns, techniques, and best practices from the book.",
+            "本书中的常见模式、方法论和最佳实践。",
             "",
         ]
 
@@ -1331,11 +1333,11 @@ class BookSkillBuilder:
     def _build_cheatsheet(self, skills: List[Skill]) -> str:
         """Build cheatsheet.md (one-page quick reference)."""
         lines = [
-            f"# Cheatsheet — {self.book_title}",
+            f"# 速查表 — 《{self.book_title}》",
             "",
-            "Quick reference: core rules at a glance.",
+            "一页纸快速参考：核心规则一目了然。",
             "",
-            "## Decision Rules",
+            "## 决策规则",
         ]
 
         for skill in skills:
@@ -1344,7 +1346,7 @@ class BookSkillBuilder:
 
         lines.extend([
             "",
-            "## Common Pitfalls to Avoid",
+            "## 常见坑点",
         ])
 
         for skill in skills:
@@ -1353,7 +1355,7 @@ class BookSkillBuilder:
 
         lines.extend([
             "",
-            "## Mental Models",
+            "## 心智模型",
         ])
 
         for skill in skills:
@@ -1383,7 +1385,8 @@ class PDF2SkillsPipeline:
         language: str = "English",
         batch_size: int = 5,
         max_workers: int = 3,
-        progress_callback=None
+        progress_callback=None,
+        book_title: str = None
     ):
         """
         Initialize pipeline.
@@ -1395,6 +1398,7 @@ class PDF2SkillsPipeline:
             batch_size: Number of chapters to analyze in one batch
             max_workers: Maximum number of concurrent workers
             progress_callback: Optional callback function(progress, step) to update progress
+            book_title: Optional book title (overrides pdf_path.stem)
         """
         self.pdf_path = Path(pdf_path)
         self.output_dir = Path(output_dir)
@@ -1402,6 +1406,7 @@ class PDF2SkillsPipeline:
         self.batch_size = batch_size
         self.max_workers = max_workers
         self.progress_callback = progress_callback
+        self.book_title = book_title
 
         # Initialize LLM client
         ctx = Context(
@@ -1519,9 +1524,10 @@ class PDF2SkillsPipeline:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         # Build layered structure
+        book_title = self.book_title or self.pdf_path.stem.replace('-', ' ').title()
         builder = BookSkillBuilder(
             llm_client=self.llm_client,
-            book_title=self.pdf_path.stem.replace('-', ' ').title(),
+            book_title=book_title,
             language=self.language
         )
         layered = builder.build(skills_to_save, results.get('stages', {}).get('groups', []))
