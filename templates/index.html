@@ -1888,7 +1888,7 @@
         .book-card {
             background: rgba(35, 30, 18, 0.88);
             border: 2px solid rgba(212, 175, 55, 0.2);
-            border-radius: 6px;
+            border-radius: 8px;
             padding: 0;
             overflow: hidden;
             position: relative;
@@ -1896,6 +1896,13 @@
             transition: all 0.35s ease;
             display: flex;
             flex-direction: column;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+        }
+        
+        .book-card:hover {
+            border-color: rgba(212, 175, 55, 0.4);
+            box-shadow: 0 8px 24px rgba(212, 175, 55, 0.15);
+            transform: translateY(-2px);
         }
 
         .book-card::after {
@@ -1947,8 +1954,8 @@
         /* 日期+状态合一 */
         .book-card-summary {
             font-size: 12px;
-            color: rgba(220, 200, 160, 0.5);
-            line-height: 1.5;
+            color: rgba(220, 200, 160, 0.7);
+            line-height: 1.6;
             margin: 12px 18px 0 18px;
             display: -webkit-box;
             -webkit-line-clamp: 2;
