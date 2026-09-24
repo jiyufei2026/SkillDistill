@@ -946,7 +946,13 @@ def local_download(filename):
 @app.route('/api/jobs')
 def list_jobs():
     """List all jobs (for debugging)"""
-    return jsonify(list(jobs.values()))
+    # Filter out non-serializable fields (like Thread objects)
+    serializable_jobs = []
+    for job in jobs.values():
+        clean_job = {k: v for k, v in job.items()
+                     if k != 'thread'}
+        serializable_jobs.append(clean_job)
+    return jsonify(serializable_jobs)
 
 @app.route('/api/metadata/<job_id>')
 def get_metadata(job_id):
