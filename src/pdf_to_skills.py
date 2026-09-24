@@ -1577,7 +1577,7 @@ class PDF2SkillsPipeline:
 
         # Stage 1: Extract PDF
         safe_log("[Stage 1/4] Extracting PDF...")
-        if self.progress_callback and not self.progress_callback(20, "Extracting text from PDF..."):
+        if self.progress_callback and not self.progress_callback(20, "正在解析 PDF 文本..."):
             safe_log("[Pipeline] Stopped at Stage 1")
             return results
         extractor = PDFExtractor(self.pdf_path)
@@ -1586,7 +1586,7 @@ class PDF2SkillsPipeline:
 
         # Stage 2: Analyze semantic density (optimized)
         safe_log("\n[Stage 2/4] Analyzing semantic density...")
-        if self.progress_callback and not self.progress_callback(50, "Analyzing semantic density..."):
+        if self.progress_callback and not self.progress_callback(50, "正在分析内容密度..."):
             safe_log("[Pipeline] Stopped at Stage 2")
             return results
         analyzer = SemanticDensityAnalyzer(
@@ -1602,7 +1602,7 @@ class PDF2SkillsPipeline:
 
         # Stage 3: Fuse knowledge
         safe_log("\n[Stage 3/4] Fusing knowledge...")
-        if self.progress_callback and not self.progress_callback(70, "Fusing knowledge..."):
+        if self.progress_callback and not self.progress_callback(70, "正在整合知识框架..."):
             safe_log("[Pipeline] Stopped at Stage 3")
             return results
         fuser = KnowledgeFuser()
@@ -1611,7 +1611,7 @@ class PDF2SkillsPipeline:
 
         # Stage 4: Generate skills
         safe_log("\n[Stage 4/4] Generating skills...")
-        if self.progress_callback and not self.progress_callback(80, "Generating skills..."):
+        if self.progress_callback and not self.progress_callback(80, "正在生成技能文档..."):
             safe_log("[Pipeline] Stopped at Stage 4")
             return results
         generator = StandardSkillGenerator(self.llm_client, self.language)
@@ -1621,7 +1621,7 @@ class PDF2SkillsPipeline:
             # Check if should stop before generating each skill
             if self.progress_callback:
                 progress = 80 + (i + 1) / total_groups * 10  # 80% to 90%
-                if not self.progress_callback(int(progress), f"Generating skill {i+1}/{total_groups}..."):
+                if not self.progress_callback(int(progress), f"正在生成第 {i+1}/{total_groups} 个技能..."):
                     safe_log(f"[Pipeline] Stopped at skill {i+1}/{total_groups}")
                     break
             safe_log(f"  Generating skill {i+1}/{total_groups}...")

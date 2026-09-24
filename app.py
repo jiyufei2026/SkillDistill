@@ -202,7 +202,7 @@ def restore_jobs_from_disk():
                         'filename': metadata.get('source', Path(metadata.get('source', '')).name),
                         'uploaded_at': metadata.get('generated_at', ''),
                         'progress': 100,
-                        'current_step': 'Completed',
+                        'current_step': '处理完成',
                         'output_file': str(job_dir / 'skills_output.zip'),
                         'download_url': f'/download/{job_id}',
                         'total_skills': metadata.get('total_skills', 0)
@@ -252,7 +252,7 @@ def restore_jobs_from_database():
                 'filename': record.get('pdf_name', 'unknown.pdf'),
                 'uploaded_at': record.get('created_at', ''),
                 'progress': 100,
-                'current_step': 'Completed',
+                'current_step': '处理完成',
                 'output_file': str(OUTPUT_FOLDER / job_id / 'skills_output.zip'),
                 'download_url': f'/download/{job_id}',
                 'total_skills': record.get('skills_count', 0),
@@ -378,14 +378,14 @@ def process_pdf(job_id, pdf_path, language, user_id, token):
 
         # Initialize pipeline with progress callback
         jobs[job_id]['status'] = 'processing'
-        jobs[job_id]['current_step'] = 'Initializing pipeline...'
+        jobs[job_id]['current_step'] = '正在初始化处理流程...'
         jobs[job_id]['progress'] = 5
         safe_log(f"[Process] Job {job_id}: Starting pipeline (progress: 5%)")
 
         # Check if should stop before starting
         if jobs[job_id].get('should_stop', False):
             jobs[job_id]['status'] = 'stopped'
-            jobs[job_id]['current_step'] = 'Stopped by user'
+            jobs[job_id]['current_step'] = '已手动停止'
             safe_log(f"[Process] Job {job_id} stopped before starting")
             return
 
@@ -402,7 +402,7 @@ def process_pdf(job_id, pdf_path, language, user_id, token):
         )
 
         # Update progress
-        if not update_progress(10, "Extracting text from PDF..."):
+        if not update_progress(10, "正在解析 PDF 文本..."):
             return
         safe_log(f"[Process] Job {job_id}: Extracting PDF (progress: 10%)")
 
@@ -414,19 +414,19 @@ def process_pdf(job_id, pdf_path, language, user_id, token):
         # Check if should stop after pipeline run
         if jobs[job_id].get('should_stop', False):
             jobs[job_id]['status'] = 'stopped'
-            jobs[job_id]['current_step'] = 'Stopped by user'
+            jobs[job_id]['current_step'] = '已手动停止'
             safe_log(f"[Process] Job {job_id} stopped after pipeline run")
             return
 
         # Update progress
-        jobs[job_id]['current_step'] = 'Saving generated skills...'
+        jobs[job_id]['current_step'] = '正在保存生成的技能包...'
         jobs[job_id]['progress'] = 90
         safe_log(f"[Process] Job {job_id}: Saving skills (progress: 90%)")
 
         pipeline.save_results(results)
 
         # Create ZIP file
-        jobs[job_id]['current_step'] = 'Creating download package...'
+        jobs[job_id]['current_step'] = '正在打包下载文件...'
         jobs[job_id]['progress'] = 95
         safe_log(f"[Process] Job {job_id}: Creating ZIP (progress: 95%)")
 
@@ -436,7 +436,7 @@ def process_pdf(job_id, pdf_path, language, user_id, token):
         # Complete
         jobs[job_id]['status'] = 'completed'
         jobs[job_id]['progress'] = 100
-        jobs[job_id]['current_step'] = 'Completed'
+        jobs[job_id]['current_step'] = '处理完成'
         jobs[job_id]['output_file'] = str(zip_path)
         jobs[job_id]['download_url'] = f'/download/{job_id}'
         jobs[job_id]['total_skills'] = results['stages']['generation']['skills']
@@ -446,7 +446,7 @@ def process_pdf(job_id, pdf_path, language, user_id, token):
         # Upload outputs to S3 for persistent storage
         s3_keys = {}
         try:
-            jobs[job_id]['current_step'] = 'Uploading to cloud storage...'
+            jobs[job_id]['current_step'] = '正在上传到云端存储...'
             s3_keys = upload_job_outputs(user_id, job_id, output_dir)
             safe_log(f"[S3] Job {job_id}: uploaded {len(s3_keys)} files to S3")
         except Exception as s3_error:
@@ -508,7 +508,7 @@ def process_pdf(job_id, pdf_path, language, user_id, token):
         error_msg = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
         jobs[job_id]['status'] = 'failed'
         jobs[job_id]['error'] = error_msg
-        jobs[job_id]['current_step'] = 'Error occurred'
+        jobs[job_id]['current_step'] = '处理出错'
         safe_log(f"Error in process_pdf: {error_msg}")
 
         # Clean up partial output files to save disk space
@@ -671,7 +671,7 @@ def get_status(job_id):
                         'filename': metadata.get('source', Path(metadata.get('source', '')).name),
                         'uploaded_at': metadata.get('generated_at', ''),
                         'progress': 100,
-                        'current_step': 'Completed',
+                        'current_step': '处理完成',
                         'output_file': str(output_dir / 'skills_output.zip'),
                         'download_url': f'/download/{job_id}',
                         'total_skills': metadata.get('total_skills', 0)
@@ -684,7 +684,7 @@ def get_status(job_id):
                         'job_id': job_id,
                         'status': 'completed',
                         'progress': 100,
-                        'current_step': 'Completed',
+                        'current_step': '处理完成',
                         'filename': jobs[job_id]['filename'],
                         'download_url': jobs[job_id]['download_url'],
                         'total_skills': jobs[job_id]['total_skills']
@@ -759,7 +759,7 @@ def stop_job(job_id):
     # Set stop flag
     job['should_stop'] = True
     job['status'] = 'stopped'
-    job['current_step'] = 'Stopped by user'
+    job['current_step'] = '已手动停止'
 
     safe_log(f"[Stop] ✓ Job {job_id} stopped by user")
 
@@ -768,7 +768,7 @@ def stop_job(job_id):
     # Set stop flag
     job['should_stop'] = True
     job['status'] = 'stopped'
-    job['current_step'] = 'Stopped by user'
+    job['current_step'] = '已手动停止'
     safe_log(f"[Stop] Job {job_id} stopped by user")
 
     return jsonify({
