@@ -75,8 +75,8 @@ from datetime import datetime, timedelta
 # Enable dev mode for testing (set to False in production)
 DEV_MODE = os.getenv('DEV_MODE', 'true').lower() == 'true'
 
-# Admin account with unlimited tasks
-ADMIN_PHONE = '13994239422'
+# Admin account with unlimited tasks (from env or default)
+ADMIN_PHONE = os.getenv('ADMIN_PHONE', '13994239422')
 
 # Aliyun SMS configuration
 ALIYUN_ACCESS_KEY_ID = os.getenv('ALIYUN_ACCESS_KEY_ID')
@@ -331,144 +331,6 @@ def extract_text_from_pdf(pdf_path):
         return [], 0
     
     return structured_content, 30
-
-def generate_skill_content_with_llm(chapter, language):
-    """
-    Use LLM to generate complete skill content from chapter
-    Returns: skill_id, description, use_when, full_content
-    """
-    try:
-        safe_log(f"[LLM] Generating skill content for chapter: {chapter['title']}")
-
-        # Initialize Context with required parameters
-        ctx = Context(
-            run_id=str(uuid.uuid4()),
-            space_id=os.getenv('COZE_PROJECT_SPACE_ID', ''),
-            project_id=os.getenv('COZE_PROJECT_ID', '')
-        )
-        client = _get_llm_client(ctx)
-
-        safe_log(f"[LLM] Client initialized successfully")
-        
-        # Combine chapter content (limit to avoid token limit)
-        chapter_text = ' '.join(chapter['content'][:50])  # First 50 lines for more context
-        safe_log(f"[LLM] Chapter text length: {len(chapter_text)} characters")
-        
-        system_prompt = f"""You are an expert in creating professional Skill documents. 
-Your task is to convert the provided chapter content into a structured Skill format.
-
-Language: {language}
-
-Your response MUST be in the following JSON format:
-{{
-    "skill_id": "skill-name-in-lowercase-with-hyphens",
-    "description": "A concise 2-3 sentence description of what this skill does",
-    "use_when": "When to use this skill - specific scenarios and situations",
-    "content": "Detailed content explaining the skill, including key concepts, methods, examples, and practical applications. This should be comprehensive and actionable."
-}}
-
-Requirements:
-1. skill_id: Must be lowercase, use hyphens instead of spaces, English only
-2. description: Clear, concise, 2-3 sentences
-3. use_when: Specific, actionable scenarios
-4. content: Detailed explanation with sections and examples"""
-
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=f"Chapter Title: {chapter['title']}\n\nContent:\n{chapter_text}")
-        ]
-        
-        safe_log(f"[LLM] Invoking LLM with model: doubao-seed-2-0-lite-260215")
-        
-        response = client.invoke(
-            messages=messages,
-            model="doubao-seed-2-0-lite-260215",
-            temperature=0.3,
-            max_completion_tokens=3000
-        )
-        
-        safe_log(f"[LLM] LLM response received")
-        
-        # Extract text from response
-        if isinstance(response.content, str):
-            result_text = response.content
-        elif isinstance(response.content, list):
-            if response.content and isinstance(response.content[0], str):
-                result_text = " ".join(response.content)
-            else:
-                result_text = " ".join(item.get("text", "") for item in response.content if isinstance(item, dict) and item.get("type") == "text")
-        else:
-            result_text = str(response.content)
-        
-        safe_log(f"[LLM] Raw response length: {len(result_text)}")
-        
-        # Parse JSON from response
-        import json
-        try:
-            # Try to find JSON in the response
-            json_start = result_text.find('{')
-            json_end = result_text.rfind('}') + 1
-            if json_start >= 0 and json_end > json_start:
-                json_str = result_text[json_start:json_end]
-                result_data = json.loads(json_str)
-                safe_log(f"[LLM] JSON parsed successfully")
-                return (
-                    result_data.get('skill_id', f'skill-{uuid.uuid4().hex[:8]}'),
-                    result_data.get('description', 'A skill extracted from the chapter'),
-                    result_data.get('use_when', 'When working with this topic'),
-                    result_data.get('content', result_text)
-                )
-        except json.JSONDecodeError as e:
-            safe_log(f"[LLM] JSON parse error: {e}")
-        
-        # Fallback if JSON parsing fails
-        safe_log(f"[LLM] Using fallback content")
-        skill_id = f'skill-{uuid.uuid4().hex[:8]}'
-        description = f"Skill based on chapter: {chapter['title']}"
-        use_when = "When working with concepts from this chapter"
-        content = f"""# {chapter['title']}
-
-## Overview
-This skill is based on the chapter content extracted from the PDF.
-
-## Content
-{result_text}
-
----
-
-Generated from: {chapter['title']}
-Language: {language}
-"""
-        return skill_id, description, use_when, content
-        
-    except Exception as e:
-        error_msg = f"Error generating skill content: {str(e)}"
-        safe_log(f"[LLM ERROR] {error_msg}")
-        import traceback
-        safe_log(f"[LLM ERROR] Traceback:\n{traceback.format_exc()}")
-        
-        # Return fallback content
-        skill_id = f'skill-{uuid.uuid4().hex[:8]}'
-        description = f"Skill based on chapter: {chapter['title']} (Fallback)"
-        use_when = "When working with concepts from this chapter"
-        content = f"""# {chapter['title']}
-
-## Overview
-This skill was extracted from the chapter but AI processing encountered an error. Please review the original content.
-
-## Error Details
-{str(e)}
-
-## Original Content
-The chapter contains text that was extracted from the PDF but could not be fully processed by the AI.
-
----
-
-Generated from: {chapter['title']}
-Language: {language}
-"""
-        return skill_id, description, use_when, content
-
 
 def process_pdf(job_id, pdf_path, language, user_id, token):
     """

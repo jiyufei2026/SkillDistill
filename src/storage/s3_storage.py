@@ -101,13 +101,6 @@ def upload_job_outputs(user_id: str, job_id: str, output_dir: Path) -> dict:
             shutil.copy2(metadata_path, dest)
             keys["metadata_key"] = f"skills/{user_id}/{job_id}/metadata.json"
 
-        index_path = output_dir / "index.md"
-        if index_path.exists():
-            dest = local_root / f"skills/{user_id}/{job_id}/index.md"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(index_path, dest)
-            keys["index_key"] = f"skills/{user_id}/{job_id}/index.md"
-
         safe_log(f"[LocalStorage] Job {job_id}: copied {len(keys)} files to local storage")
         return keys
 
