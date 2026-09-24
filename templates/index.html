@@ -4589,7 +4589,7 @@
         // Make book public
         function makePublic(index) {
             const book = myBooks[index];
-            if (!book || book.status !== 'success') {
+            if (!book || (book.status !== 'success' && book.status !== 'completed')) {
                 showAlert('只能公开转换成功的书籍', 'error');
                 return;
             }
@@ -4812,7 +4812,7 @@
             currentJobId = jobId;
             const book = myBooks.find(b => b.jobId === jobId);
 
-            if (!book || book.status !== 'success') {
+            if (!book || (book.status !== 'success' && book.status !== 'completed')) {
                 showAlert('只能查看已铸成的金锭', 'error');
                 return;
             }
