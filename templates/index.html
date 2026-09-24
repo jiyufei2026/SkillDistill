@@ -1926,7 +1926,7 @@
         }
 
         .book-card-source {
-            font-size: 18px;
+            font-size: 17px;
             font-weight: 700;
             line-height: 1.3;
             color: transparent;
@@ -1943,11 +1943,22 @@
         }
 
         /* 日期+状态合一 */
+        .book-card-summary {
+            font-size: 12px;
+            color: rgba(220, 200, 160, 0.5);
+            line-height: 1.5;
+            margin-top: 10px;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+
         .book-card-meta {
             display: flex;
             align-items: center;
             gap: 8px;
-            margin-top: 6px;
+            margin-top: 12px;
             padding-bottom: 14px;
             border-bottom: 1px solid rgba(212, 175, 55, 0.12);
         }
@@ -4320,12 +4331,20 @@
                                     parsedSkillData = typeof skill.skills_data === 'string' ? JSON.parse(skill.skills_data) : skill.skills_data;
                                 } catch (e) { parsedSkillData = null; }
                             }
+                            // Extract summary from first skill description
+                            let summary = '';
+                            if (parsedSkillData && parsedSkillData.skills && parsedSkillData.skills.length > 0) {
+                                summary = parsedSkillData.skills[0].description || '';
+                                if (summary.length > 80) summary = summary.substring(0, 80) + '...';
+                            }
+                            
                             return {
                                 jobId: skill.job_id,
                                 title: skill.original_filename || skill.pdf_name || 'Unknown',
                                 pdfName: skill.pdf_name || '',
                                 originalName: skill.original_filename || '',
                                 skills: skill.skills_count || 0,
+                                summary: summary,
                                 date: skill.created_at ? new Date(skill.created_at).toLocaleString('zh-CN', {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '',
                                 status: status,
                                 progress: skill.progress || 0,
@@ -4563,6 +4582,7 @@
                         <div class="book-card-source">${displayTitle}</div>
                     </div>
                     ${metaHtml}
+                    ${book.summary ? `<div class="book-card-summary">${book.summary}</div>` : ''}
                     ${inscriptionsHtml}
                     ${processingHtml}
                     ${errorHtml}
