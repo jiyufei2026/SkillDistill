@@ -96,7 +96,20 @@ active_tokens = {}
 
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-app.secret_key = 'pdf2skills-secret-key-change-in-production'
+# Secret key: read from env, or generate and persist to file
+import secrets
+_secret_file = Path("data") / ".secret_key"
+_secret_file.parent.mkdir(exist_ok=True)
+if os.getenv('SECRET_KEY'):
+    app.secret_key = os.getenv('SECRET_KEY')
+elif _secret_file.exists():
+    app.secret_key = _secret_file.read_text().strip()
+else:
+    # Generate a new random key and save it
+    new_key = secrets.token_hex(32)
+    _secret_file.write_text(new_key)
+    app.secret_key = new_key
+    safe_log(f"[Security] Generated new secret key and saved to {_secret_file}")
 
 # Configure logging to reduce noise
 import logging
@@ -1028,8 +1041,15 @@ def download_result(job_id):
 def local_download(filename):
     """General local file download route (for local storage mode)."""
     from pathlib import Path
-    local_root = Path("data") / "storage"
-    file_path = local_root / filename
+    local_root = (Path("data") / "storage").resolve()
+    file_path = (local_root / filename).resolve()
+
+    # Security check: ensure the resolved path is still inside local_root
+    try:
+        file_path.relative_to(local_root)
+    except ValueError:
+        safe_log(f"[Security] Path traversal attempt blocked: {filename}")
+        return jsonify({'error': 'Invalid file path'}), 403
 
     if not file_path.exists():
         return jsonify({'error': f'File not found: {filename}'}), 404
