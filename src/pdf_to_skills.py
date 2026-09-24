@@ -1228,6 +1228,74 @@ class BookSkillBuilder:
         self.book_title = book_title
         self.language = language
 
+    def _generate_book_metadata(self, skills: List[Skill]) -> Dict:
+        """Generate book-level metadata via LLM: slug, description, category, scenarios."""
+        # Collect all skill summaries to give LLM context
+        skills_summary = []
+        for i, skill in enumerate(skills):
+            skills_summary.append(f"{i+1}. {skill.name}: {skill.description[:100]}")
+        skills_text = "\n".join(skills_summary)
+
+        system_prompt = f"""你是一个擅长创建 Claude Code 技能的专家。现在需要你为一本完整的书生成技能包的元数据。
+
+## 书名
+《{self.book_title}》
+
+## 这本书包含的技能模块：
+{skills_text}
+
+## 任务
+请生成这个技能包的元数据，用 JSON 格式输出：
+
+{{
+    "slug": "英文连字符形式的技能名（比如 positioning、atomic-habits、deep-work）",
+    "description": "完整的技能描述，格式：[分类标签]：从《书名》提炼的核心技能包，包含[核心内容列举]。适用于[列举 3-5 个适用场景]。触发词：[列举 5-8 个用户可能会说的关键词]。",
+    "category": "技能分类（比如 marketing、productivity、psychology、business、self-improvement 等）",
+    "scenarios": [
+        "具体适用场景 1（要具体，不要说'应用书中理念'这种废话）",
+        "具体适用场景 2",
+        "具体适用场景 3",
+        "具体适用场景 4",
+        "具体适用场景 5"
+    ]
+}}
+
+## 要求
+1. slug 必须是小写英文，用连字符连接
+2. description 必须包含触发词，这样 AI 才能知道什么时候自动调用这个技能
+3. scenarios 要具体，比如"为新产品做品牌定位时"，不要"应用书中知识时"
+4. 所有内容用中文（slug 除外）
+"""
+
+        messages = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content="请生成这本书的技能元数据：")
+        ]
+
+        try:
+            safe_log(f"[BookSkillBuilder] Generating book metadata via LLM...")
+            response = self.client.invoke(messages=messages, temperature=0.3, max_completion_tokens=1000)
+            result_text = response.content if isinstance(response.content, str) else str(response.content)
+
+            # Parse JSON
+            import json
+            json_start = result_text.find('{')
+            json_end = result_text.rfind('}') + 1
+            if json_start >= 0 and json_end > json_start:
+                metadata = json.loads(result_text[json_start:json_end])
+                safe_log(f"[BookSkillBuilder] Book metadata generated: slug={metadata.get('slug')}")
+                return metadata
+        except Exception as e:
+            safe_log(f"[BookSkillBuilder] Failed to generate book metadata: {e}, using fallback")
+
+        # Fallback: basic metadata
+        return {
+            "slug": self.book_title.lower().replace(' ', '-'),
+            "description": f"从《{self.book_title}》提炼的核心技能包。",
+            "category": "general",
+            "scenarios": ["需要应用这本书的理念时", "需要做相关领域决策时", "想快速回顾这本书的核心原则时"]
+        }
+
     def build(self, skills: List[Skill], chapter_groups: List[List[Chapter]]) -> Dict:
         """
         Build layered output structure from generated skills.
@@ -1236,6 +1304,9 @@ class BookSkillBuilder:
             Dict with all file paths and contents
         """
         files = {}
+
+        # 0. Generate book-level metadata via LLM
+        self.metadata = self._generate_book_metadata(skills)
 
         # 1. Core SKILL.md (index + overview)
         files['SKILL.md'] = self._build_core_skill_md(skills)
@@ -1259,11 +1330,18 @@ class BookSkillBuilder:
         return files
 
     def _build_core_skill_md(self, skills: List[Skill]) -> str:
-        """Build the core SKILL.md (index + overview) in Chinese."""
+        """Build the core SKILL.md (index + overview) in Chinese, with proper metadata."""
+        meta = self.metadata
+
         lines = [
             "---",
-            f"name: {self.book_title}",
-            f"description: 从《{self.book_title}》提炼的核心技能包，包含关键框架、决策规则和心智模型。",
+            f"name: {meta.get('slug', self.book_title.lower().replace(' ', '-'))}",
+            f'description: "{meta.get("description", f"从《{self.book_title}》提炼的核心技能包。")}"',
+            "metadata:",
+            f'  version: 1.0.0',
+            f'  category: {meta.get("category", "general")}',
+            f'  source: 《{self.book_title}》',
+            f'  generated: 2026-09-24',
             "---",
             "",
             f"# 《{self.book_title}》",
@@ -1271,16 +1349,24 @@ class BookSkillBuilder:
             f"本技能包从《{self.book_title}》中提炼而成，包含全书的核心框架、决策规则和心智模型，可直接用于实战决策。",
             "",
             "## 什么时候用",
-            "- 当你需要把书中的理念应用到实际场景时",
-            "- 当你在这个领域做决策，需要一个思考框架时",
-            "- 当你想快速回顾这本书的核心原则时",
+        ]
+
+        # Use LLM-generated scenarios, fallback to default
+        scenarios = meta.get("scenarios", [])
+        if not scenarios:
+            scenarios = ["需要应用这本书的理念时", "需要做相关领域决策时", "想快速回顾这本书的核心原则时"]
+
+        for scenario in scenarios:
+            lines.append(f"- {scenario}")
+
+        lines.extend([
             "",
             "## 核心框架索引",
-        ]
+        ])
 
         for i, skill in enumerate(skills):
             lines.append(f"{i+1}. **{skill.name}** — [详情](chapters/{i+1:02d}-{skill.skill_id}.md)")
-            desc = skill.description[:100] if skill.description else ""
+            desc = skill.description[:120] if skill.description else ""
             lines.append(f"   {desc}...")
             lines.append("")
 
@@ -1291,9 +1377,16 @@ class BookSkillBuilder:
             "|--------------|--------|",
         ])
 
+        # Use use_when from each skill, take first 2 per skill for more rows
+        row_count = 0
         for i, skill in enumerate(skills):
-            scenario = skill.use_when[0] if skill.use_when else "各种场景"
-            lines.append(f"| {scenario[:50]} | [第{i+1}章](chapters/{i+1:02d}-{skill.skill_id}.md) |")
+            for use_when in skill.use_when[:2]:  # 2 scenarios per skill
+                if row_count >= 8:  # Max 8 rows
+                    break
+                lines.append(f"| {use_when[:60]} | [第{i+1}章](chapters/{i+1:02d}-{skill.skill_id}.md) |")
+                row_count += 1
+            if row_count >= 8:
+                break
 
         lines.extend([
             "",
@@ -1303,7 +1396,7 @@ class BookSkillBuilder:
             "- [速查表](cheatsheet.md) — 一页纸快速参考",
             "",
             "---",
-            f"*从《{self.book_title}》生成*",
+            f"*从《{self.book_title}》生成 · v1.0.0*",
         ])
 
         return "\n".join(lines)
