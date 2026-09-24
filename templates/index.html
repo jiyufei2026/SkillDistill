@@ -4585,17 +4585,19 @@
 
                 return `
                 <div class="book-card ${book.status === 'processing' ? 'processing' : ''}" ${clickHandler}>
-                    ${actionsHtml}
                     <div class="book-card-header">
                         <div class="book-card-source">${displayTitle}</div>
                     </div>
                     ${metaHtml}
-                    ${book.summary ? `<div class="book-card-summary">${book.summary}</div>` : ''}
-                    ${inscriptionsHtml}
                     ${processingHtml}
                     ${errorHtml}
-                    ${ingotBarHtml}
-                    <div class="book-card-delete" onclick="event.stopPropagation(); deleteBook(${index})">删除</div>
+                    <div class="book-card-actions">
+                        <span>${book.skills} 个技能</span>
+                        <div class="btns">
+                            ${book.status === 'success' ? `<span class="btn btn-download" onclick="event.stopPropagation(); downloadBook(${index})">下载</span>` : ''}
+                            <span class="book-card-delete" onclick="event.stopPropagation(); deleteBook(${index})">删除</span>
+                        </div>
+                    </div>
                 </div>
                 `;
             }).join('');
