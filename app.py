@@ -13,7 +13,7 @@ import zipfile
 import re
 from pathlib import Path
 from datetime import datetime
-from flask import Flask, request, jsonify, send_file, render_template_string
+from flask import Flask, request, jsonify, send_file, render_template_string, g
 from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 import threading
@@ -67,6 +67,7 @@ from storage.s3_storage import (
     generate_download_url,
     delete_job_files,
     read_metadata_from_s3,
+    storage_object_exists,
 )
 
 # SMS integration
@@ -280,6 +281,24 @@ def _owner_from_metadata(metadata):
         return None
     owner = metadata.get('user_id')
     return owner if _is_safe_key_segment(owner) else None
+
+
+def _mask_uid(value):
+    """日志脱敏：user_id 形如 `user_+8613800138000_ab12cd34`，只保留首尾各 4 个字符。"""
+    text = str(value) if value else ''
+    if not text:
+        return '-'
+    if len(text) <= 8:
+        return '****'
+    return f"{text[:4]}****{text[-4:]}"
+
+
+def _mask_storage_key(key):
+    """存储 key 脱敏：保留 `skills|uploads/{user}/{job}/file` 布局，只把 user 段打码。"""
+    parts = str(key or '').split('/')
+    if len(parts) >= 3 and parts[1]:
+        parts[1] = _mask_uid(parts[1])
+    return '/'.join(parts)
 
 
 def _fetch_skill_row(job_id, breaker=None):
@@ -1231,17 +1250,34 @@ def delete_job(job_id):
 # ============================================================================
 
 def _request_user():
-    """解析请求头中的 Bearer token，返回 (user_info, error_response)。"""
+    """解析请求头中的 Bearer token，返回 (user_info, error_response)。
+
+    同一请求内复用解析结果（挂在 `g` 上）：下载链需要二次判断管理员，
+    重复解析 token 会多一次查库（DEV 模式还会重复打一行日志）。
+    """
+    cached = getattr(g, '_request_user_result', None)
+    if cached is not None:
+        return cached
+
     token = request.headers.get('Authorization', '').replace('Bearer ', '')
     if not token:
-        return None, (jsonify({'error': 'Authentication required'}), 401)
-    user_info = get_user_from_token(token)
-    if not user_info:
-        return None, (jsonify({'error': 'Invalid token'}), 401)
-    return user_info, None
+        result = (None, (jsonify({'error': 'Authentication required'}), 401))
+    else:
+        user_info = get_user_from_token(token)
+        if not user_info:
+            result = (None, (jsonify({'error': 'Invalid token'}), 401))
+        else:
+            result = (user_info, None)
+
+    g._request_user_result = result
+    return result
 
 def _resolve_job_owner(job_id):
-    """任务归属：优先内存 job store，缺失时回退 user_skills 表按 job_id 查 user_id。"""
+    """任务归属：优先内存 job store，缺失时回退 user_skills 表按 job_id 查 user_id。
+
+    DB 返回值同样过 `_owner_from_db_row`（key 段白名单），与恢复路径统一口径：
+    含 `/`/`..` 的 user_id 不能被当成 owner 去拼 key。
+    """
     job = job_store.get(job_id)
     if job and job.get('user_id'):
         return job['user_id']
@@ -1249,21 +1285,49 @@ def _resolve_job_owner(job_id):
         client = get_supabase_client(use_service_role=True)
         response = client.table('user_skills').select('user_id').eq('job_id', job_id).execute()
         if response.data:
-            return response.data[0].get('user_id')
+            return _owner_from_db_row(response.data[0])
     except Exception as e:
-        safe_log(f"[Auth] Resolve owner failed for job {job_id}: {e}")
+        safe_log(f"[Auth] Resolve owner failed for job {job_id}: {type(e).__name__}")
     return None
 
+def _job_exists(job_id):
+    """任务是否有任何可观测痕迹：内存记录、DB 行、热输出目录产物。
+
+    只用于区分「任务不存在（404）」与「任务存在但归属不明（403）」，
+    不做归属推断；三条来源都没有时一律按不存在处理。job_id 不合规时直接判否，
+    避免 `..` 之类的段把目录探测带出输出根目录。
+    """
+    if not _is_safe_key_segment(job_id):
+        return False
+    if job_store.contains(job_id):
+        return True
+    if _fetch_skill_row(job_id):
+        return True
+    output_dir = OUTPUT_FOLDER / job_id
+    return (output_dir / 'metadata.json').exists() or (output_dir / 'skills_output.zip').exists()
+
 def _authorize_job_result(job_id):
-    """结果类路由鉴权：401 未登录/无效 token；403 非本人且非管理员。"""
+    """结果类路由鉴权：401 未登录/无效 token；404 任务不存在；403 非本人且非管理员。
+
+    未知 job_id 与越权 job_id 必须可区分（API.md 4.1/4.2）：无 DB 行、无 metadata、
+    无产物文件时返回 404；存在但归属不明（legacy）或属于他人时仍返回 403。
+    """
     user_info, error = _request_user()
     if error:
         return error
     if is_admin(user_info):
         return None
     owner_id = _resolve_job_owner(job_id)
-    if not owner_id or owner_id != user_info['id']:
-        safe_log(f"[Auth] Denied job {job_id} for user {user_info['id']}")
+    if not owner_id:
+        if not _job_exists(job_id):
+            safe_log(f"[Auth] Unknown job {job_id} for user {_mask_uid(user_info['id'])}")
+            return jsonify({'error': 'Job not found'}), 404
+        safe_log(
+            f"[Auth] Denied job {job_id} for user {_mask_uid(user_info['id'])} (owner unknown)"
+        )
+        return jsonify({'error': 'You do not have access to this job'}), 403
+    if owner_id != user_info['id']:
+        safe_log(f"[Auth] Denied job {job_id} for user {_mask_uid(user_info['id'])}")
         return jsonify({'error': 'You do not have access to this job'}), 403
     return None
 
@@ -1280,7 +1344,7 @@ def _authorize_job_control(job_id):
         return None
     owner_id = _resolve_job_owner(job_id)
     if not owner_id or owner_id != user_info['id']:
-        safe_log(f"[Auth] Denied control on job {job_id} for user {user_info['id']}")
+        safe_log(f"[Auth] Denied control on job {job_id} for user {_mask_uid(user_info['id'])}")
         return jsonify({'error': 'Job not found'}), 404
     return None
 
@@ -1315,72 +1379,212 @@ def _authorize_local_path(filename):
         return None
     owner_id = _path_owner(filename)
     if not owner_id or owner_id != user_info['id']:
-        safe_log(f"[Auth] Denied local download {filename} for user {user_info['id']}")
+        safe_log(
+            f"[Auth] Denied local download {_mask_storage_key(filename)} "
+            f"for user {_mask_uid(user_info['id'])}"
+        )
         return jsonify({'error': 'You do not have access to this file'}), 403
     return None
 
+# ============================================================================
+# 下载链（阶段 4 切片 2，见 docs/storage-consistency.md §3）
+# 解析顺序固定：状态门 → DB 记录 → 推导 key → 热文件 → 404
+# 每次命中记一条 `[Download] hit=db|s3|local|none`，用于定位「404 缺哪一层」
+# hit=db 额外带 verified=0：表示仅凭记录签发，对象存在性未经验证
+# ============================================================================
+
+def _download_filename(name):
+    """下载文件名：`<书名去后缀>_skills.zip`，无可用名字时退回 skills_output.zip。"""
+    stem = Path(name).stem if name else ''
+    return f"{stem}_skills.zip" if stem else 'skills_output.zip'
+
+
+def _derived_zip_key(owner_id, job_id):
+    """按 key 布局推导产物 key；任一段不合规返回 None（不猜测归属）。"""
+    if not _is_safe_key_segment(owner_id) or not _is_safe_key_segment(job_id):
+        return None
+    return f"skills/{owner_id}/{job_id}/output.zip"
+
+
+def _try_storage_download(key):
+    """探测对象并生成下载地址，返回 (state, url)。
+
+    state:
+      'exists'     - 对象确认存在，可直接下发；
+      'unverified' - exists 探测不可用（None），地址可用但未经确认，
+                     仅当热文件也不存在时才作为最后候选；
+      'missing'    - 确认不存在、key 为空或签名失败。
+    """
+    if not key:
+        return 'missing', None
+    exists = storage_object_exists(key)
+    if exists is False:
+        return 'missing', None
+    url = generate_download_url(key, expire_time=3600)
+    if not url:
+        return 'missing', None
+    return ('exists' if exists else 'unverified'), url
+
+
 @app.route('/download/<job_id>')
 def download_result(job_id):
-    """Download processed results - prefer S3 signed URL, fallback to local file"""
+    """下载产物：状态门 → DB 记录 → 推导 key → 热文件 → 404（顺序固定，异常不冒泡）。"""
     denied = _authorize_job_result(job_id)
     if denied:
         return denied
 
-    # Try S3 first: look up zip_storage_key from database
-    try:
-        client = get_supabase_client(use_service_role=True)
-        skill_response = client.table('user_skills').select('zip_storage_key, pdf_name').eq('job_id', job_id).execute()
-        if skill_response.data and skill_response.data[0].get('zip_storage_key'):
-            s3_key = skill_response.data[0]['zip_storage_key']
-            pdf_name = skill_response.data[0].get('pdf_name', 'output')
-            download_url = generate_download_url(s3_key, expire_time=3600)
-            if download_url:
-                safe_log(f"[Download] Redirecting to S3 signed URL for job {job_id}")
-                # Return the signed URL for the frontend to fetch
-                return jsonify({
-                    'download_url': download_url,
-                    'filename': f"{Path(pdf_name).stem}_skills.zip"
-                })
-    except Exception as e:
-        safe_log(f"[Download] S3 lookup failed, falling back to local: {e}")
-
-    # Fallback: local file
-    output_file = None
-    filename = 'skills_output.zip'
+    # 鉴权通过后再校验 job_id 形态：既保住 401 优先级，也拦住管理员路径上的
+    # 非法段（如 `..`）把热文件探测带出输出根目录。
+    if not _is_safe_key_segment(job_id):
+        safe_log(f"[Download] reject_invalid_job_id job={_mask_uid(job_id)}")
+        return jsonify({'error': 'Job not found'}), 404
 
     job = job_store.get(job_id)
-    if job is not None:
-        if job['status'] != 'completed':
-            return jsonify({'error': 'Processing not completed'}), 400
-        output_file = Path(job['output_file'])
-        filename = f"{Path(job['filename']).stem}_skills.zip"
+
+    # ① 状态门先于任何存储访问：未完成的任务不暴露半成品下载地址
+    if job is not None and job.get('status') != 'completed':
+        safe_log(f"[Download] not_completed job={job_id} status={job.get('status')}")
+        return jsonify({'error': 'Processing not completed'}), 400
+
+    # 与鉴权同口径的归属（job_store 优先，缺失才查 DB）：非管理员后续 key 推导只用它
+    authed_owner = _resolve_job_owner(job_id)
+    # 管理员用于运维导出：不做归属错位纠正，按 DB 记录原样取
+    admin_viewer = is_admin(_request_user()[0])
+
+    reasons = []
+    pending_url = None       # exists 未知时保留的候选地址
+    pending_key = None
+    pending_filename = 'skills_output.zip'
+
+    # ② DB 记录：zip_storage_key 是权威 key，但归属必须与本次鉴权一致
+    row = None
+    try:
+        client = get_supabase_client(use_service_role=True)
+        response = client.table('user_skills').select(
+            'zip_storage_key, pdf_name, user_id'
+        ).eq('job_id', job_id).execute()
+        if response.data:
+            row = response.data[0]
+    except Exception as e:
+        safe_log(f"[Download] db_error job={job_id} error={type(e).__name__}")
+
+    db_key = (row or {}).get('zip_storage_key')
+
+    if row and db_key and not admin_viewer and authed_owner:
+        # key 自身前缀也必须属于已鉴权 owner：只信 DB 行的 user_id 不够，
+        # 行归属正确但 key 指向他人前缀时，S3 预签名会把别人产物直接发出去
+        # （本地模式还有 /api/local-download 第二跳鉴权，S3 没有）。
+        key_owner = _path_owner(db_key)
+        if key_owner != authed_owner:
+            safe_log(
+                f"[Download] owner_mismatch job={job_id} reason=key_prefix "
+                f"authed={_mask_uid(authed_owner)} key_owner={_mask_uid(key_owner)}"
+            )
+            db_key = None
+            row = {k: v for k, v in row.items() if k != 'zip_storage_key'}
+
+    if row and not admin_viewer and authed_owner and row.get('user_id') != authed_owner:
+        # DB 行归属与已鉴权归属不一致：同样丢弃该行的 key，退回已鉴权 owner 推导
+        safe_log(
+            f"[Download] owner_mismatch job={job_id} reason=row_owner "
+            f"authed={_mask_uid(authed_owner)} db={_mask_uid(row.get('user_id'))}"
+        )
+        db_key = None
+        row = {k: v for k, v in row.items() if k != 'zip_storage_key'}
+
+    if row is None:
+        reasons.append('db_miss')
+    elif not db_key:
+        reasons.append('db_key_empty')
     else:
-        # Flask restarted - try to find on disk directly
-        safe_log(f"[Download] Job {job_id} not in memory, searching disk...")
-        candidate = OUTPUT_FOLDER / job_id / 'skills_output.zip'
-        if candidate.exists():
-            output_file = candidate
-            # Try to get filename from metadata
-            metadata_file = OUTPUT_FOLDER / job_id / 'metadata.json'
-            if metadata_file.exists():
-                try:
-                    with open(metadata_file, 'r', encoding='utf-8') as f:
-                        meta = json.load(f)
-                    source = meta.get('source', '')
-                    if source:
-                        filename = f"{Path(source).stem}_skills.zip"
-                except Exception:
-                    pass
+        state, url = _try_storage_download(db_key)
+        if state == 'exists':
+            safe_log(
+                f"[Download] hit=s3 job={job_id} from=db key={_mask_storage_key(db_key)}"
+            )
+            return jsonify({
+                'download_url': url,
+                'filename': _download_filename(row.get('pdf_name')),
+            })
+        if state == 'unverified':
+            pending_url, pending_key = url, db_key
+            pending_filename = _download_filename(row.get('pdf_name'))
+            reasons.append('db_exists_unknown')
+        else:
+            reasons.append('db_key_missing')
 
-    if not output_file or not output_file.exists():
-        return jsonify({'error': 'Output file not found'}), 404
+    # ③ 推导 key：DB 行缺失/不可用时按布局推导，仍需对象确认存在
+    if admin_viewer:
+        owner_id = (row or {}).get('user_id') or authed_owner
+    else:
+        owner_id = authed_owner or (row or {}).get('user_id')
+    derived_key = _derived_zip_key(owner_id, job_id)
+    if not owner_id:
+        reasons.append('derived_no_owner')
+    elif not derived_key:
+        reasons.append('derived_invalid_key')
+    elif db_key and derived_key == db_key:
+        reasons.append('derived_same_key')
+    else:
+        derived_filename = _download_filename(
+            (row or {}).get('pdf_name') or (job or {}).get('filename')
+        )
+        state, url = _try_storage_download(derived_key)
+        if state == 'exists':
+            safe_log(
+                f"[Download] hit=s3 job={job_id} from=derived "
+                f"key={_mask_storage_key(derived_key)}"
+            )
+            return jsonify({'download_url': url, 'filename': derived_filename})
+        if state == 'unverified':
+            if pending_url is None:
+                pending_url, pending_key = url, derived_key
+                pending_filename = derived_filename
+            reasons.append('derived_exists_unknown')
+        else:
+            reasons.append('derived_missing')
 
-    return send_file(
-        output_file,
-        as_attachment=True,
-        download_name=filename,
-        mimetype='application/zip'
+    # ④ 热文件：/tmp 输出目录（容器重启后可能已被清理）
+    if job is not None:
+        output_file = (
+            Path(job['output_file']) if job.get('output_file')
+            else OUTPUT_FOLDER / job_id / 'skills_output.zip'
+        )
+        filename = _download_filename(job.get('filename'))
+    else:
+        output_file = OUTPUT_FOLDER / job_id / 'skills_output.zip'
+        filename = 'skills_output.zip'
+        metadata_file = OUTPUT_FOLDER / job_id / 'metadata.json'
+        if metadata_file.exists():
+            try:
+                with open(metadata_file, 'r', encoding='utf-8') as f:
+                    filename = _download_filename(json.load(f).get('source'))
+            except Exception:
+                pass
+
+    if output_file.exists():
+        safe_log(f"[Download] hit=local job={job_id} path={output_file}")
+        return send_file(
+            output_file,
+            as_attachment=True,
+            download_name=filename,
+            mimetype='application/zip'
+        )
+
+    # ⑤ 未验证地址兜底：探测能力缺失（S3 后端）时不能把「未知」判成「丢失」
+    if pending_url:
+        safe_log(
+            f"[Download] hit=db job={job_id} key={_mask_storage_key(pending_key)} "
+            f"exists=unknown verified=0"
+        )
+        return jsonify({'download_url': pending_url, 'filename': pending_filename})
+
+    # ⑥ 全部未命中
+    safe_log(
+        f"[Download] hit=none job={job_id} owner={_mask_uid(owner_id)} "
+        f"tried=db,s3,local reasons={','.join(reasons)}"
     )
+    return jsonify({'error': 'Output file not found'}), 404
 
 @app.route('/api/local-download/<path:filename>')
 def local_download(filename):
@@ -1554,7 +1758,7 @@ def _lookup_user_from_token(token):
                 app.logger.warning("[Auth] Rejected dev token: invalid phone suffix")
                 return None
 
-            app.logger.info(f"[Dev Mode] Using dev token for user: {user_id}")
+            app.logger.info(f"[Dev Mode] Using dev token for user: {_mask_uid(user_id)}")
             
             # Try to get real user info from database
             try:
@@ -1865,10 +2069,10 @@ def verify_code_and_login():
                         }
                         create_response = client.table('users').insert(new_user).execute()
                         user_info = create_response.data[0]
-                        safe_log(f"[DEV MODE] New user created in DB: {mock_user_id}")
+                        safe_log(f"[DEV MODE] New user created in DB: {_mask_uid(mock_user_id)}")
                     else:
                         user_info = users_response.data[0]
-                        safe_log(f"[DEV MODE] Existing user logged in: {mock_user_id}")
+                        safe_log(f"[DEV MODE] Existing user logged in: {_mask_uid(mock_user_id)}")
                 except Exception as db_error:
                     # If database error, use mock user info
                     safe_log(f"[DEV MODE] Database error, using mock user info: {db_error}")

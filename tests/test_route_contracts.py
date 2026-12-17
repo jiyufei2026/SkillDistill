@@ -666,24 +666,18 @@ def test_metadata_contract(client, app_module, dev_login):
         _cleanup_job(app_module, job_id)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "API.md 4.1/4.2 把「任务不存在」记为 404、403 仅用于「任务不属于当前用户」；"
-        "实现里 _resolve_job_owner 对不存在的 job_id 返回 None，_authorize_job_result "
-        "统一落成 403 You do not have access to this job，未知 id 与越权 id 无法区分。"
-    ),
-)
 @pytest.mark.parametrize(
     "route", ["/download/{job_id}", "/api/metadata/{job_id}"]
 )
 def test_result_routes_unknown_job_returns_404(client, dev_login, route):
+    """未知 job_id（无 DB 行、无 metadata、无产物）返回 404，与越权 403 区分。"""
     token, _user = dev_login()
     unknown = _new_job_id("unknown-result")
 
     resp = client.get(route.format(job_id=unknown), headers=_auth(token))
 
     assert resp.status_code == 404
+    assert resp.get_json()["error"] == "Job not found"
 
 
 def test_skill_contract(client, app_module, dev_login):
