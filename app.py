@@ -379,9 +379,9 @@ def restore_jobs_from_disk(db_rows=None):
     This prevents job status loss when server restarts.
 
     Args:
-        db_rows: 启动时 DB 恢复阶段取到的 {job_id: user_skills 行} 映射。命中即
-            不再查库；为 None（独立调用，如测试）时按需查库，且首次失败后本次
-            恢复熔断，不把 DB 故障放大成 N 次超时。
+        db_rows: 启动时 DB 恢复阶段取到的 {job_id: {'user_id', 'pdf_name'}} 瘦映射。
+            命中即不再查库；为 None（独立调用，如测试）时按需查库，且首次失败后
+            本次恢复熔断，不把 DB 故障放大成 N 次超时。
     """
     safe_log("\n" + "="*70)
     safe_log(" Restoring job statuses from disk...")
@@ -453,7 +453,8 @@ def restore_jobs_from_database():
     /tmp has been cleaned up, as long as S3 keys exist in the database.
 
     Returns:
-        {job_id: user_skills 行}：供磁盘恢复复用，避免按目录逐个查库。
+        {job_id: {'user_id', 'pdf_name'}} 瘦映射：只带磁盘恢复需要的两个字段，
+        避免把 select('*') 的整行（含 skills_data）长期挂在模块级变量上。
     """
     safe_log("\n" + "="*70)
     safe_log(" Restoring job statuses from database...")
@@ -472,7 +473,11 @@ def restore_jobs_from_database():
             if not job_id:
                 continue
 
-            db_rows[job_id] = record
+            # 只留归属与文件名两个字段：磁盘恢复只依赖这两个（见 _restore_db_row）
+            db_rows[job_id] = {
+                'user_id': record.get('user_id'),
+                'pdf_name': record.get('pdf_name'),
+            }
 
             # Skip if already restored（DB 先于磁盘恢复，这里只需防重复创建）
             if job_store.contains(job_id):
@@ -516,7 +521,11 @@ def restore_jobs_from_database():
 # Restore jobs on startup: DB 记录更全（含归属与对象 key），先 DB 后磁盘；
 # 磁盘恢复复用 DB 阶段的行映射，只补 DB 里没有的 job（create 对已存在 id 返回 False）。
 _db_rows_on_startup = restore_jobs_from_database()
-restore_jobs_from_disk(_db_rows_on_startup)
+try:
+    restore_jobs_from_disk(_db_rows_on_startup)
+finally:
+    # 用完即释放，不让启动期映射常驻内存
+    del _db_rows_on_startup
 
 def allowed_file(filename):
     """Check if file has allowed extension"""

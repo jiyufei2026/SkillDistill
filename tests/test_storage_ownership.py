@@ -360,3 +360,59 @@ def test_is_safe_key_segment_rejects_unsafe_values(app_module, value):
 def test_is_safe_key_segment_accepts_valid_segments(app_module, value):
     assert app_module._is_safe_key_segment(value) is True
 
+
+# ---------------------------------------------------------------------------
+# B2：启动期不再逐目录查库 + DB 故障熔断
+# ---------------------------------------------------------------------------
+
+def test_restore_uses_db_row_mapping_without_lookup(client, app_module, dev_login, monkeypatch):
+    """传入 DB 瘦映射时磁盘恢复不查库：owner/filename 都来自映射，且不抛异常。"""
+    _token, user = dev_login()
+    job_id = f"owner-mapping-{uuid.uuid4()}"
+    _make_output_dir(app_module, job_id, {"source": "hot.pdf", "total_skills": 1})
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("磁盘恢复不应逐目录查库")
+
+    monkeypatch.setattr(app_module, "_fetch_skill_row", _boom)
+    try:
+        # 查库即抛错：能正常返回说明走的是映射，而不是 _fetch_skill_row
+        app_module.restore_jobs_from_disk(
+            {job_id: {"user_id": user["id"], "pdf_name": "mapped.pdf"}}
+        )
+
+        job = app_module.job_store.get(job_id)
+        assert job is not None, "映射存在时任务仍应被恢复"
+        assert job["user_id"] == user["id"], "owner 必须来自 DB 映射"
+        assert job["filename"] == "mapped.pdf", "文件名必须来自映射的 pdf_name"
+    finally:
+        _cleanup(app_module, job_id)
+
+
+def test_fetch_skill_row_breaker_limits_db_calls(client, app_module, monkeypatch):
+    """DB 恒失败时熔断：两个目录只触发 1 次 get_supabase_client，任务降级为 legacy。"""
+    calls = {"n": 0}
+
+    def _always_fail(*args, **kwargs):
+        calls["n"] += 1
+        raise TimeoutError("simulated supabase timeout")
+
+    job_ids = [f"owner-breaker-{uuid.uuid4()}", f"owner-breaker-{uuid.uuid4()}"]
+    for job_id in job_ids:
+        _make_output_dir(app_module, job_id, {"source": "book.pdf", "total_skills": 1})
+
+    monkeypatch.setattr(app_module, "get_supabase_client", _always_fail)
+    try:
+        app_module.restore_jobs_from_disk()  # db_rows=None：按需查库，首败即熔断
+        assert calls["n"] == 1, f"熔断失效：get_supabase_client 被调用 {calls['n']} 次"
+
+        for job_id in job_ids:
+            job = app_module.job_store.get(job_id)
+            assert job is not None, f"DB 不可用时仍应按 metadata/legacy 恢复: {job_id}"
+            assert job.get("user_id") is None
+            assert job.get("owner_state") == "unknown"
+    finally:
+        for job_id in job_ids:
+            _cleanup(app_module, job_id)
+
+
