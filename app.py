@@ -75,8 +75,26 @@ from datetime import datetime, timedelta
 # Enable dev mode for testing (set to False in production)
 DEV_MODE = os.getenv('DEV_MODE', 'true').lower() == 'true'
 
-# Admin account with unlimited tasks (from env or default)
-ADMIN_PHONE = os.getenv('ADMIN_PHONE', '13994239422')
+
+def _normalize_phone(phone: str) -> str:
+    """归一化为 11 位大陆手机号（去掉空格、连字符与 +86 国家码）。"""
+    digits = re.sub(r'\D', '', phone or '')
+    if digits.startswith('86') and len(digits) > 11:
+        digits = digits[2:]
+    return digits
+
+
+def _is_valid_mobile(phone: str) -> bool:
+    """是否为合法的 11 位大陆手机号。"""
+    return bool(re.fullmatch(r'1\d{10}', phone or ''))
+
+
+# 管理员手机号：逗号分隔的完整手机号，精确匹配；未配置时没有任何管理员
+ADMIN_PHONES = {
+    _normalize_phone(p)
+    for p in os.getenv('ADMIN_PHONES', '').split(',')
+    if p.strip()
+}
 
 # Aliyun SMS configuration
 ALIYUN_ACCESS_KEY_ID = os.getenv('ALIYUN_ACCESS_KEY_ID')
@@ -1037,17 +1055,30 @@ def is_admin(user_info):
     """Check if user is an admin with unlimited tasks"""
     if not user_info:
         return False
-    phone = user_info.get('phone', '')
-    # Match with or without country code prefix
-    return phone.endswith(ADMIN_PHONE)
+    phone = _normalize_phone(user_info.get('phone', ''))
+    if not phone:
+        return False
+    # 显式配置的完整手机号精确匹配；未配置 ADMIN_PHONES 时无人是管理员
+    return phone in ADMIN_PHONES
 
 def get_user_from_token(token):
     """Get user information from token"""
     try:
         # Check if it's a dev mode token
         if token and token.startswith('dev_token_'):
+            # DEV 模式以外的环境一律拒绝伪造/遗留的 dev token
+            if not DEV_MODE:
+                app.logger.warning("[Auth] Rejected dev token: DEV_MODE is disabled")
+                return None
+
             # Extract user info from dev token
-            user_id = token.replace('dev_token_', '')
+            user_id = token[len('dev_token_'):]
+            dev_phone = _normalize_phone(user_id.replace('dev_user_', '').replace('_', ''))
+            # 后缀必须能还原出合法的 11 位手机号，空后缀/乱码一律拒绝
+            if not _is_valid_mobile(dev_phone):
+                app.logger.warning("[Auth] Rejected dev token: invalid phone suffix")
+                return None
+
             app.logger.info(f"[Dev Mode] Using dev token for user: {user_id}")
             
             # Try to get real user info from database
@@ -1062,7 +1093,7 @@ def get_user_from_token(token):
             # Fallback to mock info
             return {
                 'id': user_id,
-                'phone': user_id.replace('dev_user_', '').replace('_', '+'),
+                'phone': '+86' + dev_phone,
                 'remaining_tasks': 10,
                 'total_tasks_used': 0
             }
@@ -1745,11 +1776,17 @@ def get_featured_skills():
 
 
 if __name__ == '__main__':
+    # 启动自检信息必须可见：Flask 默认 logger 继承 root 的 WARNING 级别会吞掉 INFO
+    app.logger.setLevel(logging.INFO)
     safe_log("=" * 60)
     safe_log("PDF2Skills Web Application")
     safe_log("=" * 60)
     safe_log(f"Upload folder: {UPLOAD_FOLDER}")
     safe_log(f"Output folder: {OUTPUT_FOLDER}")
+    safe_log(f"DEV_MODE: {'ON' if DEV_MODE else 'OFF'}")
+    safe_log(
+        f"ADMIN_PHONES: {'configured' if ADMIN_PHONES else 'not configured (no admin account)'}"
+    )
     safe_log("Starting server on http://localhost:5000")
     safe_log("=" * 60)
 

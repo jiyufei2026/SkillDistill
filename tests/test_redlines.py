@@ -1,18 +1,14 @@
 """三条红线的锚点用例。
 
-这些用例断言的是"修复后应有的正确行为"。尚未修复的红线用
-pytest.mark.xfail(strict=True) 标记：
-- 当前失败 -> 记为 xfailed，不阻塞 CI；
-- 一旦修复 -> 变为 XPASS，strict 模式下直接报错，提醒去掉 xfail 标记。
-修复 PR 只需让对应用例转绿并删除标记即可。
+这些用例断言的是"修复后应有的正确行为"。红线未修复时用
+pytest.mark.xfail(strict=True) 标记（当前失败 -> xfailed；修复后 -> XPASS
+在 strict 模式下报错，提醒去掉标记）。修复 PR 让对应用例转绿并删除标记即可。
 
-R1（local_db 链式 update/delete 全表误伤）、R2（/api/jobs 未鉴权且泄露 token）
-已修复，用例已转正为普通回归用例。
+R1（local_db 链式 update/delete 全表误伤）、R2（/api/jobs 未鉴权且泄露 token）、
+R3（dev_token_ 伪造身份与管理员）均已修复，用例全部转正为普通回归用例。
 """
 
 import json
-
-import pytest
 
 
 def test_local_db_chain_update_must_not_touch_other_rows(db_client, unique_id):
@@ -55,18 +51,11 @@ def test_jobs_endpoint_must_not_expose_tokens(client, app_module, dev_login):
         app_module.jobs.pop(job_id, None)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "红线 R3：get_user_from_token 无条件接受 dev_token_ 前缀（非 DEV_MODE 也放行），"
-        "且 is_admin 用手机号后缀匹配，可配合管理员尾号伪造管理员并绕过配额"
-    ),
-)
 def test_dev_token_must_be_rejected_when_not_dev_mode(client, app_env):
     app_env(DEV_MODE="false")
 
-    # 拆解后手机号为 +8613994239422，尾号命中默认 ADMIN_PHONE
-    forged = "dev_token_dev_user__8613994239422"
+    # 合法手机号后缀的 dev token，在非 DEV 模式下也不得被接受
+    forged = "dev_token_dev_user__8613800138001"
     resp = client.get("/api/user/status", headers={"Authorization": f"Bearer {forged}"})
 
     assert resp.status_code == 401

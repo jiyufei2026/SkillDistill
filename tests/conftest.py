@@ -31,15 +31,9 @@ DEFAULT_ENV = {
     "DEEPSEEK_BASE_URL": "http://127.0.0.1:9/v1",
 }
 
-ADMIN_PHONE = "13994239422"
-
-
 def _random_phone() -> str:
-    """生成 11 位手机号，避开管理员尾号，保证每个用例都是新用户。"""
-    while True:
-        phone = "1" + "".join(random.choice("0123456789") for _ in range(10))
-        if not phone.endswith(ADMIN_PHONE):
-            return phone
+    """生成 11 位手机号，保证每个用例都是新用户；默认环境下没有任何管理员。"""
+    return "1" + "".join(random.choice("0123456789") for _ in range(10))
 
 
 @pytest.fixture(scope="session")
@@ -86,8 +80,17 @@ def app_env(monkeypatch, app_module):
             if key == "DEV_MODE":
                 # app.py 在导入期把 DEV_MODE 固化成模块常量，仅改 env 不生效
                 monkeypatch.setattr(app_module, "DEV_MODE", text.lower() in ("1", "true", "yes"))
-            elif key == "ADMIN_PHONE":
-                monkeypatch.setattr(app_module, "ADMIN_PHONE", text)
+            elif key == "ADMIN_PHONES":
+                # 同步模块级 ADMIN_PHONES 集合；空字符串表示没有任何管理员
+                monkeypatch.setattr(
+                    app_module,
+                    "ADMIN_PHONES",
+                    {
+                        app_module._normalize_phone(p)
+                        for p in text.split(",")
+                        if p.strip()
+                    },
+                )
         return overrides
 
     return _apply
