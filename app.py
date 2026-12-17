@@ -333,7 +333,7 @@ def extract_text_from_pdf(pdf_path):
     
     return structured_content, 30
 
-def process_pdf(job_id, pdf_path, language, user_id, token):
+def process_pdf(job_id, pdf_path, language, user_id):
     """
     Process PDF and generate Skills using Standard Pipeline
 
@@ -348,8 +348,7 @@ def process_pdf(job_id, pdf_path, language, user_id, token):
         job_id: Unique job identifier
         pdf_path: Path to PDF file
         language: Output language
-        user_id: User ID (from Supabase Auth)
-        token: JWT token for database operations
+        user_id: User ID (from Supabase Auth), also the job ownership marker
     """
 
     # Define progress callback function
@@ -624,13 +623,12 @@ def upload_pdf():
             'language': language,
             'thread': None,  # Store thread reference
             'should_stop': False,  # Flag to stop processing
-            'user_id': user_id,  # Store user ID
-            'token': token,  # Store token for database operations
+            'user_id': user_id,  # Store user ID (ownership marker)
             'original_s3_key': original_s3_key  # S3 key for original file
         }
 
         # Start processing in background thread
-        thread = threading.Thread(target=process_pdf, args=(job_id, file_path, language, user_id, token))
+        thread = threading.Thread(target=process_pdf, args=(job_id, file_path, language, user_id))
         thread.daemon = True
         thread.start()
         jobs[job_id]['thread'] = thread
@@ -947,12 +945,29 @@ def local_download(filename):
 
 @app.route('/api/jobs')
 def list_jobs():
-    """List all jobs (for debugging)"""
-    # Filter out non-serializable fields (like Thread objects)
+    """List the current user's jobs (debug view, whitelisted fields only)."""
+    token = request.headers.get('Authorization', '').replace('Bearer ', '')
+    if not token:
+        return jsonify({'error': 'Authentication required'}), 401
+
+    user_info = get_user_from_token(token)
+    if not user_info:
+        return jsonify({'error': 'Invalid token'}), 401
+
+    user_id = user_info['id']
+    # 显式白名单：只暴露调试所需字段，token/手机号等敏感信息永不出接口
+    allowed_fields = (
+        'status', 'filename', 'progress', 'current_step',
+        'uploaded_at', 'total_skills', 'download_url',
+    )
+
     serializable_jobs = []
-    for job in jobs.values():
-        clean_job = {k: v for k, v in job.items()
-                     if k != 'thread'}
+    for job_id, job in jobs.items():
+        # 只返回属于当前用户的任务；无归属信息（如磁盘恢复的历史任务）不列出
+        if job.get('user_id') != user_id:
+            continue
+        clean_job = {k: job[k] for k in allowed_fields if k in job}
+        clean_job['job_id'] = job_id
         serializable_jobs.append(clean_job)
     return jsonify(serializable_jobs)
 

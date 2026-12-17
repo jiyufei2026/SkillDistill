@@ -1,11 +1,11 @@
-"""/api/jobs 的返回结构用例。
+"""/api/jobs 的鉴权、归属隔离与字段白名单用例。"""
 
-只断言"存在性与类型"，不锁定 token 泄露等已知问题（见 test_redlines.py）。
-"""
+import io
 
 
-def test_jobs_endpoint_returns_list_of_dicts(client):
-    resp = client.get("/api/jobs")
+def test_jobs_endpoint_returns_list_of_dicts(client, dev_login):
+    token, _user = dev_login()
+    resp = client.get("/api/jobs", headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == 200
 
     payload = resp.get_json()
@@ -16,9 +16,15 @@ def test_jobs_endpoint_returns_list_of_dicts(client):
         assert isinstance(job.get("progress"), (int, float))
 
 
-def test_jobs_endpoint_includes_uploaded_job(client, dev_login, small_pdf):
-    import io
+def test_jobs_endpoint_requires_auth(client):
+    """未登录访问 /api/jobs 必须返回 401。"""
+    assert client.get("/api/jobs").status_code == 401
 
+    resp = client.get("/api/jobs", headers={"Authorization": "Bearer not-a-real-token"})
+    assert resp.status_code == 401
+
+
+def test_jobs_endpoint_includes_uploaded_job(client, dev_login, small_pdf):
     token, _user = dev_login()
     headers = {"Authorization": f"Bearer {token}"}
     resp = client.post(
@@ -31,11 +37,75 @@ def test_jobs_endpoint_includes_uploaded_job(client, dev_login, small_pdf):
     job_id = resp.get_json()["job_id"]
 
     try:
-        payload = client.get("/api/jobs").get_json()
+        payload = client.get("/api/jobs", headers=headers).get_json()
         assert isinstance(payload, list)
         matched = [job for job in payload if job.get("filename", "").endswith("jobs-list.pdf")]
         assert matched, "新上传的任务应出现在 /api/jobs 中"
         assert isinstance(matched[0].get("status"), str)
+        assert matched[0]["job_id"] == job_id
     finally:
         # 不阻塞等待流水线结束：后台线程会自行跑完，产物都在临时目录里
         pass
+
+
+def test_jobs_endpoint_hides_other_users_jobs(client, app_module, dev_login):
+    """用户 A 只能看到自己的任务，看不到用户 B 的任务。"""
+    token_a, user_a = dev_login()
+    _token_b, user_b = dev_login()
+
+    job_a = {"status": "queued", "filename": "a.pdf", "progress": 0, "user_id": user_a["id"]}
+    job_b = {"status": "queued", "filename": "b.pdf", "progress": 0, "user_id": user_b["id"]}
+    app_module.jobs["leak-test-a"] = job_a
+    app_module.jobs["leak-test-b"] = job_b
+    try:
+        payload = client.get(
+            "/api/jobs", headers={"Authorization": f"Bearer {token_a}"}
+        ).get_json()
+
+        job_ids = [job["job_id"] for job in payload]
+        assert "leak-test-a" in job_ids
+        assert "leak-test-b" not in job_ids
+        assert all(job["filename"] != "b.pdf" for job in payload)
+    finally:
+        app_module.jobs.pop("leak-test-a", None)
+        app_module.jobs.pop("leak-test-b", None)
+
+
+def test_jobs_endpoint_uses_whitelisted_fields(client, app_module, dev_login):
+    """响应字段必须走白名单：不含 token、手机号、内部字段。"""
+    token, user = dev_login()
+    job_id = "leak-test-whitelist"
+    app_module.jobs[job_id] = {
+        "status": "queued",
+        "filename": "whitelist.pdf",
+        "progress": 0,
+        "current_step": "Waiting",
+        "uploaded_at": "2026-01-01T00:00:00",
+        "total_skills": 0,
+        "download_url": f"/download/{job_id}",
+        "user_id": user["id"],
+        "token": "secret-token",
+        "phone": user["phone"],
+        "should_stop": False,
+        "output_file": "/tmp/should-not-leak.zip",
+        "thread": None,
+        "original_s3_key": "should-not-leak/key",
+    }
+    try:
+        resp = client.get("/api/jobs", headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 200
+        payload = resp.get_json()
+        matched = [job for job in payload if job["job_id"] == job_id]
+        assert matched, "当前用户的任务应出现在 /api/jobs 中"
+
+        allowed = {
+            "job_id", "status", "filename", "progress", "current_step",
+            "uploaded_at", "total_skills", "download_url",
+        }
+        for job in matched:
+            assert set(job) <= allowed, f"出现未在白名单中的字段: {set(job) - allowed}"
+            for sensitive in ("token", "phone", "user_id", "should_stop",
+                              "output_file", "thread", "original_s3_key"):
+                assert sensitive not in job
+    finally:
+        app_module.jobs.pop(job_id, None)
