@@ -367,6 +367,38 @@ def test_delete_window_does_not_resurrect_job(
         real_rmtree(output_dir, ignore_errors=True)
 
 
+def test_delete_removes_job_restored_after_snapshot(client, app_module, monkeypatch):
+    """delete 取快照后 /api/status 并发恢复的记录，也必须在结束时被移除。"""
+    job_id = f"stage3-restore-race-{uuid.uuid4()}"
+    output_dir = app_module.OUTPUT_FOLDER / job_id
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "metadata.json").write_text(
+        json.dumps({"source": "book.pdf", "total_skills": 1}),
+        encoding="utf-8",
+    )
+    assert app_module.job_store.contains(job_id) is False
+
+    original_mark_deleted = app_module.job_store.mark_deleted
+
+    def mark_after_status_restore(target_job_id):
+        # delete 已经取到 job=None，此时 status 按磁盘 metadata 恢复任务
+        resp = client.get(f"/api/status/{target_job_id}")
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert app_module.job_store.contains(target_job_id) is True
+        original_mark_deleted(target_job_id)
+
+    monkeypatch.setattr(app_module.job_store, "mark_deleted", mark_after_status_restore)
+
+    try:
+        resp = client.delete(f"/api/delete/{job_id}")
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert app_module.job_store.contains(job_id) is False
+        assert client.get(f"/api/status/{job_id}").status_code == 404
+    finally:
+        app_module.job_store.delete(job_id)
+        shutil.rmtree(output_dir, ignore_errors=True)
+
+
 def test_stop_and_complete_race_has_single_terminal(
     flask_app, app_module
 ):

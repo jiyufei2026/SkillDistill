@@ -983,10 +983,10 @@ def delete_job(job_id):
             deleted_count = delete_job_files(s3_keys_to_delete)
             safe_log(f"[Delete] Deleted {deleted_count} S3 files for job {job_id}")
 
-    # 文件清理完成后再移除 store 记录：避免“记录已删、文件还在”的复活窗口
-    if job_found:
-        job_store.delete(job_id)
-        safe_log(f"[Delete] Job {job_id} removed from store")
+    # 文件清理完成后再移除 store 记录：避免“记录已删、文件还在”的复活窗口。
+    # 无条件删除，覆盖 /api/status 在 delete 取快照后并发恢复记录的窄窗口。
+    job_store.delete(job_id)
+    safe_log(f"[Delete] Job {job_id} removed from store")
 
     # If job was not found and no files were deleted, return error
     if not job_found and not files_deleted:
