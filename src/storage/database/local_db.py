@@ -11,7 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import create_engine, Column, String, Integer, Boolean, DateTime, Text, JSON, desc
+from sqlalchemy import create_engine, Column, String, Integer, Boolean, DateTime, Text, JSON
+from sqlalchemy import asc as sa_asc, desc as sa_desc
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.sql import func
 
@@ -80,7 +81,8 @@ class QueryBuilder:
         self._model = model_cls
         self._session = session
         self._query = session.query(model_cls)
-        self._order_desc = False
+        self._order_clauses: list = []
+        self._limit: Optional[int] = None
         self._has_filter = False
         self._pending_write: Optional[tuple] = None
 
@@ -94,7 +96,16 @@ class QueryBuilder:
         return self
 
     def order(self, column: str, desc: bool = False):
-        self._order_desc = desc
+        """按传入列排序（与 Supabase 一致），可多次调用叠加多级排序。
+
+        旧实现忽略 column 且恒按 created_at 排序，导致按其它列排序的调用静默失效。
+        """
+        self._order_clauses.append((column, desc))
+        return self
+
+    def limit(self, count: int):
+        """限制返回行数，需配合 order() 才有确定语义（与 Supabase 一致）。"""
+        self._limit = count
         return self
 
     def insert(self, data: dict):
@@ -118,10 +129,19 @@ class QueryBuilder:
     def execute(self):
         if self._pending_write is not None:
             return self._execute_write()
-        if self._order_desc:
-            col = getattr(self._model, "created_at", None)
-            if col is not None:
-                self._query = self._query.order_by(desc(col))
+        if self._order_clauses:
+            for column, is_desc in self._order_clauses:
+                col = getattr(self._model, column, None)
+                if col is None:
+                    raise ValueError(
+                        f"Unknown column '{column}' on table "
+                        f"'{self._model.__tablename__}'"
+                    )
+                self._query = self._query.order_by(sa_desc(col) if is_desc else sa_asc(col))
+            self._order_clauses = []
+        if self._limit is not None:
+            self._query = self._query.limit(self._limit)
+            self._limit = None
         rows = self._query.all()
         return _SelectResult([_row_to_dict(r) for r in rows])
 
@@ -156,8 +176,18 @@ class _WriteResult:
 
 
 class _InsertResult:
+    """insert() 的结果，与 Supabase 语义对齐：execute() 返回已落库的行。
+
+    插入在 insert() 调用时即提交（兼容既有"insert 后不调 execute"的调用方），
+    execute() 只返回缓存结果，因此重复调用不会重复插入。
+    """
+
     def __init__(self, data: list):
         self.data = data
+        self.count = len(data)
+
+    def execute(self):
+        return self
 
 
 def _row_to_dict(row) -> dict:
