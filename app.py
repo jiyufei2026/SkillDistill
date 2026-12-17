@@ -13,7 +13,7 @@ import zipfile
 import re
 from pathlib import Path
 from datetime import datetime
-from flask import Flask, request, jsonify, send_file, render_template_string
+from flask import Flask, request, jsonify, send_file, render_template_string, g
 from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 import threading
@@ -1250,14 +1250,27 @@ def delete_job(job_id):
 # ============================================================================
 
 def _request_user():
-    """解析请求头中的 Bearer token，返回 (user_info, error_response)。"""
+    """解析请求头中的 Bearer token，返回 (user_info, error_response)。
+
+    同一请求内复用解析结果（挂在 `g` 上）：下载链需要二次判断管理员，
+    重复解析 token 会多一次查库（DEV 模式还会重复打一行日志）。
+    """
+    cached = getattr(g, '_request_user_result', None)
+    if cached is not None:
+        return cached
+
     token = request.headers.get('Authorization', '').replace('Bearer ', '')
     if not token:
-        return None, (jsonify({'error': 'Authentication required'}), 401)
-    user_info = get_user_from_token(token)
-    if not user_info:
-        return None, (jsonify({'error': 'Invalid token'}), 401)
-    return user_info, None
+        result = (None, (jsonify({'error': 'Authentication required'}), 401))
+    else:
+        user_info = get_user_from_token(token)
+        if not user_info:
+            result = (None, (jsonify({'error': 'Invalid token'}), 401))
+        else:
+            result = (user_info, None)
+
+    g._request_user_result = result
+    return result
 
 def _resolve_job_owner(job_id):
     """任务归属：优先内存 job store，缺失时回退 user_skills 表按 job_id 查 user_id。
@@ -1416,14 +1429,15 @@ def _try_storage_download(key):
 @app.route('/download/<job_id>')
 def download_result(job_id):
     """下载产物：状态门 → DB 记录 → 推导 key → 热文件 → 404（顺序固定，异常不冒泡）。"""
-    # ⓪ job_id 合法性：非法段不进入鉴权/目录探测，避免 `..` 之类把门打开
-    if not _is_safe_key_segment(job_id):
-        safe_log(f"[Download] reject_invalid_job_id job={_mask_uid(job_id)}")
-        return jsonify({'error': 'Job not found'}), 404
-
     denied = _authorize_job_result(job_id)
     if denied:
         return denied
+
+    # 鉴权通过后再校验 job_id 形态：既保住 401 优先级，也拦住管理员路径上的
+    # 非法段（如 `..`）把热文件探测带出输出根目录。
+    if not _is_safe_key_segment(job_id):
+        safe_log(f"[Download] reject_invalid_job_id job={_mask_uid(job_id)}")
+        return jsonify({'error': 'Job not found'}), 404
 
     job = job_store.get(job_id)
 
@@ -1432,8 +1446,10 @@ def download_result(job_id):
         safe_log(f"[Download] not_completed job={job_id} status={job.get('status')}")
         return jsonify({'error': 'Processing not completed'}), 400
 
-    # 与鉴权同口径的归属（job_store 优先，缺失才查 DB）：后续所有 key 推导只用它
+    # 与鉴权同口径的归属（job_store 优先，缺失才查 DB）：非管理员后续 key 推导只用它
     authed_owner = _resolve_job_owner(job_id)
+    # 管理员用于运维导出：不做归属错位纠正，按 DB 记录原样取
+    admin_viewer = is_admin(_request_user()[0])
 
     reasons = []
     pending_url = None       # exists 未知时保留的候选地址
@@ -1452,16 +1468,30 @@ def download_result(job_id):
     except Exception as e:
         safe_log(f"[Download] db_error job={job_id} error={type(e).__name__}")
 
-    if row and authed_owner and row.get('user_id') and row.get('user_id') != authed_owner:
-        # DB 行归属与已鉴权归属不一致：丢弃该行的 key，退回已鉴权 owner 推导。
-        # 本地模式还有 /api/local-download 的第二跳鉴权，S3 预签名没有，必须在这里挡住。
+    db_key = (row or {}).get('zip_storage_key')
+
+    if row and db_key and not admin_viewer and authed_owner:
+        # key 自身前缀也必须属于已鉴权 owner：只信 DB 行的 user_id 不够，
+        # 行归属正确但 key 指向他人前缀时，S3 预签名会把别人产物直接发出去
+        # （本地模式还有 /api/local-download 第二跳鉴权，S3 没有）。
+        key_owner = _path_owner(db_key)
+        if key_owner != authed_owner:
+            safe_log(
+                f"[Download] owner_mismatch job={job_id} reason=key_prefix "
+                f"authed={_mask_uid(authed_owner)} key_owner={_mask_uid(key_owner)}"
+            )
+            db_key = None
+            row = {k: v for k, v in row.items() if k != 'zip_storage_key'}
+
+    if row and not admin_viewer and authed_owner and row.get('user_id') != authed_owner:
+        # DB 行归属与已鉴权归属不一致：同样丢弃该行的 key，退回已鉴权 owner 推导
         safe_log(
-            f"[Download] owner_mismatch job={job_id} "
+            f"[Download] owner_mismatch job={job_id} reason=row_owner "
             f"authed={_mask_uid(authed_owner)} db={_mask_uid(row.get('user_id'))}"
         )
+        db_key = None
         row = {k: v for k, v in row.items() if k != 'zip_storage_key'}
 
-    db_key = (row or {}).get('zip_storage_key')
     if row is None:
         reasons.append('db_miss')
     elif not db_key:
@@ -1484,7 +1514,10 @@ def download_result(job_id):
             reasons.append('db_key_missing')
 
     # ③ 推导 key：DB 行缺失/不可用时按布局推导，仍需对象确认存在
-    owner_id = authed_owner or (row or {}).get('user_id')
+    if admin_viewer:
+        owner_id = (row or {}).get('user_id') or authed_owner
+    else:
+        owner_id = authed_owner or (row or {}).get('user_id')
     derived_key = _derived_zip_key(owner_id, job_id)
     if not owner_id:
         reasons.append('derived_no_owner')
@@ -1725,7 +1758,7 @@ def _lookup_user_from_token(token):
                 app.logger.warning("[Auth] Rejected dev token: invalid phone suffix")
                 return None
 
-            app.logger.info(f"[Dev Mode] Using dev token for user: {user_id}")
+            app.logger.info(f"[Dev Mode] Using dev token for user: {_mask_uid(user_id)}")
             
             # Try to get real user info from database
             try:
@@ -2036,10 +2069,10 @@ def verify_code_and_login():
                         }
                         create_response = client.table('users').insert(new_user).execute()
                         user_info = create_response.data[0]
-                        safe_log(f"[DEV MODE] New user created in DB: {mock_user_id}")
+                        safe_log(f"[DEV MODE] New user created in DB: {_mask_uid(mock_user_id)}")
                     else:
                         user_info = users_response.data[0]
-                        safe_log(f"[DEV MODE] Existing user logged in: {mock_user_id}")
+                        safe_log(f"[DEV MODE] Existing user logged in: {_mask_uid(mock_user_id)}")
                 except Exception as db_error:
                     # If database error, use mock user info
                     safe_log(f"[DEV MODE] Database error, using mock user info: {db_error}")

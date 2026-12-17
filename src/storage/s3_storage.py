@@ -46,6 +46,15 @@ def safe_log(msg: str) -> None:
             pass
 
 
+def _mask_key(key: str) -> str:
+    """日志脱敏：key 的 user 段形如 `user_+8613800138000_ab12cd34`，只保留首尾各 4 个字符。"""
+    parts = str(key or "").split("/")
+    if len(parts) >= 3 and parts[1]:
+        uid = parts[1]
+        parts[1] = "****" if len(uid) <= 8 else f"{uid[:4]}****{uid[-4:]}"
+    return "/".join(parts)
+
+
 # Module-level singleton
 _storage_instance: Optional[S3SyncStorage] = None
 
@@ -117,7 +126,7 @@ def upload_job_outputs(user_id: str, job_id: str, output_dir: Path) -> dict:
                 content_type="application/zip",
             )
         keys["zip_key"] = zip_key
-        safe_log(f"[S3Storage] Uploaded ZIP: {zip_key}")
+        safe_log(f"[S3Storage] Uploaded ZIP: {_mask_key(zip_key)}")
 
     # Upload metadata.json
     metadata_path = output_dir / "metadata.json"
@@ -131,7 +140,7 @@ def upload_job_outputs(user_id: str, job_id: str, output_dir: Path) -> dict:
             content_type="application/json",
         )
         keys["metadata_key"] = metadata_key
-        safe_log(f"[S3Storage] Uploaded metadata: {metadata_key}")
+        safe_log(f"[S3Storage] Uploaded metadata: {_mask_key(metadata_key)}")
 
     # Upload index.md
     index_path = output_dir / "index.md"
@@ -143,7 +152,7 @@ def upload_job_outputs(user_id: str, job_id: str, output_dir: Path) -> dict:
                 content_type="text/markdown",
             )
         keys["index_key"] = index_key
-        safe_log(f"[S3Storage] Uploaded index: {index_key}")
+        safe_log(f"[S3Storage] Uploaded index: {_mask_key(index_key)}")
 
     safe_log(f"[S3Storage] Job {job_id}: uploaded {len(keys)} files to S3")
     return keys
@@ -173,7 +182,7 @@ def upload_original_file(user_id: str, job_id: str, file_path: Path) -> Optional
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(file_path, dest)
         key = f"uploads/{user_id}/{job_id}/{filename}"
-        safe_log(f"[LocalStorage] Copied original file: {key}")
+        safe_log(f"[LocalStorage] Copied original file: {_mask_key(key)}")
         return key
 
     storage = get_s3_storage()
@@ -194,7 +203,7 @@ def upload_original_file(user_id: str, job_id: str, file_path: Path) -> Optional
             content_type=content_type,
         )
 
-    safe_log(f"[S3Storage] Uploaded original file: {key}")
+    safe_log(f"[S3Storage] Uploaded original file: {_mask_key(key)}")
     return key
 
 
@@ -221,7 +230,7 @@ def generate_download_url(s3_key: str, expire_time: int = 86400) -> Optional[str
                 return None
 
             url = url_for("local_download", filename=s3_key)
-            safe_log(f"[LocalStorage] Generated local download URL: {url}")
+            safe_log(f"[LocalStorage] Generated local download URL: {_mask_key(s3_key)}")
             return url
         except Exception as e:
             safe_log(f"[LocalStorage] Failed to generate local download URL: {e}")
@@ -298,9 +307,9 @@ def delete_job_files(s3_keys: list[str]) -> int:
                 if path.exists():
                     path.unlink()
                     deleted += 1
-                    safe_log(f"[LocalStorage] Deleted: {key}")
+                    safe_log(f"[LocalStorage] Deleted: {_mask_key(key)}")
             except Exception as e:
-                safe_log(f"[LocalStorage] Failed to delete {key}: {e}")
+                safe_log(f"[LocalStorage] Failed to delete {_mask_key(key)}: {type(e).__name__}")
         return deleted
 
     storage = get_s3_storage()
@@ -309,9 +318,9 @@ def delete_job_files(s3_keys: list[str]) -> int:
         try:
             storage.delete_file(file_key=key)
             deleted += 1
-            safe_log(f"[S3Storage] Deleted: {key}")
+            safe_log(f"[S3Storage] Deleted: {_mask_key(key)}")
         except Exception as e:
-            safe_log(f"[S3Storage] Failed to delete {key}: {e}")
+            safe_log(f"[S3Storage] Failed to delete {_mask_key(key)}: {type(e).__name__}")
     return deleted
 
 

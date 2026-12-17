@@ -116,8 +116,8 @@ def test_download_hits_db_record(client, app_module, dev_login, caplog):
 
         download_lines = [line for line in caplog.text.splitlines() if "[Download]" in line]
         assert any("hit=s3" in line and "from=db" in line for line in download_lines)
-        # S1：下载链日志不得回显完整 user_id（含手机号形态）
-        assert all(user["id"] not in line for line in download_lines)
+        # S1/BL2：全量日志（含存储层）都不得回显完整 user_id（含手机号形态）
+        assert user["id"] not in caplog.text
     finally:
         _cleanup_job(app_module, job_id)
         _delete_row(app_module, job_id)
@@ -142,7 +142,8 @@ def test_download_falls_back_to_derived_key(client, app_module, dev_login, caplo
 
         download_lines = [line for line in caplog.text.splitlines() if "[Download]" in line]
         assert any("from=derived" in line for line in download_lines)
-        assert all(user["id"] not in line for line in download_lines)
+        # 存储层的 `Generated local download URL` 等日志同样不得带完整 user_id
+        assert user["id"] not in caplog.text
     finally:
         _cleanup_job(app_module, job_id)
         _delete_row(app_module, job_id)
@@ -285,6 +286,9 @@ def test_download_rejects_out_of_root_record_key(
     _insert_row(app_module, user["id"], job_id, zip_storage_key="../../../etc/passwd")
     _create_job(app_module, job_id, user["id"])
     try:
+        # B1 的直接契约：越界 key 是「明确不存在」，不能报 None（=存在性未知）
+        assert app_module.storage_object_exists("../../../etc/passwd") is False
+
         with caplog.at_level(logging.INFO, logger="app"):
             resp = client.get(f"/download/{job_id}", headers=_auth(token))
 
@@ -299,6 +303,66 @@ def test_download_rejects_out_of_root_record_key(
     finally:
         _cleanup_job(app_module, job_id)
         _delete_row(app_module, job_id)
+
+
+def test_download_rejects_record_key_from_other_prefix(
+    client, app_module, dev_login, caplog
+):
+    """行归属正确但 key 指向他人前缀：丢弃该 key，只按调用者前缀推导。"""
+    token_a, user_a = dev_login()
+    _token_b, user_b = dev_login()
+    job_id = _new_job_id("keyprefix")
+    object_b = f"skills/{user_b['id']}/{job_id}/output.zip"
+    object_a = f"skills/{user_a['id']}/{job_id}/output.zip"
+    _write_object(object_b)
+    _write_object(object_a)
+    # 行归属写 A（与鉴权一致），只有 key 指向 B：仅比对 user_id 发现不了
+    _insert_row(app_module, user_a["id"], job_id, zip_storage_key=object_b)
+    _create_job(app_module, job_id, user_a["id"])
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.get(f"/download/{job_id}", headers=_auth(token_a))
+
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        download_url = resp.get_json()["download_url"]
+        assert f"/skills/{user_a['id']}/" in download_url
+        assert user_b["id"] not in download_url
+
+        assert "reason=key_prefix" in caplog.text
+        assert "from=db" not in caplog.text
+    finally:
+        _cleanup_job(app_module, job_id)
+        _delete_row(app_module, job_id)
+        _cleanup_key(object_a)
+        _cleanup_key(object_b)
+
+
+def test_download_admin_keeps_db_key_despite_dirty_store(
+    client, app_module, dev_login, app_env, caplog
+):
+    """管理员运维导出：脏内存记录不触发归属纠正，仍按 DB 记录取物。"""
+    admin_token, admin_user = dev_login()
+    _token_a, user_a = dev_login()
+    _token_b, user_b = dev_login()
+    # 登录之后再提升管理员，避免其他账号一起变成管理员
+    app_env(ADMIN_PHONES=admin_user["phone"])
+
+    job_id = _new_job_id("admin")
+    object_b = f"skills/{user_b['id']}/{job_id}/output.zip"
+    _write_object(object_b)
+    _insert_row(app_module, user_b["id"], job_id, zip_storage_key=object_b)
+    _create_job(app_module, job_id, user_a["id"])  # 脏：内存归属与 DB 不一致
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.get(f"/download/{job_id}", headers=_auth(admin_token))
+
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert f"/skills/{user_b['id']}/" in resp.get_json()["download_url"]
+        assert "owner_mismatch" not in caplog.text
+    finally:
+        _cleanup_job(app_module, job_id)
+        _delete_row(app_module, job_id)
+        _cleanup_key(object_b)
 
 
 def test_download_owner_mismatch_uses_caller_prefix(
@@ -345,11 +409,19 @@ def test_job_exists_sees_db_row(app_module):
     assert app_module._job_exists(job_id) is False
 
 
-def test_download_rejects_invalid_job_id_segment(client, dev_login):
-    """非法 job_id 段（`%`、超长等）在入口即拒绝，不进鉴权与目录探测。"""
-    token, _user = dev_login()
+def test_download_rejects_invalid_job_id_after_auth(
+    client, dev_login, app_env, caplog
+):
+    """非法 job_id 段在鉴权之后被拒：不抢 401 优先级，管理员路径也挡住目录探测。"""
+    admin_token, admin_user = dev_login()
+    app_env(ADMIN_PHONES=admin_user["phone"])
+
+    # 未认证优先 401，不因非法 id 变成 404
+    assert client.get("/download/%252e%252e").status_code == 401
 
     for raw in ("%252e%252e", "a" * 200):
-        resp = client.get(f"/download/{raw}", headers=_auth(token))
+        resp = client.get(f"/download/{raw}", headers=_auth(admin_token))
         assert resp.status_code == 404
+        # 管理员不做归属校验：只有 guard 会返回 Job not found，删掉 guard 会落到
+        # 热文件探测并返回 Output file not found，本断言即为该守卫的变异检查
         assert resp.get_json()["error"] == "Job not found"

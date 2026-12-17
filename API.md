@@ -556,7 +556,7 @@ Authorization: Bearer <token>
 >
 > 本地存储模式下 `download_url` 是站内路径 `/api/local-download/<path>`，请求时**必须**带上同一 `Authorization` 头；S3 预签名 URL 则不要带。
 >
-> **解析顺序固定**（服务端按下述顺序逐层回退，每层命中都记日志 `[Download] hit=db|s3|local|none`）：状态门（未完成返回 400）→ DB 记录 `zip_storage_key` → 推导 key `skills/{user_id}/{job_id}/output.zip` → 本地热文件 → 404。对象存在性探测不可用（S3 后端无法 head/确认）时，先尝试热文件，最后才返回未经验证的签名地址（该情形记 `hit=db verified=0`）。DB 记录里的 `zip_storage_key`（或 `user_id`）与本次鉴权归属不一致时会被丢弃，改用调用者自己的前缀推导，避免把他人前缀的地址发出去；日志记 `[Download] owner_mismatch`，其中的用户标识与存储 key 均已脱敏。
+> **解析顺序固定**（服务端按下述顺序逐层回退，每层命中都记日志 `[Download] hit=db|s3|local|none`）：状态门（未完成返回 400）→ DB 记录 `zip_storage_key` → 推导 key `skills/{user_id}/{job_id}/output.zip` → 本地热文件 → 404。对象存在性探测不可用（S3 后端无法 head/确认）时，先尝试热文件，最后才返回未经验证的签名地址（该情形记 `hit=db verified=0`）。DB 记录里的 `user_id` 或 `zip_storage_key` 的 user 前缀与本次鉴权归属不一致时，该 key 会被丢弃并改用调用者自己的前缀推导（管理员除外，按 DB 记录原样取，用于运维导出），日志记 `[Download] owner_mismatch`，其中的用户标识与存储 key 均已脱敏。
 
 **响应 — 本地文件模式**
 
