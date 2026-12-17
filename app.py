@@ -880,6 +880,10 @@ def stop_job(job_id):
     Stop a processing job.
     This function is robust to server restarts.
     """
+    denied = _authorize_job_control(job_id)
+    if denied:
+        return denied
+
     safe_log(f"[Stop] Attempting to stop job: {job_id}")
 
     job = job_store.get(job_id)
@@ -929,6 +933,10 @@ def delete_job(job_id):
     This function is robust to server restarts - it will clean up files
     even if the job is not in the job store.
     """
+    denied = _authorize_job_control(job_id)
+    if denied:
+        return denied
+
     job = job_store.get(job_id)
     job_found = job is not None
 
@@ -937,7 +945,8 @@ def delete_job(job_id):
 
     # 先立删除墓碑：阻止 /api/status 按残留 metadata 复活任务，
     # 也让超时后仍在收尾的线程看到“已被删除”。
-    # 仅对真实任务/有残留目录的 id 立墓碑，避免匿名 DELETE 无限放大墓碑集合。
+    # 仅对真实任务/有残留目录的 id 立墓碑，避免无效 id 放大墓碑集合
+    # （鉴权失败的请求已在上方返回，不会走到这里）。
     output_dir = OUTPUT_FOLDER / job_id
     if job_found or output_dir.exists():
         job_store.mark_deleted(job_id)
@@ -1064,6 +1073,23 @@ def _authorize_job_result(job_id):
     if not owner_id or owner_id != user_info['id']:
         safe_log(f"[Auth] Denied job {job_id} for user {user_info['id']}")
         return jsonify({'error': 'You do not have access to this job'}), 403
+    return None
+
+def _authorize_job_control(job_id):
+    """任务控制路由（stop / delete）鉴权。
+
+    401：未登录或 token 无效；404：任务不存在、或既不属于当前用户也不是管理员。
+    两种情况统一返回 404，避免通过响应差异探测他人任务是否存在。
+    """
+    user_info, error = _request_user()
+    if error:
+        return error
+    if is_admin(user_info):
+        return None
+    owner_id = _resolve_job_owner(job_id)
+    if not owner_id or owner_id != user_info['id']:
+        safe_log(f"[Auth] Denied control on job {job_id} for user {user_info['id']}")
+        return jsonify({'error': 'Job not found'}), 404
     return None
 
 # 存储 key 约定：<skills|uploads>/<user_id>/<job_id>/<file>

@@ -4555,27 +4555,21 @@
                     errorHtml = `<div class="book-card-error-msg">${book.error}</div>`;
                 }
 
-                // Build hover actions
+                // Build hover actions（悬停图标；删除统一由底部操作条提供，这里不再渲染，避免两个删除按钮）
                 let actionsHtml = '';
                 const actionSvgStop = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>`;
-                const actionSvgDelete = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>`;
                 const actionSvgEye = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
                 const actionSvgDownload = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>`;
 
-                if (book.status === 'processing') {
+                // 只有处理中/排队中才给「停炉」入口；停止中/已停止等状态不出现可点的停止按钮
+                if (book.status === 'processing' || book.status === 'queued') {
                     actionsHtml = `<div class="book-hover-actions">
                         <button class="book-action-btn" onclick="event.stopPropagation(); stopBook('${book.jobId}')" title="停炉">${actionSvgStop}</button>
-                        <button class="book-action-btn danger" onclick="event.stopPropagation(); deleteBook(${index})" title="销毁">${actionSvgDelete}</button>
                     </div>`;
-                } else if (book.status === 'stopped') {
-                    actionsHtml = `<div class="book-hover-actions">
-                        <button class="book-action-btn danger" onclick="event.stopPropagation(); deleteBook(${index})" title="销毁">${actionSvgDelete}</button>
-                    </div>`;
-                } else {
+                } else if (book.status === 'success' || book.status === 'completed') {
                     actionsHtml = `<div class="book-hover-actions">
                         <button class="book-action-btn" onclick="event.stopPropagation(); downloadSkill('${book.jobId}')" title="下载ZIP">${actionSvgDownload}</button>
                         <button class="book-action-toggle ${book.public ? 'is-public' : ''}" onclick="event.stopPropagation(); makePublic(${index})" title="${book.public ? '已公开' : '不公开'}">${actionSvgEye}</button>
-                        <button class="book-action-btn danger" onclick="event.stopPropagation(); deleteBook(${index})" title="销毁">${actionSvgDelete}</button>
                     </div>`;
                 }
 
@@ -4588,6 +4582,7 @@
                     <div class="book-card-header">
                         <div class="book-card-source">${displayTitle}</div>
                     </div>
+                    ${actionsHtml}
                     ${metaHtml}
                     ${processingHtml}
                     ${errorHtml}
@@ -4726,12 +4721,14 @@
                         console.log(`[StopBook] Attempting to stop job: ${jobId}`);
                         
                         // Call backend API to stop the job
-                        const response = await fetch(`/api/stop/${jobId}`, {
+                        const response = await authFetch(`/api/stop/${jobId}`, {
                             method: 'POST',
                             headers: {
                                 'Content-Type': 'application/json'
                             }
                         });
+                        // 401/403 已由 authFetch 清理登录态并提示，这里不再当成功处理
+                        if (!response) return;
 
                         const result = await response.json();
                         console.log(`[StopBook] Response:`, result);
@@ -4781,12 +4778,14 @@
                         console.log(`[DeleteBook] Attempting to delete job: ${jobId}`);
 
                         // Call backend API to delete the job
-                        const response = await fetch(`/api/delete/${jobId}`, {
+                        const response = await authFetch(`/api/delete/${jobId}`, {
                             method: 'DELETE',
                             headers: {
                                 'Content-Type': 'application/json'
                             }
                         });
+                        // 401/403 已由 authFetch 清理登录态并提示，保留本地记录等重新登录
+                        if (!response) return;
 
                         const result = await response.json();
                         console.log(`[DeleteBook] Response:`, result);
