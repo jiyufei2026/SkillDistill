@@ -1,5 +1,7 @@
 """local_db（USE_LOCAL_DB=true 时的 SQLite 适配器）基础 CRUD 用例。"""
 
+from datetime import datetime, timedelta
+
 import pytest
 
 
@@ -15,16 +17,16 @@ def _insert_user(db_client, uid, phone):
     )
 
 
-def _insert_skill(db_client, user_id, job_id, status="completed"):
-    return db_client.table("user_skills").insert(
-        {
-            "user_id": user_id,
-            "job_id": job_id,
-            "pdf_name": f"{job_id}.pdf",
-            "skills_count": 1,
-            "status": status,
-        }
-    )
+def _insert_skill(db_client, user_id, job_id, status="completed", **extra):
+    payload = {
+        "user_id": user_id,
+        "job_id": job_id,
+        "pdf_name": f"{job_id}.pdf",
+        "skills_count": 1,
+        "status": status,
+    }
+    payload.update(extra)
+    return db_client.table("user_skills").insert(payload)
 
 
 def _phone(uid):
@@ -154,3 +156,99 @@ def test_unfiltered_delete_is_rejected(db_client, unique_id):
     for uid in (first, second):
         rows = db_client.table("users").select("*").eq("id", uid).execute().data
         assert len(rows) == 1
+
+
+def test_insert_execute_returns_row_and_does_not_duplicate(db_client, unique_id):
+    """insert().execute() 返回已落库的行；重复 execute() 不产生重复行。"""
+    uid = unique_id("user")
+
+    result = _insert_user(db_client, uid, _phone(uid)).execute()
+    assert result.count == 1
+    assert result.data[0]["id"] == uid
+    assert result.data[0]["remaining_tasks"] == 10
+
+    # 同一个结果对象重复 execute 不得再次插入
+    again = result.execute()
+    assert again.data[0]["id"] == uid
+    again.execute()
+
+    rows = db_client.table("users").select("*").eq("id", uid).execute().data
+    assert len(rows) == 1
+
+
+def test_order_honours_requested_column(db_client, unique_id):
+    """order(column) 必须按传入列排序，而不是恒按 created_at。"""
+    user = unique_id("user")
+    _insert_user(db_client, user, _phone(user))
+
+    counts = [7, 2, 9, 4]
+    for idx, count in enumerate(counts):
+        job = unique_id("job")
+        _insert_skill(
+            db_client,
+            user,
+            job,
+            skills_count=count,
+            created_at=datetime(2024, 1, 1) + timedelta(days=idx),
+        )
+
+    desc_rows = (
+        db_client.table("user_skills")
+        .select("*")
+        .eq("user_id", user)
+        .order("skills_count", desc=True)
+        .execute()
+        .data
+    )
+    assert [row["skills_count"] for row in desc_rows] == [9, 7, 4, 2]
+
+    asc_rows = (
+        db_client.table("user_skills")
+        .select("*")
+        .eq("user_id", user)
+        .order("skills_count")
+        .execute()
+        .data
+    )
+    assert [row["skills_count"] for row in asc_rows] == [2, 4, 7, 9]
+
+
+def test_order_then_limit_truncates_after_sorting(db_client, unique_id):
+    """order() 后 limit(n) 取排序后的前 n 条（与 Supabase 一致）。"""
+    user = unique_id("user")
+    _insert_user(db_client, user, _phone(user))
+
+    created = [datetime(2024, 1, 1) + timedelta(days=idx) for idx in range(4)]
+    jobs = []
+    for idx, when in enumerate(created):
+        job = unique_id("job")
+        jobs.append(job)
+        _insert_skill(db_client, user, job, skills_count=idx, created_at=when)
+
+    latest_two = (
+        db_client.table("user_skills")
+        .select("*")
+        .eq("user_id", user)
+        .order("created_at", desc=True)
+        .limit(2)
+        .execute()
+        .data
+    )
+    assert [row["job_id"] for row in latest_two] == [jobs[3], jobs[2]]
+
+    earliest_three = (
+        db_client.table("user_skills")
+        .select("*")
+        .eq("user_id", user)
+        .order("created_at")
+        .limit(3)
+        .execute()
+        .data
+    )
+    assert [row["job_id"] for row in earliest_three] == jobs[:3]
+
+    # limit 不能影响其它查询：新 builder 仍返回全部行
+    all_rows = (
+        db_client.table("user_skills").select("*").eq("user_id", user).execute().data
+    )
+    assert len(all_rows) == 4
