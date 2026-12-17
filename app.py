@@ -6,6 +6,7 @@ Web interface for converting PDF books to Skills
 
 import os
 import sys
+import posixpath
 import json
 import uuid
 import zipfile
@@ -876,9 +877,89 @@ def delete_job(job_id):
         'message': 'Job deleted successfully'
     })
 
+# ============================================================================
+# 结果类路由归属校验（审计项 R8）
+# ============================================================================
+
+def _request_user():
+    """解析请求头中的 Bearer token，返回 (user_info, error_response)。"""
+    token = request.headers.get('Authorization', '').replace('Bearer ', '')
+    if not token:
+        return None, (jsonify({'error': 'Authentication required'}), 401)
+    user_info = get_user_from_token(token)
+    if not user_info:
+        return None, (jsonify({'error': 'Invalid token'}), 401)
+    return user_info, None
+
+def _resolve_job_owner(job_id):
+    """任务归属：优先内存 jobs，缺失时回退 user_skills 表按 job_id 查 user_id。"""
+    job = jobs.get(job_id)
+    if job and job.get('user_id'):
+        return job['user_id']
+    try:
+        client = get_supabase_client(use_service_role=True)
+        response = client.table('user_skills').select('user_id').eq('job_id', job_id).execute()
+        if response.data:
+            return response.data[0].get('user_id')
+    except Exception as e:
+        safe_log(f"[Auth] Resolve owner failed for job {job_id}: {e}")
+    return None
+
+def _authorize_job_result(job_id):
+    """结果类路由鉴权：401 未登录/无效 token；403 非本人且非管理员。"""
+    user_info, error = _request_user()
+    if error:
+        return error
+    if is_admin(user_info):
+        return None
+    owner_id = _resolve_job_owner(job_id)
+    if not owner_id or owner_id != user_info['id']:
+        safe_log(f"[Auth] Denied job {job_id} for user {user_info['id']}")
+        return jsonify({'error': 'You do not have access to this job'}), 403
+    return None
+
+# 存储 key 约定：<skills|uploads>/<user_id>/<job_id>/<file>
+_STORAGE_PATH_PREFIXES = ('skills', 'uploads')
+
+def _path_owner(filename):
+    """从存储路径解析归属用户；路径不规范时返回 None（由调用方默认拒绝）。
+
+    Flask 已对 URL 做百分号解码（%2e%2e 会变成 ..），因此这里必须先归一化再取段，
+    否则「自己的 user 段 + .. + 他人目录」可绕过归属校验。
+    """
+    if not filename or '\\' in filename or filename.startswith('/'):
+        return None
+    # 空段（// 或结尾 /）与 . / .. 段一律视为不可解析
+    parts = filename.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return None
+    # 归一化结果必须与原路径一致，否则说明路径可以跳出所在目录
+    if posixpath.normpath(filename) != filename:
+        return None
+    if len(parts) >= 3 and parts[0] in _STORAGE_PATH_PREFIXES:
+        return parts[1]
+    return None
+
+def _authorize_local_path(filename):
+    """本地下载鉴权：按路径中的 user 段判定归属，无法解析时默认拒绝。"""
+    user_info, error = _request_user()
+    if error:
+        return error
+    if is_admin(user_info):
+        return None
+    owner_id = _path_owner(filename)
+    if not owner_id or owner_id != user_info['id']:
+        safe_log(f"[Auth] Denied local download {filename} for user {user_info['id']}")
+        return jsonify({'error': 'You do not have access to this file'}), 403
+    return None
+
 @app.route('/download/<job_id>')
 def download_result(job_id):
     """Download processed results - prefer S3 signed URL, fallback to local file"""
+    denied = _authorize_job_result(job_id)
+    if denied:
+        return denied
+
     # Try S3 first: look up zip_storage_key from database
     try:
         client = get_supabase_client(use_service_role=True)
@@ -938,6 +1019,10 @@ def download_result(job_id):
 @app.route('/api/local-download/<path:filename>')
 def local_download(filename):
     """General local file download route (for local storage mode)."""
+    denied = _authorize_local_path(filename)
+    if denied:
+        return denied
+
     from pathlib import Path
     # 与 s3_storage 的本地存储根目录保持一致，支持 LOCAL_DATA_DIR 自定义
     local_root = (Path(os.getenv("LOCAL_DATA_DIR", "data")) / "storage").resolve()
@@ -992,6 +1077,10 @@ def list_jobs():
 @app.route('/api/metadata/<job_id>')
 def get_metadata(job_id):
     """Get metadata for a completed job"""
+    denied = _authorize_job_result(job_id)
+    if denied:
+        return denied
+
     if job_id not in jobs:
         return jsonify({'error': 'Job not found'}), 404
 
@@ -1014,6 +1103,10 @@ def get_metadata(job_id):
 @app.route('/api/skill/<job_id>/<skill_file>')
 def get_skill_file(job_id, skill_file):
     """Get content of a specific skill file"""
+    denied = _authorize_job_result(job_id)
+    if denied:
+        return denied
+
     output_dir = OUTPUT_FOLDER / job_id
     skills_dir = output_dir
     skill_path = skills_dir / skill_file
