@@ -55,8 +55,8 @@ def test_jobs_endpoint_hides_other_users_jobs(client, app_module, dev_login):
 
     job_a = {"status": "queued", "filename": "a.pdf", "progress": 0, "user_id": user_a["id"]}
     job_b = {"status": "queued", "filename": "b.pdf", "progress": 0, "user_id": user_b["id"]}
-    app_module.jobs["leak-test-a"] = job_a
-    app_module.jobs["leak-test-b"] = job_b
+    app_module.job_store.create("leak-test-a", job_a)
+    app_module.job_store.create("leak-test-b", job_b)
     try:
         payload = client.get(
             "/api/jobs", headers={"Authorization": f"Bearer {token_a}"}
@@ -67,15 +67,15 @@ def test_jobs_endpoint_hides_other_users_jobs(client, app_module, dev_login):
         assert "leak-test-b" not in job_ids
         assert all(job["filename"] != "b.pdf" for job in payload)
     finally:
-        app_module.jobs.pop("leak-test-a", None)
-        app_module.jobs.pop("leak-test-b", None)
+        app_module.job_store.delete("leak-test-a")
+        app_module.job_store.delete("leak-test-b")
 
 
 def test_jobs_endpoint_uses_whitelisted_fields(client, app_module, dev_login):
     """响应字段必须走白名单：不含 token、手机号、内部字段。"""
     token, user = dev_login()
     job_id = "leak-test-whitelist"
-    app_module.jobs[job_id] = {
+    app_module.job_store.create(job_id, {
         "status": "queued",
         "filename": "whitelist.pdf",
         "progress": 0,
@@ -90,7 +90,7 @@ def test_jobs_endpoint_uses_whitelisted_fields(client, app_module, dev_login):
         "output_file": "/tmp/should-not-leak.zip",
         "thread": None,
         "original_s3_key": "should-not-leak/key",
-    }
+    })
     try:
         resp = client.get("/api/jobs", headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 200
@@ -108,4 +108,4 @@ def test_jobs_endpoint_uses_whitelisted_fields(client, app_module, dev_login):
                               "output_file", "thread", "original_s3_key"):
                 assert sensitive not in job
     finally:
-        app_module.jobs.pop(job_id, None)
+        app_module.job_store.delete(job_id)

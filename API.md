@@ -415,7 +415,7 @@ GET /api/status/<job_id>
   "progress": 30,
   "current_step": "Failed",
   "filename": "test.pdf",
-  "error": "Error details here"
+  "error": "Processing failed. Please try again or contact support."
 }
 ```
 
@@ -425,7 +425,7 @@ GET /api/status/<job_id>
 | progress | number | 进度百分比 0-100 |
 | current_step | string | 当前步骤文字描述 |
 | download_url | string | 仅 completed 状态返回，下载路径 |
-| error | string | 仅 failed 状态返回，错误信息 |
+| error | string | 仅 failed 状态返回，通用错误摘要（不包含 traceback 或内部路径；详细日志见服务端） |
 
 **错误响应**
 
@@ -475,12 +475,16 @@ POST /api/stop/<job_id>
 | 404 | 任务不存在 |
 | 400 | 任务状态不允许停止（已完成/已停止等） |
 
+停止为协作式取消：接口返回后任务状态保持 `stopped`，工作线程不会再把状态改回 `completed`。
+
 ---
 
 ### 3.4 删除任务
 
 删除任务及其所有关联文件（本地文件、S3 对象存储、数据库记录）。
-如果任务正在处理中，会先自动停止。
+如果任务正在处理中，会先置取消标记、等待工作线程退出（默认最多 5 秒，可用
+`JOB_CANCEL_TIMEOUT_SECONDS` 调整），再清理文件与任务记录。删除后该 `job_id`
+会留下进程内墓碑，`/api/status` 不会根据残留文件把任务恢复回来。
 
 **请求**
 

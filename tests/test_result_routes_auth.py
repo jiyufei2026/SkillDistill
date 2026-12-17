@@ -30,7 +30,7 @@ def _make_completed_job(app_module, user_id, job_id):
     with zipfile.ZipFile(zip_path, "w") as zf:
         zf.writestr("SKILL.md", "# demo skill\n")
 
-    app_module.jobs[job_id] = {
+    app_module.job_store.create(job_id, {
         "status": "completed",
         "filename": "book.pdf",
         "progress": 100,
@@ -38,12 +38,12 @@ def _make_completed_job(app_module, user_id, job_id):
         "output_file": str(zip_path),
         "user_id": user_id,
         "total_skills": 1,
-    }
+    })
     return output_dir
 
 
 def _cleanup_job(app_module, job_id):
-    app_module.jobs.pop(job_id, None)
+    app_module.job_store.delete(job_id)
     shutil.rmtree(app_module.OUTPUT_FOLDER / job_id, ignore_errors=True)
 
 

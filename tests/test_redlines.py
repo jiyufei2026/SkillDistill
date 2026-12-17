@@ -35,20 +35,20 @@ def test_local_db_chain_update_must_not_touch_other_rows(db_client, unique_id):
 def test_jobs_endpoint_must_not_expose_tokens(client, app_module, dev_login):
     token, user = dev_login()
     job_id = "redline-jobs-token"
-    app_module.jobs[job_id] = {
+    app_module.job_store.create(job_id, {
         "status": "queued",
         "filename": "redline.pdf",
         "progress": 0,
         "user_id": user["id"],
         "token": "secret-token-should-not-leak",
-    }
+    })
     try:
         resp = client.get("/api/jobs", headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 200
         raw = json.dumps(resp.get_json(), ensure_ascii=False)
         assert "secret-token-should-not-leak" not in raw
     finally:
-        app_module.jobs.pop(job_id, None)
+        app_module.job_store.delete(job_id)
 
 
 def test_dev_token_must_be_rejected_when_not_dev_mode(client, app_env):
