@@ -11,7 +11,8 @@ PyPDF2==3.0.1
 pypdf==3.17.0
 
 # LLM Integration
-coze-coding-dev-sdk>=0.5.0
+# coze-coding-dev-sdk / coze-coding-utils 由 Coze 运行时提供，公网 PyPI 不可安装，
+# 因此不在 requirements.txt 中声明版本要求，避免 pip install 直接失败。
 langchain-core>=0.1.0
 langchain>=0.1.0
 langchain-openai>=0.1.0
@@ -35,3 +36,6 @@ numpy>=1.24.0
 Pillow>=10.0.0
 requests>=2.31.0
 cssutils>=2.8.0
+
+# Database (required by src/storage/database/local_db.py when USE_LOCAL_DB=true)
+sqlalchemy>=2.0
