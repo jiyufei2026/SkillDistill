@@ -54,6 +54,7 @@ DEV_MODE=false python3 app.py
 - **PDF 提取**: 先用 pdfplumber 提取文本，检测到 CID 编码乱码时自动切换 OCR 采样 + 页面分割策略
 - **Skill 生成**: 章节检测 → 语义密度分析 → LLM 生成结构化 Skill
 - **认证流程**: 开发模式用固定验证码，生产模式用阿里云短信
+- **验证码频控**: `/api/auth/send-code` 在发短信前经 `src/rate_limit.py` 单进程内存限流器校验（同号 60 秒冷却 + 单号/单 IP 小时上限，阈值由 `SEND_CODE_*` 环境变量配置），超限返回 429 与 `Retry-After`；计数进程重启即清零
 - **任务配额**: 新用户默认 10 个免费任务
 - **管理员**: 由环境变量 `ADMIN_PHONES`（逗号分隔的完整手机号）显式配置；未配置时没有管理员
 - **日志安全**: 使用 `safe_log()` 替代 `print()`，防止后台进程 BrokenPipeError

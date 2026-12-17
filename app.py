@@ -73,6 +73,13 @@ from storage.s3_storage import (
 import random
 from datetime import datetime, timedelta
 
+# 发送验证码频控（单进程内存限流器，见 src/rate_limit.py）
+from rate_limit import (
+    MESSAGES as RATE_LIMIT_MESSAGES,
+    check_send_code as check_send_code_rate_limit,
+    reset_rate_limits,
+)
+
 # Enable dev mode for testing (default false: dev-only behaviors must be opted in)
 DEV_MODE = os.getenv('DEV_MODE', 'false').lower() == 'true'
 
@@ -1354,6 +1361,18 @@ def send_verification_code():
                 phone = '+86' + phone
             else:
                 return jsonify({'error': 'Please enter a valid 11-digit mobile number'}), 400
+        
+        # 频控：同号冷却 / 单号窗口上限 / 单 IP 窗口上限
+        # 必须在任何短信发送动作之前完成，被拒绝的请求不计入计数
+        rejection = check_send_code_rate_limit(phone, request.remote_addr or 'unknown')
+        if rejection is not None:
+            reason, retry_after = rejection
+            response = jsonify({
+                'error': RATE_LIMIT_MESSAGES[reason],
+                'retry_after': retry_after
+            })
+            response.headers['Retry-After'] = str(retry_after)
+            return response, 429
         
         # Dev mode: Return a fixed verification code for testing
         if DEV_MODE:

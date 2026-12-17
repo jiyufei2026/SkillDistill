@@ -88,8 +88,37 @@ Content-Type: application/json
 |-------------|------|------|
 | 400 | 手机号为空 | `{"error": "Phone number is required"}` |
 | 400 | 手机号格式无效 | `{"error": "Please enter a valid 11-digit mobile number"}` |
+| 429 | 触发频控（冷却/单号/单 IP 超限） | `{"error": "Verification code already sent. Please wait before requesting again.", "retry_after": 60}` |
 | 500 | 短信服务未配置 | `{"error": "Aliyun SMS service not configured"}` |
 | 500 | 短信发送失败 | `{"error": "SMS sending failed"}` |
+
+**频控（R19）**
+
+以下限制均在调用短信服务**之前**校验；被拒绝的请求不会发送短信，也不会占用计数。
+
+| 限制 | 默认值 | 环境变量 |
+|------|--------|----------|
+| 同一手机号冷却时间 | 60 秒 | `SEND_CODE_COOLDOWN_SECONDS` |
+| 单号窗口内次数上限 | 5 次 | `SEND_CODE_PHONE_LIMIT` |
+| 单 IP 窗口内次数上限 | 20 次 | `SEND_CODE_IP_LIMIT` |
+| 计数窗口长度 | 3600 秒（1 小时） | `SEND_CODE_WINDOW_SECONDS` |
+
+超限时返回 `429`，响应体含 `error` 与 `retry_after`（秒），响应头同时带 `Retry-After: <秒>`：
+
+```json
+{
+  "error": "Too many verification code requests for this phone number.",
+  "retry_after": 3286
+}
+```
+
+| 场景 | error 文案 |
+|------|-----------|
+| 同号冷却期未过 | `Verification code already sent. Please wait before requesting again.` |
+| 单号窗口超限 | `Too many verification code requests for this phone number.` |
+| 单 IP 窗口超限 | `Too many verification code requests from this IP address.` |
+
+> 计数器保存在单进程内存中（`src/rate_limit.py`），多 worker 之间不共享，**服务重启即清零**；不写入数据库。
 
 ---
 
