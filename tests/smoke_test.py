@@ -131,13 +131,21 @@ class SmokeTest(unittest.TestCase):
         self.assertIsNotNone(status)
         self.assertEqual(status["status"], "completed", status)
 
-        resp = requests.get(f"{BASE_URL}/download/{cls_job_id}", timeout=60)
+        resp = requests.get(
+            f"{BASE_URL}/download/{cls_job_id}",
+            headers={"Authorization": f"Bearer {self.token}"},
+            timeout=60,
+        )
         self.assertEqual(resp.status_code, 200, resp.text)
 
         if "application/json" in resp.headers.get("Content-Type", ""):
             download_url = resp.json()["download_url"]
             self.assertTrue(download_url)
-            resp = requests.get(f"{BASE_URL}{download_url}", timeout=60)
+            resp = requests.get(
+                f"{BASE_URL}{download_url}",
+                headers={"Authorization": f"Bearer {self.token}"},
+                timeout=60,
+            )
             self.assertEqual(resp.status_code, 200, resp.text)
 
         self.assertTrue(resp.content.startswith(b"PK"), "下载内容不是 ZIP")

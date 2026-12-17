@@ -490,11 +490,14 @@ DELETE /api/delete/<job_id>
 
 ```
 GET /download/<job_id>
+Authorization: Bearer <token>
 ```
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | job_id | string | 是 | 路径参数，任务 ID |
+
+仅任务归属者本人或管理员可下载。
 
 **响应 — S3 签名 URL 模式**
 
@@ -511,6 +514,8 @@ GET /download/<job_id>
 | filename | string | 建议保存的文件名 |
 
 > **注意**：获得签名 URL 后需自行发起 GET 请求下载文件内容，该 URL 可直接在浏览器打开。
+>
+> 本地存储模式下 `download_url` 是站内路径 `/api/local-download/<path>`，请求时**必须**带上同一 `Authorization` 头；S3 预签名 URL 则不要带。
 
 **响应 — 本地文件模式**
 
@@ -525,6 +530,8 @@ Content-Disposition: attachment; filename="test_skills.zip"
 
 | HTTP 状态码 | 场景 |
 |-------------|------|
+| 401 | 缺少 token / token 无效 |
+| 403 | 任务不属于当前用户且当前用户不是管理员 |
 | 404 | 任务不存在 / 输出文件不存在 |
 | 400 | 任务未完成 |
 
@@ -538,11 +545,14 @@ Content-Disposition: attachment; filename="test_skills.zip"
 
 ```
 GET /api/metadata/<job_id>
+Authorization: Bearer <token>
 ```
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | job_id | string | 是 | 路径参数，任务 ID |
+
+仅任务归属者本人或管理员可读取。
 
 **响应 — 成功**
 
@@ -559,6 +569,8 @@ GET /api/metadata/<job_id>
 
 | HTTP 状态码 | 场景 |
 |-------------|------|
+| 401 | 缺少 token / token 无效 |
+| 403 | 任务不属于当前用户且当前用户不是管理员 |
 | 404 | 任务不存在 / 元数据文件不存在 |
 | 400 | 任务未完成 |
 
@@ -572,12 +584,15 @@ GET /api/metadata/<job_id>
 
 ```
 GET /api/skill/<job_id>/<skill_file>
+Authorization: Bearer <token>
 ```
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | job_id | string | 是 | 路径参数，任务 ID |
 | skill_file | string | 是 | 路径参数，技能目录名（如 `skill-name`），自动读取其中的 `SKILL.md` |
+
+仅任务归属者本人或管理员可读取。
 
 **响应 — 成功**
 
@@ -598,6 +613,8 @@ GET /api/skill/a1b2c3d4.../my-skill-name
 
 | HTTP 状态码 | 场景 |
 |-------------|------|
+| 401 | 缺少 token / token 无效 |
+| 403 | 任务不属于当前用户且当前用户不是管理员 |
 | 400 | 非法路径（目录穿越） |
 | 404 | 技能目录或 SKILL.md 不存在 |
 

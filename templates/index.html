@@ -4573,7 +4573,7 @@
                     </div>`;
                 } else {
                     actionsHtml = `<div class="book-hover-actions">
-                        <button class="book-action-btn" onclick="event.stopPropagation(); window.location.href='/download/${book.jobId}'" title="下载ZIP">${actionSvgDownload}</button>
+                        <button class="book-action-btn" onclick="event.stopPropagation(); downloadSkill('${book.jobId}')" title="下载ZIP">${actionSvgDownload}</button>
                         <button class="book-action-toggle ${book.public ? 'is-public' : ''}" onclick="event.stopPropagation(); makePublic(${index})" title="${book.public ? '已公开' : '不公开'}">${actionSvgEye}</button>
                         <button class="book-action-btn danger" onclick="event.stopPropagation(); deleteBook(${index})" title="销毁">${actionSvgDelete}</button>
                     </div>`;
@@ -4594,7 +4594,7 @@
                     <div class="book-card-actions">
                         <span>${book.skills} 个技能</span>
                         <div class="btns">
-                            ${book.status === 'success' ? `<span class="btn btn-download" onclick="event.stopPropagation(); downloadBook(${index})">下载</span>` : ''}
+                            ${book.status === 'success' ? `<span class="btn btn-download" onclick="event.stopPropagation(); downloadSkill('${book.jobId}')">下载</span>` : ''}
                             <span class="book-card-delete" onclick="event.stopPropagation(); deleteBook(${index})">删除</span>
                         </div>
                     </div>
@@ -4607,51 +4607,91 @@
             setupScrollReveal();
         }
 
-        // Download book
-        async function downloadBook(url, title) {
-            if (url) {
-                try {
-                    // First try fetching from our download API (which may return JSON with S3 URL)
-                    const response = await fetch(url);
-                    if (response.ok) {
-                        const contentType = response.headers.get('content-type') || '';
-                        if (contentType.includes('application/json')) {
-                            // S3 signed URL mode
-                            const data = await response.json();
-                            if (data.download_url) {
-                                const s3Response = await fetch(data.download_url);
-                                if (s3Response.ok) {
-                                    const blob = await s3Response.blob();
-                                    const blobUrl = window.URL.createObjectURL(blob);
-                                    const a = document.createElement('a');
-                                    a.href = blobUrl;
-                                    a.download = data.filename || (title.replace(/\.[^/.]+$/, "") + '.zip');
-                                    document.body.appendChild(a);
-                                    a.click();
-                                    document.body.removeChild(a);
-                                    window.URL.revokeObjectURL(blobUrl);
-                                    return;
-                                }
-                            }
-                        } else {
-                            // Direct file download mode
-                            const blob = await response.blob();
-                            const blobUrl = window.URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.href = blobUrl;
-                            a.download = title.replace(/\.[^/.]+$/, "") + '.zip';
-                            document.body.appendChild(a);
-                            a.click();
-                            document.body.removeChild(a);
-                            window.URL.revokeObjectURL(blobUrl);
-                            return;
-                        }
-                    }
+        // 结果类路由统一鉴权：带 Bearer token；401 清登录态并要求重新登录，403 提示无权访问
+        async function authFetch(url, options = {}) {
+            const headers = Object.assign({}, options.headers || {});
+            if (authToken) {
+                headers['Authorization'] = `Bearer ${authToken}`;
+            }
+            const response = await fetch(url, Object.assign({}, options, { headers }));
+
+            if (response.status === 401) {
+                authToken = null;
+                currentUser = null;
+                localStorage.removeItem('authToken');
+                localStorage.removeItem('currentUser');
+                if (typeof updateHeaderForGuest === 'function') updateHeaderForGuest();
+                showAlert('登录状态已失效，请重新登录', 'error');
+                if (typeof openAuthModal === 'function') openAuthModal();
+                return null;
+            }
+            if (response.status === 403) {
+                showAlert('无权访问该内容', 'error');
+                return null;
+            }
+            return response;
+        }
+
+        // 用 blob 触发保存，避免把 token 拼进 URL
+        function saveBlobAsFile(blob, filename) {
+            const blobUrl = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = blobUrl;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            window.URL.revokeObjectURL(blobUrl);
+        }
+
+        // 下载已铸成任务的 ZIP：fetch + blob，token 只走请求头
+        async function downloadSkill(jobId) {
+            const targetJobId = jobId || currentJobId;
+            if (!targetJobId) {
+                showAlert('没有可下载的内容', 'error');
+                return;
+            }
+
+            const book = myBooks.find(b => b.jobId === targetJobId);
+            const meta = (currentJobId === targetJobId) ? currentSkillData : null;
+            const rawTitle = (meta && (meta.title || meta.source)) || (book && book.title) || 'Skills';
+            const fileName = String(rawTitle).split('/').pop().split('\\').pop();
+            const cleanFileName = fileName.replace(/\.[^/.]+$/, '').replace('（沥金任务）', '');
+            const fallbackName = `${cleanFileName}Skills.zip`;
+
+            try {
+                const response = await authFetch(`/download/${targetJobId}`);
+                if (!response) return;
+                if (!response.ok) {
                     showAlert('下载失败', 'error');
-                } catch (error) {
-                    console.error('Download error:', error);
-                    showAlert('下载失败', 'error');
+                    return;
                 }
+
+                const contentType = response.headers.get('content-type') || '';
+                if (contentType.includes('application/json')) {
+                    // 签名 URL / 本地下载路径模式
+                    const data = await response.json();
+                    if (!data.download_url) {
+                        showAlert('下载失败', 'error');
+                        return;
+                    }
+                    // 站内路径（本地存储模式）需要带 token；外部 S3 签名 URL 不能带
+                    const isSitePath = data.download_url.startsWith('/');
+                    const fileResponse = isSitePath
+                        ? await authFetch(data.download_url)
+                        : await fetch(data.download_url);
+                    if (!fileResponse) return;
+                    if (!fileResponse.ok) {
+                        showAlert('下载失败', 'error');
+                        return;
+                    }
+                    saveBlobAsFile(await fileResponse.blob(), data.filename || fallbackName);
+                } else {
+                    saveBlobAsFile(await response.blob(), fallbackName);
+                }
+            } catch (error) {
+                console.error('Download error:', error);
+                showAlert('下载失败', 'error');
             }
         }
 
@@ -4903,7 +4943,12 @@
         // Load skill content
         async function loadSkillContent(jobId) {
             try {
-                const response = await fetch(`/api/metadata/${jobId}`);
+                const response = await authFetch(`/api/metadata/${jobId}`);
+                if (!response) return;
+                if (!response.ok) {
+                    showAlert('加载金锭内容失败', 'error');
+                    return;
+                }
                 const meta = await response.json();
 
                 currentSkillData = meta;
@@ -4960,7 +5005,12 @@
             }
 
             try {
-                const response = await fetch(`/api/skill/${currentJobId}/${skillFile}`);
+                const response = await authFetch(`/api/skill/${currentJobId}/${skillFile}`);
+                if (!response) return;
+                if (!response.ok) {
+                    showAlert('加载技能文件失败', 'error');
+                    return;
+                }
                 const content = await response.text();
 
                 // Render code tab with syntax highlighting
@@ -5289,67 +5339,6 @@
             }
         }
 
-        // Download skill
-        async function downloadSkill() {
-            if (!currentJobId || !currentSkillData) {
-                showAlert('没有可下载的内容', 'error');
-                return;
-            }
-
-            try {
-                const response = await fetch(`/download/${currentJobId}`);
-                if (response.ok) {
-                    const contentType = response.headers.get('content-type') || '';
-                    
-                    // Check if response is JSON (S3 signed URL mode)
-                    if (contentType.includes('application/json')) {
-                        const data = await response.json();
-                        if (data.download_url) {
-                            // S3 signed URL: fetch from S3 and download via blob
-                            const s3Response = await fetch(data.download_url);
-                            if (s3Response.ok) {
-                                const blob = await s3Response.blob();
-                                const url = window.URL.createObjectURL(blob);
-                                const a = document.createElement('a');
-                                a.href = url;
-                                const rawTitle = currentSkillData.title || currentSkillData.source || 'Skills';
-                                const fileName = rawTitle.split('/').pop().split('\\').pop();
-                                const cleanFileName = fileName.replace(/\.[^/.]+$/, '').replace('（沥金任务）', '');
-                                a.download = data.filename || `${cleanFileName}Skills.zip`;
-                                document.body.appendChild(a);
-                                a.click();
-                                document.body.removeChild(a);
-                                window.URL.revokeObjectURL(url);
-                            } else {
-                                showAlert('下载失败', 'error');
-                            }
-                        } else {
-                            showAlert('下载失败', 'error');
-                        }
-                    } else {
-                        // Local file mode: direct blob download
-                        const blob = await response.blob();
-                        const url = window.URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        const rawTitle = currentSkillData.title || currentSkillData.source || 'Skills';
-                        const fileName = rawTitle.split('/').pop().split('\\').pop();
-                        const cleanFileName = fileName.replace(/\.[^/.]+$/, '').replace('（沥金任务）', '');
-                        a.download = `${cleanFileName}Skills.zip`;
-                        document.body.appendChild(a);
-                        a.click();
-                        document.body.removeChild(a);
-                        window.URL.revokeObjectURL(url);
-                    }
-                } else {
-                    showAlert('下载失败', 'error');
-                }
-            } catch (error) {
-                console.error('Download error:', error);
-                showAlert('下载失败', 'error');
-            }
-        }
-
         // Drag and drop
         function setupDragAndDrop() {
             const uploadBox = document.getElementById('uploadBox');
@@ -5651,10 +5640,10 @@
                             // Get skill data
                             try {
                                 console.log('获取元数据...');
-                                const metaResponse = await fetch(`/api/metadata/${jobId}`);
+                                const metaResponse = await authFetch(`/api/metadata/${jobId}`);
 
-                                if (!metaResponse.ok) {
-                                    throw new Error(`无法获取元数据: HTTP ${metaResponse.status}`);
+                                if (!metaResponse || !metaResponse.ok) {
+                                    throw new Error('无法获取元数据');
                                 }
 
                                 const meta = await metaResponse.json();
@@ -5793,7 +5782,8 @@
 
                             // Get skill data
                             try {
-                                const metaResponse = await fetch(`/api/metadata/${jobId}`);
+                                const metaResponse = await authFetch(`/api/metadata/${jobId}`);
+                                if (!metaResponse) throw new Error('鉴权失败');
                                 const meta = await metaResponse.json();
 
                                 myBooks[bookIndex].status = 'success';
@@ -5917,10 +5907,10 @@
                             // Get skill data
                             try {
                                 console.log('获取元数据...');
-                                const metaResponse = await fetch(`/api/metadata/${jobId}`);
+                                const metaResponse = await authFetch(`/api/metadata/${jobId}`);
 
-                                if (!metaResponse.ok) {
-                                    throw new Error(`无法获取元数据: HTTP ${metaResponse.status}`);
+                                if (!metaResponse || !metaResponse.ok) {
+                                    throw new Error('无法获取元数据');
                                 }
 
                                 const meta = await metaResponse.json();

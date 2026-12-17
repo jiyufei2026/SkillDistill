@@ -34,14 +34,14 @@ def test_upload_status_download_roundtrip(client, dev_login, small_pdf):
     assert status["status"] == "completed", status
 
     try:
-        resp = client.get(f"/download/{job_id}")
+        resp = client.get(f"/download/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
 
         # 本地存储模式下返回 JSON + download_url，S3 模式下直接返回文件
         if "application/json" in resp.headers.get("Content-Type", ""):
             download_url = resp.get_json()["download_url"]
             assert download_url
-            resp = client.get(download_url)
+            resp = client.get(download_url, headers=headers)
             assert resp.status_code == 200, resp.get_data(as_text=True)
 
         assert resp.data.startswith(b"PK"), "下载内容不是 ZIP"
