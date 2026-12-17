@@ -237,6 +237,67 @@ def test_local_download_allows_owner(client, dev_login):
         _cleanup_local(user["id"], job_id)
 
 
+def test_path_owner_rejects_non_normalized_paths(app_module):
+    """归属解析必须先归一化：..、.、空段、反斜杠都不可解析。"""
+    owner = app_module._path_owner
+    # 正常嵌套路径
+    assert owner("skills/u1/j1/output.zip") == "u1"
+    assert owner("uploads/u1/j1/book.pdf") == "u1"
+    # 越权形态
+    assert owner("skills/u1/../u2/j1/output.zip") is None
+    assert owner("skills/u1/./j1/output.zip") is None
+    assert owner("skills//u1/j1/output.zip") is None
+    assert owner("skills/u1/j1/output.zip/") is None
+    assert owner("skills\\u1\\j1\\output.zip") is None
+    assert owner("/skills/u1/j1/output.zip") is None
+    assert owner("skills/u1") is None
+    assert owner("") is None
+
+
+def test_local_download_rejects_path_traversal(client, dev_login):
+    """自己的 user 段 + .. 不能拿到他人产物（含百分号编码形态）。"""
+    token_a, user_a = dev_login()
+    token_b, user_b = dev_login()
+    job_id = f"r8-trav-{uuid.uuid4()}"
+
+    root = Path(os.environ["LOCAL_DATA_DIR"]) / "storage"
+    target = root / "skills" / user_a["id"] / job_id / "output.zip"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"PK\x03\x04 secret zip")
+
+    headers_b = {"Authorization": f"Bearer {token_b}"}
+    try:
+        resp = client.get(
+            f"/api/local-download/skills/{user_b['id']}/../{user_a['id']}/{job_id}/output.zip",
+            headers=headers_b,
+        )
+        assert resp.status_code == 403, resp.get_data(as_text=True)
+
+        resp = client.get(
+            f"/api/local-download/skills/{user_b['id']}/%2e%2e/{user_a['id']}/{job_id}/output.zip",
+            headers=headers_b,
+        )
+        assert resp.status_code == 403, resp.get_data(as_text=True)
+
+        for raw in (
+            f"skills\\{user_a['id']}\\{job_id}\\output.zip",
+            f"skills//{user_a['id']}/{job_id}/output.zip",
+            f"skills/{user_a['id']}/./{job_id}/output.zip",
+        ):
+            resp = client.get(f"/api/local-download/{raw}", headers=headers_b)
+            assert resp.status_code == 403, raw
+
+        # 正常嵌套路径（本人）仍然可下载
+        resp = client.get(
+            f"/api/local-download/skills/{user_a['id']}/{job_id}/output.zip",
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert resp.data.startswith(b"PK")
+    finally:
+        shutil.rmtree(root / "skills" / user_a["id"] / job_id, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # 跨用户：A 上传后，B 用 A 的 job_id 访问四条路由全部 403
 # ---------------------------------------------------------------------------

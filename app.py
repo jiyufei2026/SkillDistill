@@ -6,6 +6,7 @@ Web interface for converting PDF books to Skills
 
 import os
 import sys
+import posixpath
 import json
 import uuid
 import zipfile
@@ -921,8 +922,20 @@ def _authorize_job_result(job_id):
 _STORAGE_PATH_PREFIXES = ('skills', 'uploads')
 
 def _path_owner(filename):
-    """从存储路径解析归属用户；路径不符合约定时返回 None（由调用方默认拒绝）。"""
-    parts = [part for part in filename.split('/') if part]
+    """从存储路径解析归属用户；路径不规范时返回 None（由调用方默认拒绝）。
+
+    Flask 已对 URL 做百分号解码（%2e%2e 会变成 ..），因此这里必须先归一化再取段，
+    否则「自己的 user 段 + .. + 他人目录」可绕过归属校验。
+    """
+    if not filename or '\\' in filename or filename.startswith('/'):
+        return None
+    # 空段（// 或结尾 /）与 . / .. 段一律视为不可解析
+    parts = filename.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return None
+    # 归一化结果必须与原路径一致，否则说明路径可以跳出所在目录
+    if posixpath.normpath(filename) != filename:
+        return None
     if len(parts) >= 3 and parts[0] in _STORAGE_PATH_PREFIXES:
         return parts[1]
     return None
