@@ -96,6 +96,14 @@ def app_env(monkeypatch, app_module):
     return _apply
 
 
+@pytest.fixture(autouse=True)
+def reset_send_code_rate_limits(app_module):
+    """每个用例前后清空 send-code 频控计数，避免跨用例互相影响。"""
+    app_module.reset_rate_limits()
+    yield
+    app_module.reset_rate_limits()
+
+
 @pytest.fixture
 def phone_factory():
     return _random_phone
