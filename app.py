@@ -248,19 +248,20 @@ def _rollback_user_skill(client, job_id, user_id, db_saved, quota_updated, resto
 # 归属优先级固定为：DB user_skills.user_id > metadata.json.user_id > 无归属（legacy）
 # ============================================================================
 
-def _is_safe_key_segment(value) -> bool:
-    """存储 key 段校验：拒绝空串、`/`、`\\`、NUL 与 `..`。
+_KEY_SEGMENT_RE = re.compile(r'[A-Za-z0-9._+@-]{1,128}')
 
-    user_id 会被拼进对象存储 key 与本地目录名，含分隔符或 `..` 时会造成
-    段数错位（归属解析到错误用户）或路径逃逸。
+
+def _is_safe_key_segment(value) -> bool:
+    """存储 key 段校验：只允许 `[A-Za-z0-9._+@-]{1,128}`，且不得是 `.` / `..`。
+
+    user_id 会被拼进对象存储 key 与本地目录名：分隔符、`..`、内部空白、超长
+    都会造成段数错位（归属解析落到他人目录）或路径逃逸，因此按白名单收紧。
     """
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str):
         return False
-    if value != value.strip():
+    if not _KEY_SEGMENT_RE.fullmatch(value):
         return False
-    if '/' in value or '\\' in value or '\x00' in value:
-        return False
-    if '..' in value:
+    if value in ('.', '..'):
         return False
     return True
 
@@ -281,8 +282,14 @@ def _owner_from_metadata(metadata):
     return owner if _is_safe_key_segment(owner) else None
 
 
-def _fetch_skill_row(job_id):
-    """按 job_id 读取 user_skills 行的归属字段；DB 不可用或无行时返回 None。"""
+def _fetch_skill_row(job_id, breaker=None):
+    """按 job_id 读取 user_skills 行的归属字段；DB 不可用或无行时返回 None。
+
+    `breaker` 是本次恢复过程共享的熔断标记：首次查询失败即置位，后续目录
+    直接跳过查询，避免一次 DB 故障把启动耗时放大成 N 倍。
+    """
+    if breaker is not None and breaker.get('disabled'):
+        return None
     try:
         client = get_supabase_client(use_service_role=True)
         response = client.table('user_skills').select(
@@ -291,8 +298,19 @@ def _fetch_skill_row(job_id):
         if response.data:
             return response.data[0]
     except Exception as e:
-        safe_log(f"[Ownership] db_lookup_failed job={job_id}: {e}")
+        if breaker is not None:
+            breaker['disabled'] = True
+            safe_log(f"[Ownership] db_lookup_disabled job={job_id}: {e}")
+        else:
+            safe_log(f"[Ownership] db_lookup_failed job={job_id}: {e}")
     return None
+
+
+def _restore_db_row(job_id, db_rows, breaker):
+    """磁盘恢复取 DB 行：优先复用 DB 恢复阶段的 {job_id: row} 映射，未命中才查库。"""
+    if db_rows is not None:
+        return db_rows.get(job_id)
+    return _fetch_skill_row(job_id, breaker)
 
 
 # 区分「未查询」与「查询后确认无行」，避免恢复时重复打 DB
@@ -330,6 +348,7 @@ def _write_ownership_metadata(output_dir, job_id, user_id):
         safe_log(f"[Ownership] metadata_patch_skipped job={job_id} reason=unsafe_user_id")
         return False
     metadata_file = Path(output_dir) / 'metadata.json'
+    tmp_file = metadata_file.with_name(metadata_file.name + '.tmp')
     try:
         with open(metadata_file, 'r', encoding='utf-8') as f:
             metadata = json.load(f)
@@ -337,24 +356,39 @@ def _write_ownership_metadata(output_dir, job_id, user_id):
             raise ValueError("metadata is not a JSON object")
         metadata['job_id'] = job_id
         metadata['user_id'] = user_id
-        with open(metadata_file, 'w', encoding='utf-8') as f:
+        # 先写临时文件再原子替换：进程中途退出不会留下被上传的截断 metadata
+        with open(tmp_file, 'w', encoding='utf-8') as f:
             json.dump(metadata, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, metadata_file)
         return True
     except Exception as e:
         safe_log(f"[Ownership] metadata_patch_failed job={job_id}: {e}")
+        try:
+            if tmp_file.exists():
+                tmp_file.unlink()
+        except OSError:
+            pass
         return False
 
 
-def restore_jobs_from_disk():
+def restore_jobs_from_disk(db_rows=None):
     """
     Restore job statuses from output directory on startup.
     This prevents job status loss when server restarts.
+
+    Args:
+        db_rows: 启动时 DB 恢复阶段取到的 {job_id: user_skills 行} 映射。命中即
+            不再查库；为 None（独立调用，如测试）时按需查库，且首次失败后本次
+            恢复熔断，不把 DB 故障放大成 N 次超时。
     """
     safe_log("\n" + "="*70)
     safe_log(" Restoring job statuses from disk...")
     safe_log("="*70)
 
     restored_count = 0
+    db_breaker = {}
 
     try:
         # Scan output directory for completed jobs
@@ -375,7 +409,7 @@ def restore_jobs_from_disk():
                         continue
 
                     # 归属与文件名一并定：DB 行缺失时回退 metadata，两者都没有即 legacy
-                    db_row = _fetch_skill_row(job_id)
+                    db_row = _restore_db_row(job_id, db_rows, db_breaker)
                     owner_id = _resolve_restore_owner(job_id, metadata, db_row)
                     fields = {
                         'status': 'completed',
@@ -417,12 +451,16 @@ def restore_jobs_from_database():
     Restore job statuses from Supabase database + S3.
     This complements restore_jobs_from_disk() and works even when
     /tmp has been cleaned up, as long as S3 keys exist in the database.
+
+    Returns:
+        {job_id: user_skills 行}：供磁盘恢复复用，避免按目录逐个查库。
     """
     safe_log("\n" + "="*70)
     safe_log(" Restoring job statuses from database...")
     safe_log("="*70)
 
     restored_count = 0
+    db_rows = {}
 
     try:
         client = get_supabase_client(use_service_role=True)
@@ -433,6 +471,8 @@ def restore_jobs_from_database():
             job_id = record.get('job_id')
             if not job_id:
                 continue
+
+            db_rows[job_id] = record
 
             # Skip if already restored（DB 先于磁盘恢复，这里只需防重复创建）
             if job_store.contains(job_id):
@@ -471,11 +511,12 @@ def restore_jobs_from_database():
 
     safe_log(f"\n  Restored {restored_count} job(s) from database")
     safe_log("="*70 + "\n")
+    return db_rows
 
 # Restore jobs on startup: DB 记录更全（含归属与对象 key），先 DB 后磁盘；
-# 磁盘恢复只补 DB 里没有的 job（create 对已存在 id 返回 False）。
-restore_jobs_from_database()
-restore_jobs_from_disk()
+# 磁盘恢复复用 DB 阶段的行映射，只补 DB 里没有的 job（create 对已存在 id 返回 False）。
+_db_rows_on_startup = restore_jobs_from_database()
+restore_jobs_from_disk(_db_rows_on_startup)
 
 def allowed_file(filename):
     """Check if file has allowed extension"""
@@ -934,9 +975,14 @@ def get_status(job_id):
                     with open(metadata_file, 'r', encoding='utf-8') as f:
                         metadata = json.load(f)
 
-                    # 孤儿恢复与磁盘恢复用同一套归属解析（切片 1）
-                    db_row = _fetch_skill_row(job_id)
-                    owner_id = _resolve_restore_owner(job_id, metadata, db_row)
+                    # 孤儿恢复与磁盘恢复用同一套归属解析（切片 1）。
+                    # metadata 已有安全归属时直接采用，不再查 DB：该路由无鉴权、
+                    # 高频轮询，没必要为一个已可判定的 owner 付一次 DB 往返。
+                    db_row = None
+                    owner_id = _owner_from_metadata(metadata)
+                    if not owner_id:
+                        db_row = _fetch_skill_row(job_id)
+                        owner_id = _owner_from_db_row(db_row)
                     fields = {
                         'status': 'completed',
                         'filename': _restore_filename(job_id, metadata, db_row),

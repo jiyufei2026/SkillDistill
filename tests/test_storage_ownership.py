@@ -2,10 +2,14 @@
 
 覆盖 docs/storage-consistency.md §4 的验收点：
 - 打包后、上传前把 user_id 写进 metadata.json，但 ZIP 内的 metadata 保持原样；
-- 磁盘恢复带出 user_id，恢复任务出现在所属用户的 /api/jobs；
+- 三条恢复路径（磁盘 / DB / `/api/status` 孤儿）都带出 user_id，恢复任务出现在
+  所属用户的 /api/jobs；
+- 归属优先级 DB > metadata（DB owner=B、metadata owner=A 时按 B 鉴权）；
+- 磁盘恢复不留后缀名任务，墓碑 id 不复活；
 - DB 行缺失时按 metadata 归属鉴权（本人 200、他人 403）；
 - 无归属（legacy）任务不列出、非管理员 403、管理员可下载；
-- 伪造含 `/` 的 user_id token 一律 401 且不产生错位存储路径。
+- 伪造含 `/` 的 user_id token 一律 401 且不产生错位存储路径；
+- key 段白名单 `[A-Za-z0-9._+@-]{1,128}` 的正反例。
 """
 
 import io
@@ -16,6 +20,8 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
+
+import pytest
 
 
 def _wait_job(client, job_id, timeout=300):
@@ -102,6 +108,9 @@ def test_upload_writes_ownership_into_metadata(client, app_module, dev_login, sm
         # 补写晚于打包：可转发的 ZIP 里不得出现用户标识
         assert "user_id" not in zipped_metadata
         assert "job_id" not in zipped_metadata
+
+        # 临时文件 + os.replace 原子替换：不应残留 metadata.json.tmp
+        assert not (app_module.OUTPUT_FOLDER / job_id / "metadata.json.tmp").exists()
     finally:
         client.delete(f"/api/delete/{job_id}", headers=headers)
 
@@ -216,3 +225,138 @@ def test_forged_token_with_slash_is_rejected(client, app_module, small_pdf):
             if path.name == "forged.pdf" or "user_13800138000" in relative.parts:
                 offenders.append(str(relative))
     assert not offenders, f"伪造 user_id 产生了存储路径: {offenders}"
+
+
+# ---------------------------------------------------------------------------
+# 三条恢复路径：DB 恢复 / /api/status 孤儿恢复 / DB 优先于 metadata
+# ---------------------------------------------------------------------------
+
+def _insert_skill_row(db_client, user_id, job_id, pdf_name="book.pdf", status="completed"):
+    """写一条 user_skills 行（归属权威来源）。"""
+    db_client.table("user_skills").insert({
+        "user_id": user_id,
+        "job_id": job_id,
+        "pdf_name": pdf_name,
+        "skills_count": 1,
+        "status": status,
+    }).execute()
+
+
+def _delete_skill_row(db_client, job_id):
+    db_client.table("user_skills").delete().eq("job_id", job_id).execute()
+
+
+def test_restore_from_database_keeps_owner_in_jobs_list(client, app_module, dev_login, db_client):
+    """DB 恢复：user_skills 行是归属来源，恢复后该用户可见。"""
+    token, user = dev_login()
+    job_id = f"owner-db-{uuid.uuid4()}"
+    _insert_skill_row(db_client, user["id"], job_id, pdf_name="db-book.pdf")
+
+    try:
+        assert not app_module.job_store.contains(job_id)
+        app_module.restore_jobs_from_database()
+
+        job = app_module.job_store.get(job_id)
+        assert job is not None, "DB 恢复没有建出任务"
+        assert job["user_id"] == user["id"]
+        assert job["filename"] == "db-book.pdf"
+
+        assert job_id in _listed_job_ids(client, token)
+    finally:
+        _delete_skill_row(db_client, job_id)
+        _cleanup(app_module, job_id)
+
+
+def test_status_orphan_restore_keeps_owner_and_respects_tombstone(client, app_module, dev_login):
+    """/api/status 孤儿恢复带出 user_id；墓碑 id 不复活（404）。"""
+    token, user = dev_login()
+    job_id = f"owner-status-{uuid.uuid4()}"
+    _make_output_dir(
+        app_module,
+        job_id,
+        {"source": "book.pdf", "total_skills": 1, "job_id": job_id, "user_id": user["id"]},
+    )
+
+    try:
+        assert not app_module.job_store.contains(job_id)
+        resp = client.get(f"/api/status/{job_id}")  # 仅目录存在，走孤儿恢复
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert resp.get_json()["status"] == "completed"
+
+        job = app_module.job_store.get(job_id)
+        assert job is not None, "孤儿恢复没有建出任务"
+        assert job["user_id"] == user["id"]
+
+        assert job_id in _listed_job_ids(client, token)
+
+        # 已删除（墓碑）的 id 即使目录与 metadata 还在，也不得被 /api/status 复活
+        app_module.job_store.delete(job_id)
+        resp = client.get(f"/api/status/{job_id}")
+        assert resp.status_code == 404, resp.get_data(as_text=True)
+        assert not app_module.job_store.contains(job_id)
+    finally:
+        _cleanup(app_module, job_id)
+
+
+def test_restore_prefers_db_owner_over_metadata(client, app_module, dev_login, db_client):
+    """DB 行 owner=B、metadata owner=A 时按 B 恢复：A 403、B 200。"""
+    token_a, user_a = dev_login()
+    token_b, user_b = dev_login()
+    job_id = f"owner-priority-{uuid.uuid4()}"
+    _make_output_dir(
+        app_module,
+        job_id,
+        {"source": "book.pdf", "total_skills": 1, "job_id": job_id, "user_id": user_a["id"]},
+    )
+    _insert_skill_row(db_client, user_b["id"], job_id)
+
+    try:
+        app_module.restore_jobs_from_disk()
+
+        job = app_module.job_store.get(job_id)
+        assert job is not None
+        assert job["user_id"] == user_b["id"], "DB 归属必须优先于 metadata"
+
+        assert client.get(f"/download/{job_id}", headers=_auth(token_a)).status_code == 403
+        resp = client.get(f"/download/{job_id}", headers=_auth(token_b))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+    finally:
+        _delete_skill_row(db_client, job_id)
+        _cleanup(app_module, job_id)
+
+
+# ---------------------------------------------------------------------------
+# key 段白名单（设计 §2.2：`[A-Za-z0-9._+@-]{1,128}`）
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value", [
+    "",
+    ".",
+    "..",
+    "a/b",
+    "a\\b",
+    "a\x00b",
+    "a b",
+    " a",
+    "a ",
+    "a\tb",
+    "a" * 129,
+    "user:1",
+    "../x",
+    None,
+    123,
+])
+def test_is_safe_key_segment_rejects_unsafe_values(app_module, value):
+    assert app_module._is_safe_key_segment(value) is False
+
+
+@pytest.mark.parametrize("value", [
+    "a",
+    "0",
+    "user_+8613800138000_ab12cd34",
+    "A.b-c_d+e@f",
+    "x" * 128,
+])
+def test_is_safe_key_segment_accepts_valid_segments(app_module, value):
+    assert app_module._is_safe_key_segment(value) is True
+
