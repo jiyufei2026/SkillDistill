@@ -99,6 +99,8 @@ def test_delete_cancels_worker_waits_and_removes_job(client, app_module):
     assert thread.is_alive() is False, "delete 应在超时内等待工作线程退出"
     assert late_writes == [False], "删除后的迟到写入应被安全丢弃"
     assert app_module.job_store.contains(job_id) is False
+    assert app_module.job_store.is_deleted(job_id) is True, "真实任务删除后墓碑应保留"
+    assert app_module.job_store.create(job_id, {"status": QUEUED}) is False
     assert client.get(f"/api/status/{job_id}").status_code == 404
 
     # 删除后再次写入不抛异常
@@ -498,3 +500,103 @@ def test_queued_stop_and_delete_leave_no_dirs_or_noise(
         if "KeyError" in message or "RuntimeError" in message or "Traceback" in message
     ]
     assert not noise, noise
+
+
+def test_anonymous_delete_large_ids_does_not_grow_tombstones(client, app_module):
+    """匿名 DELETE 大量未知 id 不得放大墓碑集合。"""
+    before = len(app_module.job_store._deleted)
+    for _ in range(500):
+        resp = client.delete(f"/api/delete/anon-{uuid.uuid4()}")
+        assert resp.status_code == 404
+    assert len(app_module.job_store._deleted) == before
+
+
+def test_delete_removes_store_when_s3_cleanup_raises(
+    client, app_module, monkeypatch
+):
+    """delete_job_files 抛异常时，store 记录仍必须被移除。"""
+    job_id = f"stage3-cleanup-error-{uuid.uuid4()}"
+    _create_job(
+        app_module,
+        job_id,
+        status=COMPLETED,
+        progress=100,
+        output_file=str(app_module.OUTPUT_FOLDER / job_id / "skills_output.zip"),
+        original_s3_key="uploads/user/job/book.pdf",
+    )
+
+    def boom(keys):
+        raise RuntimeError("cleanup boom")
+
+    monkeypatch.setattr(app_module, "delete_job_files", boom)
+
+    resp = client.delete(f"/api/delete/{job_id}")
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert app_module.job_store.contains(job_id) is False
+    assert app_module.job_store.is_deleted(job_id) is True
+    assert client.get(f"/api/status/{job_id}").status_code == 404
+
+
+def test_quota_rollback_is_incremental_and_independent(app_module):
+    """配额回滚只做 +1/-1，且 user_skills 删除失败不能阻断配额回滚。"""
+    updates = []
+
+    class _Response:
+        def __init__(self, data):
+            self.data = data
+
+    class _UsersQuery:
+        def __init__(self, rows):
+            self.rows = rows
+            self.pending = None
+
+        def select(self, *args):
+            return self
+
+        def eq(self, *args):
+            return self
+
+        def update(self, values):
+            self.pending = values
+            return self
+
+        def execute(self):
+            if self.pending is not None:
+                updates.append(self.pending)
+                self.pending = None
+                return _Response([])
+            return _Response(self.rows)
+
+    class _SkillsQuery:
+        def delete(self):
+            return self
+
+        def eq(self, *args):
+            return self
+
+        def execute(self):
+            raise RuntimeError("user_skills delete failed")
+
+    class _Client:
+        def __init__(self, rows):
+            self.users = _UsersQuery(rows)
+
+        def table(self, name):
+            return self.users if name == "users" else _SkillsQuery()
+
+    # 并发任务已把配额从 9 扣到 8；回滚只能 +1 到 9，不能退回 10
+    client = _Client([{"remaining_tasks": 8, "total_tasks_used": 2}])
+    app_module._rollback_user_skill(
+        client, "job-1", "user-1", db_saved=True, quota_updated=True,
+        restore_remaining=True,
+    )
+    assert updates == [{"total_tasks_used": 1, "remaining_tasks": 9}]
+
+    # 管理员未扣 remaining，回滚只回退 total_tasks_used
+    updates.clear()
+    client = _Client([{"remaining_tasks": 8, "total_tasks_used": 2}])
+    app_module._rollback_user_skill(
+        client, "job-2", "user-1", db_saved=True, quota_updated=True,
+        restore_remaining=False,
+    )
+    assert updates == [{"total_tasks_used": 1}]

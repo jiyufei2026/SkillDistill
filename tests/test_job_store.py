@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from job_store import (  # noqa: E402
     COMPLETED,
     FAILED,
+    MAX_DELETED_TOMBSTONES,
     PROCESSING,
     QUEUED,
     STOPPED,
@@ -119,3 +120,20 @@ def test_wait_for_exit_waits_for_registered_thread():
     store.request_cancel("j6")
     assert store.wait_for_exit("j6", 2) is True
     assert thread.is_alive() is False
+
+
+def test_tombstones_are_bounded_fifo():
+    store = JobStore()
+    for index in range(MAX_DELETED_TOMBSTONES + 10):
+        store.mark_deleted(f"tomb-{index}")
+
+    assert len(store._deleted) == MAX_DELETED_TOMBSTONES
+    assert store.is_deleted("tomb-0") is False, "最旧墓碑应被 FIFO 淘汰"
+    assert store.is_deleted(f"tomb-{MAX_DELETED_TOMBSTONES + 9}") is True
+
+
+def test_delete_unknown_id_does_not_create_tombstone():
+    store = JobStore()
+    assert store.delete("never-existed") is False
+    assert store.is_deleted("never-existed") is False
+    assert len(store._deleted) == 0

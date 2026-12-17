@@ -14,7 +14,8 @@
 from __future__ import annotations
 
 import threading
-from typing import Any, Dict, Optional, Set
+from collections import deque
+from typing import Any, Deque, Dict, Optional, Set
 
 # 任务状态集合
 QUEUED = "queued"
@@ -26,6 +27,9 @@ STOPPED = "stopped"
 STATES: Set[str] = {QUEUED, PROCESSING, COMPLETED, FAILED, STOPPED}
 ACTIVE_STATES: Set[str] = {QUEUED, PROCESSING}
 TERMINAL_STATES: Set[str] = {COMPLETED, FAILED, STOPPED}
+
+# 墓碑条数上限：FIFO 淘汰最旧墓碑，避免匿名删除请求无限放大内存
+MAX_DELETED_TOMBSTONES = 8192
 
 # 显式迁移表：键为当前状态，值为允许迁移到的状态。
 # 终态不出现在键中，因此从终态出发的任何迁移都是非法的。
@@ -45,6 +49,7 @@ class JobStore:
         self._threads: Dict[str, threading.Thread] = {}
         # 删除墓碑：任务被 delete 后仍保留 id，阻止迟到写入、同 id 复活与收尾段持久化
         self._deleted: Set[str] = set()
+        self._deleted_order: Deque[str] = deque()
 
     # ------------------------------------------------------------------
     # 读取
@@ -142,15 +147,27 @@ class JobStore:
     def mark_deleted(self, job_id: str) -> None:
         """写入删除墓碑；先于文件清理调用，阻止恢复路径/收尾段继续写回。"""
         with self._lock:
-            self._deleted.add(job_id)
+            self._remember_deleted_locked(job_id)
+
+    def _remember_deleted_locked(self, job_id: str) -> None:
+        """在锁内记录墓碑并按 FIFO 上限淘汰最旧条目。"""
+        if job_id in self._deleted:
+            return
+        self._deleted.add(job_id)
+        self._deleted_order.append(job_id)
+        while len(self._deleted_order) > MAX_DELETED_TOMBSTONES:
+            oldest = self._deleted_order.popleft()
+            self._deleted.discard(oldest)
 
     def delete(self, job_id: str) -> bool:
-        """删除任务并留下墓碑；返回任务此前是否存在。"""
+        """删除任务；仅对真实存在或已立墓碑的任务保留墓碑。"""
         with self._lock:
             existed = self._jobs.pop(job_id, None) is not None
+            already_deleted = job_id in self._deleted
             self._cancel_events.pop(job_id, None)
             self._threads.pop(job_id, None)
-            self._deleted.add(job_id)
+            if existed or already_deleted:
+                self._remember_deleted_locked(job_id)
             return existed
 
     # ------------------------------------------------------------------

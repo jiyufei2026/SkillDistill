@@ -211,6 +211,38 @@ if JOB_CANCEL_TIMEOUT <= 0:
 # /api/status 对外只返回通用错误摘要；traceback 仅写入服务端日志
 PUBLIC_ERROR_MESSAGE = "Processing failed. Please try again or contact support."
 
+
+def _rollback_quota(client, user_id, restore_remaining=True):
+    """增量回滚配额：只做 +1 / -1，避免覆盖并发任务的扣减。"""
+    response = client.table('users').select(
+        'remaining_tasks, total_tasks_used'
+    ).eq('id', user_id).execute()
+    if not response.data:
+        return
+    current = response.data[0]
+    update = {
+        'total_tasks_used': max(0, current.get('total_tasks_used', 0) - 1),
+    }
+    if restore_remaining:
+        update['remaining_tasks'] = current.get('remaining_tasks', 0) + 1
+    client.table('users').update(update).eq('id', user_id).execute()
+
+
+def _rollback_user_skill(client, job_id, user_id, db_saved, quota_updated, restore_remaining):
+    """补偿已写入的 user_skills 行与配额；两件事分别 try，互不阻断。"""
+    if client is None:
+        return
+    if db_saved:
+        try:
+            client.table('user_skills').delete().eq('job_id', job_id).execute()
+        except Exception as e:
+            safe_log(f"[Rollback] Job {job_id}: failed to delete user_skills row: {e}")
+    if quota_updated:
+        try:
+            _rollback_quota(client, user_id, restore_remaining)
+        except Exception as e:
+            safe_log(f"[Rollback] Job {job_id}: failed to restore quota: {e}")
+
 def restore_jobs_from_disk():
     """
     Restore job statuses from output directory on startup.
@@ -515,22 +547,13 @@ def process_pdf(job_id, pdf_path, language, user_id):
         client = None
         db_saved = False
         quota_updated = False
-        previous_remaining = 0
-        previous_total = 0
+        quota_decremented = False
 
         def rollback_persistence():
             """删除/停止与收尾竞争时，补偿已写入的 DB 行、配额与 S3 对象。"""
-            if client is not None:
-                try:
-                    if db_saved:
-                        client.table('user_skills').delete().eq('job_id', job_id).execute()
-                    if quota_updated:
-                        client.table('users').update({
-                            'remaining_tasks': previous_remaining,
-                            'total_tasks_used': previous_total,
-                        }).eq('id', user_id).execute()
-                except Exception as rollback_error:
-                    safe_log(f"[Rollback] Job {job_id}: {rollback_error}")
+            _rollback_user_skill(
+                client, job_id, user_id, db_saved, quota_updated, quota_decremented
+            )
             if s3_keys:
                 try:
                     delete_job_files(list(s3_keys.values()))
@@ -579,10 +602,7 @@ def process_pdf(job_id, pdf_path, language, user_id):
                 return
 
             # Decrease user's remaining tasks (admin accounts don't consume quota)
-            previous_remaining = user_info.get(
-                'remaining_tasks', 999 if is_admin(user_info) else 10
-            )
-            previous_total = user_info.get('total_tasks_used', 0)
+            quota_decremented = not is_admin(user_info)
             if is_admin(user_info):
                 new_remaining = user_info.get('remaining_tasks', 999)
             else:
@@ -917,7 +937,10 @@ def delete_job(job_id):
 
     # 先立删除墓碑：阻止 /api/status 按残留 metadata 复活任务，
     # 也让超时后仍在收尾的线程看到“已被删除”。
-    job_store.mark_deleted(job_id)
+    # 仅对真实任务/有残留目录的 id 立墓碑，避免匿名 DELETE 无限放大墓碑集合。
+    output_dir = OUTPUT_FOLDER / job_id
+    if job_found or output_dir.exists():
+        job_store.mark_deleted(job_id)
 
     if job_found:
         # 协作式取消：置标记 -> 通知线程 -> 带超时等待退出 -> 再清文件与记录
@@ -934,7 +957,6 @@ def delete_job(job_id):
     # This handles the case where server restarted and job was lost from memory
 
     # Delete output directory
-    output_dir = OUTPUT_FOLDER / job_id
     files_deleted = False
 
     if output_dir.exists():
@@ -980,8 +1002,12 @@ def delete_job(job_id):
         safe_log(f"[Delete] S3/database cleanup error (non-fatal): {e}")
     finally:
         if s3_keys_to_delete:
-            deleted_count = delete_job_files(s3_keys_to_delete)
-            safe_log(f"[Delete] Deleted {deleted_count} S3 files for job {job_id}")
+            try:
+                deleted_count = delete_job_files(s3_keys_to_delete)
+                safe_log(f"[Delete] Deleted {deleted_count} S3 files for job {job_id}")
+            except Exception as cleanup_error:
+                # 清理失败不能让 store 记录残留
+                safe_log(f"[Delete] S3 cleanup failed (non-fatal): {cleanup_error}")
 
     # 文件清理完成后再移除 store 记录：避免“记录已删、文件还在”的复活窗口。
     # 无条件删除，覆盖 /api/status 在 delete 取快照后并发恢复记录的窄窗口。
