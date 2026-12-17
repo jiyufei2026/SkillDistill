@@ -43,6 +43,8 @@ class JobStore:
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._threads: Dict[str, threading.Thread] = {}
+        # 删除墓碑：任务被 delete 后仍保留 id，阻止迟到写入、同 id 复活与收尾段持久化
+        self._deleted: Set[str] = set()
 
     # ------------------------------------------------------------------
     # 读取
@@ -56,6 +58,11 @@ class JobStore:
     def contains(self, job_id: str) -> bool:
         with self._lock:
             return job_id in self._jobs
+
+    def is_deleted(self, job_id: str) -> bool:
+        """任务是否已被删除（墓碑存在）。"""
+        with self._lock:
+            return job_id in self._deleted
 
     def list_jobs(self) -> Dict[str, Dict[str, Any]]:
         """返回所有任务的快照，迭代期间不会被并发增删影响。"""
@@ -74,9 +81,9 @@ class JobStore:
     # 写入
     # ------------------------------------------------------------------
     def create(self, job_id: str, data: Optional[Dict[str, Any]] = None) -> bool:
-        """新建任务；已存在时返回 False（不覆盖）。"""
+        """新建任务；已存在或已删除（墓碑）时返回 False，不覆盖、不复活。"""
         with self._lock:
-            if job_id in self._jobs:
+            if job_id in self._jobs or job_id in self._deleted:
                 return False
             job = dict(data or {})
             status = job.get("status", QUEUED)
@@ -91,13 +98,14 @@ class JobStore:
     def update(self, job_id: str, **fields: Any) -> bool:
         """更新非状态字段；任务不存在或已进入终态时丢弃写入并返回 False。
 
-        `status` 只能通过 `set_status()` 修改，这里会忽略传入的 `status`。
+        `status` 必须通过 `set_status()` 修改；误传时抛 `ValueError`，避免静默丢字段。
         """
+        if "status" in fields:
+            raise ValueError("status must be changed via set_status()")
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None or job.get("status") in TERMINAL_STATES:
                 return False
-            fields.pop("status", None)
             job.update(fields)
             return True
 
@@ -127,17 +135,22 @@ class JobStore:
             event = self._cancel_events.get(job_id)
             if event is not None:
                 event.set()
-            job["should_stop"] = True
-            job["status"] = STOPPED
-            job["current_step"] = current_step
-            return True
+            return self.set_status(
+                job_id, STOPPED, should_stop=True, current_step=current_step
+            )
+
+    def mark_deleted(self, job_id: str) -> None:
+        """写入删除墓碑；先于文件清理调用，阻止恢复路径/收尾段继续写回。"""
+        with self._lock:
+            self._deleted.add(job_id)
 
     def delete(self, job_id: str) -> bool:
-        """删除任务及其取消标记/线程引用；返回任务此前是否存在。"""
+        """删除任务并留下墓碑；返回任务此前是否存在。"""
         with self._lock:
             existed = self._jobs.pop(job_id, None) is not None
             self._cancel_events.pop(job_id, None)
             self._threads.pop(job_id, None)
+            self._deleted.add(job_id)
             return existed
 
     # ------------------------------------------------------------------
@@ -153,7 +166,10 @@ class JobStore:
             return True
 
     def is_cancelled(self, job_id: str) -> bool:
+        """已删除（墓碑）或已收到取消标记，都视为应停止。"""
         with self._lock:
+            if job_id in self._deleted:
+                return True
             event = self._cancel_events.get(job_id)
             return bool(event is not None and event.is_set())
 
@@ -164,6 +180,11 @@ class JobStore:
                 return False
             self._threads[job_id] = thread
             return True
+
+    def get_thread(self, job_id: str) -> Optional[threading.Thread]:
+        """返回登记的工作线程引用（供取消方等待退出）。"""
+        with self._lock:
+            return self._threads.get(job_id)
 
     def wait_for_exit(self, job_id: str, timeout: float) -> bool:
         """等待工作线程退出，最多 `timeout` 秒；无线程或已退出返回 True。"""

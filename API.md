@@ -483,7 +483,8 @@ POST /api/stop/<job_id>
 
 删除任务及其所有关联文件（本地文件、S3 对象存储、数据库记录）。
 如果任务正在处理中，会先置取消标记、等待工作线程退出（默认最多 5 秒，可用
-`JOB_CANCEL_TIMEOUT_SECONDS` 调整），再清理文件与任务记录。
+`JOB_CANCEL_TIMEOUT_SECONDS` 调整），再清理文件与任务记录。删除后该 `job_id`
+会留下进程内墓碑，`/api/status` 不会根据残留文件把任务恢复回来。
 
 **请求**
 

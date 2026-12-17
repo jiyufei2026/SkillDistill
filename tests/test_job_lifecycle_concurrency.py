@@ -1,6 +1,9 @@
 """任务生命周期与并发端点用例（阶段 3 / R4）。"""
 
 import io
+import json
+import os
+import shutil
 import sys
 import threading
 import time
@@ -216,3 +219,250 @@ def test_concurrent_uploads_deletes_and_polling(
         if "KeyError" in message or "RuntimeError" in message
     ]
     assert not concurrent_noise, concurrent_noise
+
+
+def test_delete_during_slow_persistence_leaves_no_ghost(
+    client, app_module, dev_login, small_pdf, db_client, monkeypatch
+):
+    """慢上传超过取消超时后删除：不得留下 user_skills 行、配额扣减或孤儿对象（B1）。"""
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+    uploaded_keys = []
+    storage_root = Path(os.environ["LOCAL_DATA_DIR"]) / "storage"
+
+    def slow_upload(user_id, job_id, output_dir):
+        # 先把产物读进内存，模拟“上传已开始但尚未落地”
+        zip_bytes = (output_dir / "skills_output.zip").read_bytes()
+        metadata_bytes = (output_dir / "metadata.json").read_bytes()
+        time.sleep(2.0)
+        zip_dest = storage_root / f"skills/{user_id}/{job_id}/output.zip"
+        meta_dest = storage_root / f"skills/{user_id}/{job_id}/metadata.json"
+        zip_dest.parent.mkdir(parents=True, exist_ok=True)
+        zip_dest.write_bytes(zip_bytes)
+        meta_dest.write_bytes(metadata_bytes)
+        keys = {
+            "zip_key": f"skills/{user_id}/{job_id}/output.zip",
+            "metadata_key": f"skills/{user_id}/{job_id}/metadata.json",
+        }
+        uploaded_keys.extend(keys.values())
+        return keys
+
+    monkeypatch.setattr(app_module, "upload_job_outputs", slow_upload)
+    monkeypatch.setattr(app_module, "JOB_CANCEL_TIMEOUT", 0.5)
+
+    resp = client.post(
+        "/api/upload",
+        headers=headers,
+        data={"file": (io.BytesIO(small_pdf), "stage3-slow.pdf"), "language": "en"},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    job_id = resp.get_json()["job_id"]
+    worker = app_module.job_store.get_thread(job_id)
+    assert worker is not None
+
+    # 等线程进入 S3 阶段（progress=98 表示持久化开始）
+    deadline = time.time() + 30
+    progress = 0
+    while time.time() < deadline:
+        status = client.get(f"/api/status/{job_id}")
+        assert status.status_code == 200, status.get_data(as_text=True)
+        progress = status.get_json().get("progress", 0)
+        if progress >= 98:
+            break
+        time.sleep(0.05)
+    assert progress >= 98, f"worker 未进入持久化阶段: {progress}"
+
+    resp = client.delete(f"/api/delete/{job_id}", headers=headers)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+
+    worker.join(15)
+    assert worker.is_alive() is False
+    assert uploaded_keys, "慢上传阶段应在删除后完成并触发清理"
+
+    # 不应有幽灵 user_skills 行，配额也不应变化
+    rows = db_client.table("user_skills").select("*").eq("job_id", job_id).execute().data
+    assert rows == []
+    users = db_client.table("users").select("*").eq("id", user["id"]).execute().data
+    assert users[0]["remaining_tasks"] == 10
+    assert users[0]["total_tasks_used"] == 0
+
+    # 上传过程中产生的 S3/本地对象与原始文件都不能残留
+    for key in uploaded_keys:
+        assert not (storage_root / key).exists(), f"孤儿对象: {key}"
+    original_dir = storage_root / "uploads" / user["id"] / job_id
+    assert not original_dir.exists() or not any(
+        path.is_file() for path in original_dir.rglob("*")
+    ), "原始文件对象残留"
+
+    assert app_module.job_store.contains(job_id) is False
+    assert client.get(f"/api/status/{job_id}").status_code == 404
+
+
+def test_delete_window_does_not_resurrect_job(
+    client, flask_app, app_module, monkeypatch
+):
+    """删除窗口内轮询不得按残留 metadata 把任务复活（N1）。"""
+    job_id = f"stage3-resurrect-{uuid.uuid4()}"
+    output_dir = app_module.OUTPUT_FOLDER / job_id
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "metadata.json").write_text(
+        json.dumps({"source": "book.pdf", "total_skills": 1}),
+        encoding="utf-8",
+    )
+    _create_job(
+        app_module,
+        job_id,
+        status=PROCESSING,
+        progress=50,
+        current_step="正在打包",
+        output_file=str(output_dir / "skills_output.zip"),
+    )
+
+    monkeypatch.setattr(app_module, "JOB_CANCEL_TIMEOUT", 0.1)
+    real_rmtree = shutil.rmtree
+
+    def slow_rmtree(path, *args, **kwargs):
+        time.sleep(0.4)
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", slow_rmtree)
+
+    errors = []
+
+    def delete_call():
+        thread_client = flask_app.test_client()
+        resp = thread_client.delete(f"/api/delete/{job_id}")
+        if resp.status_code != 200:
+            errors.append(f"{resp.status_code} {resp.get_data(as_text=True)}")
+
+    thread = threading.Thread(target=delete_call, daemon=True)
+    thread.start()
+
+    observed = []
+    deadline = time.time() + 3
+    while thread.is_alive() and time.time() < deadline:
+        resp = client.get(f"/api/status/{job_id}")
+        observed.append(resp.status_code if resp.status_code == 404 else resp.get_json()["status"])
+        time.sleep(0.02)
+    thread.join(5)
+
+    assert thread.is_alive() is False
+    assert not errors, errors
+    assert "completed" not in observed, f"删除窗口内任务被复活: {observed}"
+    assert app_module.job_store.contains(job_id) is False
+    assert client.get(f"/api/status/{job_id}").status_code == 404
+
+    # 墓碑：即使残留 metadata 被重建，也不能再恢复
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "metadata.json").write_text(
+        json.dumps({"source": "book.pdf", "total_skills": 1}),
+        encoding="utf-8",
+    )
+    try:
+        resp = client.get(f"/api/status/{job_id}")
+        assert resp.status_code == 404, resp.get_data(as_text=True)
+        assert app_module.job_store.contains(job_id) is False
+    finally:
+        real_rmtree(output_dir, ignore_errors=True)
+
+
+def test_stop_and_complete_race_has_single_terminal(
+    flask_app, app_module
+):
+    """两个并发 stop 只有一个 200；stop 与 complete 竞争只产生一个终态。"""
+    job_id = f"stage3-double-stop-{uuid.uuid4()}"
+    _create_job(app_module, job_id, status=PROCESSING, progress=30)
+
+    barrier = threading.Barrier(2)
+
+    def stop_call(target_job_id):
+        thread_client = flask_app.test_client()
+        barrier.wait()
+        return thread_client.post(f"/api/stop/{target_job_id}").status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(stop_call, job_id) for _ in range(2)]
+        codes = sorted(future.result() for future in futures)
+
+    assert codes == [200, 400], codes
+    assert app_module.job_store.get(job_id)["status"] == STOPPED
+    _delete_job(app_module, job_id)
+
+    job_id = f"stage3-stop-complete-{uuid.uuid4()}"
+    _create_job(app_module, job_id, status=PROCESSING, progress=60)
+    barrier = threading.Barrier(2)
+
+    def stop_racing():
+        thread_client = flask_app.test_client()
+        barrier.wait()
+        return thread_client.post(f"/api/stop/{job_id}").status_code
+
+    def complete_racing():
+        barrier.wait()
+        return app_module.job_store.set_status(job_id, COMPLETED, progress=100)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        stop_future = executor.submit(stop_racing)
+        complete_future = executor.submit(complete_racing)
+        stop_code = stop_future.result()
+        complete_ok = complete_future.result()
+
+    final_status = app_module.job_store.get(job_id)["status"]
+    assert final_status in (STOPPED, COMPLETED)
+    assert (stop_code == 200) is (final_status == STOPPED), (
+        f"stop={stop_code}, complete={complete_ok}, final={final_status}"
+    )
+    assert complete_ok is (final_status == COMPLETED)
+
+    # 终态唯一，之后不再接受反向迁移
+    opposite = COMPLETED if final_status == STOPPED else STOPPED
+    assert app_module.job_store.set_status(job_id, opposite) is False
+    assert app_module.job_store.get(job_id)["status"] == final_status
+    _delete_job(app_module, job_id)
+
+
+def test_queued_stop_and_delete_leave_no_dirs_or_noise(
+    client, app_module, monkeypatch
+):
+    """queued 未启动即 stop / delete：状态正确、无空目录、无异常日志。"""
+    captured_logs = []
+    original_safe_log = app_module.safe_log
+
+    def recording_safe_log(message):
+        captured_logs.append(str(message))
+        original_safe_log(message)
+
+    monkeypatch.setattr(app_module, "safe_log", recording_safe_log)
+
+    stop_job_id = f"stage3-queued-stop-{uuid.uuid4()}"
+    stop_dir = app_module.OUTPUT_FOLDER / stop_job_id
+    _create_job(app_module, stop_job_id, status=QUEUED)
+    try:
+        resp = client.post(f"/api/stop/{stop_job_id}")
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert app_module.job_store.get(stop_job_id)["status"] == STOPPED
+        assert not stop_dir.exists(), "stop 不应创建输出目录"
+        assert client.get(f"/api/status/{stop_job_id}").get_json()["status"] == STOPPED
+    finally:
+        _delete_job(app_module, stop_job_id)
+
+    delete_job_id = f"stage3-queued-delete-{uuid.uuid4()}"
+    delete_dir = app_module.OUTPUT_FOLDER / delete_job_id
+    delete_dir.mkdir(parents=True, exist_ok=True)  # 模拟启动早期留下的空目录
+    _create_job(app_module, delete_job_id, status=QUEUED)
+    try:
+        resp = client.delete(f"/api/delete/{delete_job_id}")
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert app_module.job_store.contains(delete_job_id) is False
+        assert not delete_dir.exists(), "delete 应清掉空输出目录"
+        assert client.get(f"/api/status/{delete_job_id}").status_code == 404
+    finally:
+        shutil.rmtree(delete_dir, ignore_errors=True)
+
+    noise = [
+        message
+        for message in captured_logs
+        if "KeyError" in message or "RuntimeError" in message or "Traceback" in message
+    ]
+    assert not noise, noise

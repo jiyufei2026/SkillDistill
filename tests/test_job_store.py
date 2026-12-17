@@ -5,6 +5,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from job_store import (  # noqa: E402
@@ -28,6 +30,9 @@ def test_terminal_state_is_frozen():
     assert store.set_status("j1", STOPPED) is False
     assert store.set_status("j1", FAILED) is False
     assert store.update("j1", progress=50) is False
+    # status 必须走 set_status，误传直接报错而不是静默丢弃
+    with pytest.raises(ValueError):
+        store.update("j1", status=PROCESSING)
 
     snapshot = store.get("j1")
     assert snapshot["status"] == COMPLETED
@@ -55,7 +60,10 @@ def test_writes_after_delete_are_dropped_without_exception():
     store.create("j3", {"status": QUEUED, "progress": 0})
     assert store.delete("j3") is True
     assert store.contains("j3") is False
+    assert store.is_deleted("j3") is True
     assert store.get("j3") is None
+    # 墓碑阻止同 id 复活
+    assert store.create("j3", {"status": QUEUED}) is False
 
     # 迟到的写入/取消/线程登记只能安全丢弃
     assert store.update("j3", progress=80) is False

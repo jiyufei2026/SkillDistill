@@ -200,8 +200,13 @@ app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_SIZE
 # Store job statuses (thread-safe; terminal states are frozen)
 job_store = JobStore()
 
-# 协作式取消/删除时等待工作线程退出的上限（秒）
-JOB_CANCEL_TIMEOUT = float(os.getenv('JOB_CANCEL_TIMEOUT_SECONDS', '5'))
+# 协作式取消/删除时等待工作线程退出的上限（秒）；非法配置回退 5 秒
+try:
+    JOB_CANCEL_TIMEOUT = float(os.getenv('JOB_CANCEL_TIMEOUT_SECONDS', '5'))
+except (TypeError, ValueError):
+    JOB_CANCEL_TIMEOUT = 5.0
+if JOB_CANCEL_TIMEOUT <= 0:
+    JOB_CANCEL_TIMEOUT = 5.0
 
 # /api/status 对外只返回通用错误摘要；traceback 仅写入服务端日志
 PUBLIC_ERROR_MESSAGE = "Processing failed. Please try again or contact support."
@@ -236,7 +241,7 @@ def restore_jobs_from_disk():
                         continue
 
                     # Restore job status
-                    job_store.create(job_id, {
+                    if not job_store.create(job_id, {
                         'status': 'completed',
                         'filename': metadata.get('source', Path(metadata.get('source', '')).name),
                         'uploaded_at': metadata.get('generated_at', ''),
@@ -245,7 +250,9 @@ def restore_jobs_from_disk():
                         'output_file': str(job_dir / 'skills_output.zip'),
                         'download_url': f'/download/{job_id}',
                         'total_skills': metadata.get('total_skills', 0)
-                    })
+                    }):
+                        safe_log(f"  ✗ Skip restore for deleted/existing job: {job_id}")
+                        continue
 
                     restored_count += 1
                     safe_log(f"  ✓ Restored job: {job_id} ({metadata.get('total_skills', 0)} skills)")
@@ -286,7 +293,7 @@ def restore_jobs_from_database():
                 continue
 
             # Restore job from database record
-            job_store.create(job_id, {
+            if not job_store.create(job_id, {
                 'status': 'completed',
                 'filename': record.get('pdf_name', 'unknown.pdf'),
                 'uploaded_at': record.get('created_at', ''),
@@ -298,7 +305,9 @@ def restore_jobs_from_database():
                 'user_id': record.get('user_id', ''),
                 'zip_storage_key': record.get('zip_storage_key'),
                 'metadata_storage_key': record.get('metadata_storage_key'),
-            })
+            }):
+                safe_log(f"  ✗ Skip DB restore for deleted/existing job: {job_id}")
+                continue
 
             restored_count += 1
             safe_log(f"  ✓ Restored job from DB: {job_id} ({record.get('skills_count', 0)} skills)")
@@ -478,21 +487,14 @@ def process_pdf(job_id, pdf_path, language, user_id):
         zip_path = output_dir / 'skills_output.zip'
         create_zip(output_dir, zip_path, exclude=['skills_output.zip'])
 
-        # Complete (terminal: later writes are dropped by the store)
-        if not job_store.set_status(
-            job_id,
-            'completed',
-            progress=100,
-            current_step='处理完成',
-            output_file=str(zip_path),
-            download_url=f'/download/{job_id}',
-            total_skills=results['stages']['generation']['skills'],
+        # 持久化阶段继续保持 processing：completed 放到所有收尾动作之后，
+        # 避免“状态已完成但线程还在写 S3 / DB”的删除竞态（评审 B1）。
+        if not job_store.update(
+            job_id, current_step='正在上传到云端存储...', progress=98
         ):
-            safe_log(f"[Process] Job {job_id} was stopped/deleted before completion")
+            safe_log(f"[Process] Job {job_id} no longer active, skipping upload")
             return
 
-        safe_log(f"[Process] Job {job_id} completed: {results['stages']['generation']['skills']} skills generated")
-        
         # Upload outputs to S3 for persistent storage
         s3_keys = {}
         try:
@@ -502,7 +504,39 @@ def process_pdf(job_id, pdf_path, language, user_id):
             safe_log(f"[S3] Job {job_id}: upload failed (non-fatal): {s3_error}")
             # S3 upload failure is non-fatal, local files still exist
 
+        # 上传耗时可能超过删除等待窗口；完成后必须再次确认任务仍未被删除
+        if job_store.is_cancelled(job_id):
+            safe_log(f"[Process] Job {job_id} cancelled during upload, discarding outputs")
+            if s3_keys:
+                delete_job_files(list(s3_keys.values()))
+            return
+
         # Save skill to user account in database
+        client = None
+        db_saved = False
+        quota_updated = False
+        previous_remaining = 0
+        previous_total = 0
+
+        def rollback_persistence():
+            """删除/停止与收尾竞争时，补偿已写入的 DB 行、配额与 S3 对象。"""
+            if client is not None:
+                try:
+                    if db_saved:
+                        client.table('user_skills').delete().eq('job_id', job_id).execute()
+                    if quota_updated:
+                        client.table('users').update({
+                            'remaining_tasks': previous_remaining,
+                            'total_tasks_used': previous_total,
+                        }).eq('id', user_id).execute()
+                except Exception as rollback_error:
+                    safe_log(f"[Rollback] Job {job_id}: {rollback_error}")
+            if s3_keys:
+                try:
+                    delete_job_files(list(s3_keys.values()))
+                except Exception as cleanup_error:
+                    safe_log(f"[Cleanup] Job {job_id}: failed to delete S3 outputs: {cleanup_error}")
+
         try:
             client = get_supabase_client(use_service_role=True)
             
@@ -535,9 +569,20 @@ def process_pdf(job_id, pdf_path, language, user_id):
             }
             
             client.table('user_skills').insert(skill_record).execute()
+            db_saved = True
             safe_log(f"[Database] Skill saved to user account: {user_id}")
-            
+
+            # insert 可能发生在删除清理之后；再校验一次并回滚
+            if job_store.is_cancelled(job_id):
+                safe_log(f"[Process] Job {job_id} deleted during save, rolling back")
+                rollback_persistence()
+                return
+
             # Decrease user's remaining tasks (admin accounts don't consume quota)
+            previous_remaining = user_info.get(
+                'remaining_tasks', 999 if is_admin(user_info) else 10
+            )
+            previous_total = user_info.get('total_tasks_used', 0)
             if is_admin(user_info):
                 new_remaining = user_info.get('remaining_tasks', 999)
             else:
@@ -546,11 +591,33 @@ def process_pdf(job_id, pdf_path, language, user_id):
                 'remaining_tasks': new_remaining,
                 'total_tasks_used': user_info.get('total_tasks_used', 0) + 1
             }).eq('id', user_id).execute()
+            quota_updated = True
             safe_log(f"[Database] User tasks updated: {user_id}")
             
         except Exception as db_error:
             safe_log(f"[Database] Error saving skill to user account: {db_error}")
             # Don't fail the job if database save fails
+
+        # 最终校验后才进入终态；删除/停止已抢先时补偿本次持久化写入
+        if job_store.is_cancelled(job_id):
+            safe_log(f"[Process] Job {job_id} stopped/deleted before completion")
+            rollback_persistence()
+            return
+
+        if not job_store.set_status(
+            job_id,
+            'completed',
+            progress=100,
+            current_step='处理完成',
+            output_file=str(zip_path),
+            download_url=f'/download/{job_id}',
+            total_skills=results['stages']['generation']['skills'],
+        ):
+            safe_log(f"[Process] Job {job_id} was stopped/deleted before completion")
+            rollback_persistence()
+            return
+
+        safe_log(f"[Process] Job {job_id} completed: {results['stages']['generation']['skills']} skills generated")
 
     except Exception as e:
         import traceback
@@ -667,7 +734,7 @@ def upload_pdf():
         language = request.form.get('language', 'en')
 
         # Create job entry with user info
-        job_store.create(job_id, {
+        if not job_store.create(job_id, {
             'status': 'queued',
             'filename': filename,
             'original_filename': file.filename,
@@ -678,7 +745,9 @@ def upload_pdf():
             'should_stop': False,  # Flag to stop processing
             'user_id': user_id,  # Store user ID (ownership marker)
             'original_s3_key': original_s3_key  # S3 key for original file
-        })
+        }):
+            safe_log(f"[Upload] Failed to create job entry: {job_id}")
+            return jsonify({'error': 'Failed to create job'}), 500
 
         # Start processing in background thread
         thread = threading.Thread(target=process_pdf, args=(job_id, file_path, language, user_id))
@@ -718,8 +787,8 @@ def get_status(job_id):
                     with open(metadata_file, 'r', encoding='utf-8') as f:
                         metadata = json.load(f)
 
-                    # Restore job to memory
-                    job_store.create(job_id, {
+                    # Restore job to memory（create 返回 False 说明已删除或已恢复）
+                    if not job_store.create(job_id, {
                         'status': 'completed',
                         'filename': metadata.get('source', Path(metadata.get('source', '')).name),
                         'uploaded_at': metadata.get('generated_at', ''),
@@ -728,10 +797,16 @@ def get_status(job_id):
                         'output_file': str(output_dir / 'skills_output.zip'),
                         'download_url': f'/download/{job_id}',
                         'total_skills': metadata.get('total_skills', 0)
-                    })
-                    job = job_store.get(job_id)
-                    if job is None:
-                        return jsonify({'error': 'Job not found'}), 404
+                    }):
+                        job = job_store.get(job_id)
+                        if job is None:
+                            safe_log(f"[Status] Refusing to restore deleted job: {job_id}")
+                            return jsonify({'error': 'Job not found'}), 404
+                        safe_log(f"[Status] Job already restored: {job_id}")
+                    else:
+                        job = job_store.get(job_id)
+                        if job is None:
+                            return jsonify({'error': 'Job not found'}), 404
 
                     safe_log(f"[Status] ✓ Restored job: {job_id}")
 
@@ -796,13 +871,15 @@ def stop_job(job_id):
         if output_dir.exists():
             safe_log(f"[Stop] Found orphaned job directory, marking as stopped")
             # Create a minimal job entry to allow deletion
-            job_store.create(job_id, {
+            if not job_store.create(job_id, {
                 'status': 'stopped',
                 'progress': 0,
                 'current_step': 'Stopped (server restarted)',
                 'filename': 'unknown',
                 'should_stop': True
-            })
+            }):
+                safe_log(f"[Stop] Refusing to recreate deleted job: {job_id}")
+                return jsonify({'error': 'Job not found'}), 404
             return jsonify({'success': True, 'job_id': job_id, 'message': 'Job marked as stopped (server restart detected)'})
 
         return jsonify({'error': 'Job not found'}), 404
@@ -838,6 +915,10 @@ def delete_job(job_id):
     safe_log(f"[Delete] Attempting to delete job: {job_id}")
     safe_log(f"[Delete] Job in store: {job_found}")
 
+    # 先立删除墓碑：阻止 /api/status 按残留 metadata 复活任务，
+    # 也让超时后仍在收尾的线程看到“已被删除”。
+    job_store.mark_deleted(job_id)
+
     if job_found:
         # 协作式取消：置标记 -> 通知线程 -> 带超时等待退出 -> 再清文件与记录
         if job['status'] in ['queued', 'processing']:
@@ -848,9 +929,6 @@ def delete_job(job_id):
 
         if not job_store.wait_for_exit(job_id, JOB_CANCEL_TIMEOUT):
             safe_log(f"[Delete] Job {job_id} thread did not exit in {JOB_CANCEL_TIMEOUT}s")
-
-        job_store.delete(job_id)
-        safe_log(f"[Delete] Job {job_id} removed from store")
 
     # Always try to delete files, even if job not found
     # This handles the case where server restarted and job was lost from memory
@@ -880,24 +958,35 @@ def delete_job(job_id):
             except Exception as e:
                 safe_log(f"[Delete] ✗ Failed to delete uploaded file: {e}")
 
-    # Delete S3 files from database record
+    # Delete S3 files (job snapshot + database record, deduplicated).
+    # 快照里的 original_s3_key 在 DB 记录缺失时也必须清理，否则会留下孤儿对象。
+    s3_keys_to_delete = []
+    if job and job.get('original_s3_key'):
+        s3_keys_to_delete.append(job['original_s3_key'])
     try:
         client = get_supabase_client(use_service_role=True)
         skill_response = client.table('user_skills').select('zip_storage_key, metadata_storage_key, original_file_storage_key').eq('job_id', job_id).execute()
         if skill_response.data:
-            s3_keys_to_delete = []
             record = skill_response.data[0]
             for key_field in ['zip_storage_key', 'metadata_storage_key', 'original_file_storage_key']:
-                if record.get(key_field):
-                    s3_keys_to_delete.append(record[key_field])
-            if s3_keys_to_delete:
-                deleted_count = delete_job_files(s3_keys_to_delete)
-                safe_log(f"[Delete] Deleted {deleted_count} S3 files for job {job_id}")
+                key = record.get(key_field)
+                if key and key not in s3_keys_to_delete:
+                    s3_keys_to_delete.append(key)
+
             # Delete database record
             client.table('user_skills').delete().eq('job_id', job_id).execute()
             safe_log(f"[Delete] Deleted database record for job {job_id}")
     except Exception as e:
         safe_log(f"[Delete] S3/database cleanup error (non-fatal): {e}")
+    finally:
+        if s3_keys_to_delete:
+            deleted_count = delete_job_files(s3_keys_to_delete)
+            safe_log(f"[Delete] Deleted {deleted_count} S3 files for job {job_id}")
+
+    # 文件清理完成后再移除 store 记录：避免“记录已删、文件还在”的复活窗口
+    if job_found:
+        job_store.delete(job_id)
+        safe_log(f"[Delete] Job {job_id} removed from store")
 
     # If job was not found and no files were deleted, return error
     if not job_found and not files_deleted:
