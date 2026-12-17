@@ -246,7 +246,8 @@ def storage_object_exists(key: str) -> Optional[bool]:
 
     Returns:
         True  - object exists (local backend: exact `is_file()` check)
-        False - object definitely does not exist
+        False - object definitely does not exist (including keys that resolve
+                outside the local storage root, which can never be a valid object)
         None  - existence cannot be determined (backend lacks head/list support,
                 or the check itself failed). Callers must NOT treat None as
                 "missing": keep the object as a candidate and log it.
@@ -259,15 +260,17 @@ def storage_object_exists(key: str) -> Optional[bool]:
         try:
             root = _local_storage_root().resolve()
             path = (root / key).resolve()
-            # key 可能来自数据库，先确认没有跳出存储根目录
+            # key 可能来自数据库：越界 key 主动拒绝，且必须报 False（明确不存在），
+            # 报 None 会被下游当成“存在性未知”继续签发下载地址（B1）。
             try:
                 path.relative_to(root)
             except ValueError:
-                safe_log(f"[LocalStorage] exists check rejected out-of-root key: {key}")
-                return None
+                # key 可能含 user_id（手机号形态），日志只记结论不记原文
+                safe_log("[LocalStorage] exists rejected out-of-root key")
+                return False
             return path.is_file()
         except Exception as e:
-            safe_log(f"[LocalStorage] exists check failed for {key}: {e}")
+            safe_log(f"[LocalStorage] exists check failed: {type(e).__name__}")
             return None
 
     # S3 mode: S3SyncStorage has no head/list API verified against the bucket,

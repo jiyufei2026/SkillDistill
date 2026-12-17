@@ -6,10 +6,12 @@
 
 - hit=s3：对象确认存在（DB 记录提供 key，或按布局推导出的 key）；
 - hit=local：/tmp 热输出目录里的 ZIP；
-- hit=db：对象存在性探测不可用（S3 后端 exists=None），仅凭记录签发的兜底地址；
+- hit=db（带 verified=0）：对象存在性探测不可用（S3 后端 exists=None），
+  热文件也不存在时才下发的未验证地址；
 - hit=none：四处都没有。
 
-另含两条契约补充：未知 job → 404，他人 job（存在）→ 403。
+另含契约补充：未知 job → 404，他人 job（存在）→ 403；越界 key 不下发地址；
+DB 行归属与已鉴权归属不一致时退回调用者前缀；`_job_exists` 能识别 DB 行。
 """
 
 import logging
@@ -112,8 +114,10 @@ def test_download_hits_db_record(client, app_module, dev_login, caplog):
         assert body["download_url"].endswith(f"/api/local-download/{key}")
         assert body["filename"] == "book_skills.zip"
 
-        assert "[Download] hit=s3" in caplog.text
-        assert f"from=db key={key}" in caplog.text
+        download_lines = [line for line in caplog.text.splitlines() if "[Download]" in line]
+        assert any("hit=s3" in line and "from=db" in line for line in download_lines)
+        # S1：下载链日志不得回显完整 user_id（含手机号形态）
+        assert all(user["id"] not in line for line in download_lines)
     finally:
         _cleanup_job(app_module, job_id)
         _delete_row(app_module, job_id)
@@ -135,7 +139,10 @@ def test_download_falls_back_to_derived_key(client, app_module, dev_login, caplo
         body = resp.get_json()
         assert body["download_url"].endswith(f"/api/local-download/{key}")
         assert caplog.text.count("hit=s3") == 1
-        assert f"from=derived key={key}" in caplog.text
+
+        download_lines = [line for line in caplog.text.splitlines() if "[Download]" in line]
+        assert any("from=derived" in line for line in download_lines)
+        assert all(user["id"] not in line for line in download_lines)
     finally:
         _cleanup_job(app_module, job_id)
         _delete_row(app_module, job_id)
@@ -238,3 +245,111 @@ def test_download_other_users_job_is_403(client, app_module, dev_login):
         assert client.get(f"/api/metadata/{job_id}", headers=_auth(token_b)).status_code == 403
     finally:
         _cleanup_job(app_module, job_id)
+
+
+def test_download_serves_unverified_record_without_hot_file(
+    client, app_module, dev_login, caplog, monkeypatch
+):
+    """exists=None 且无热文件：下发未验证地址，日志 hit=db 且带 verified=0。"""
+    token, user = dev_login()
+    job_id = _new_job_id("unverified")
+    key = f"skills/{user['id']}/{job_id}/output.zip"
+    _write_object(key)
+    _insert_row(app_module, user["id"], job_id, zip_storage_key=key)
+    _create_job(app_module, job_id, user["id"])  # 无 output_file、无热产物
+
+    monkeypatch.setattr(app_module, "storage_object_exists", lambda _key: None)
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.get(f"/download/{job_id}", headers=_auth(token))
+
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        body = resp.get_json()
+        assert body["download_url"].endswith(f"/api/local-download/{key}")
+
+        assert f"[Download] hit=db job={job_id}" in caplog.text
+        assert "verified=0" in caplog.text
+        assert "hit=s3" not in caplog.text
+    finally:
+        _cleanup_job(app_module, job_id)
+        _delete_row(app_module, job_id)
+        _cleanup_key(key)
+
+
+def test_download_rejects_out_of_root_record_key(
+    client, app_module, dev_login, caplog
+):
+    """越界 key 必须判为不存在：不下发地址、不出现 hit=db、日志不回显路径。"""
+    token, user = dev_login()
+    job_id = _new_job_id("escape")
+    _insert_row(app_module, user["id"], job_id, zip_storage_key="../../../etc/passwd")
+    _create_job(app_module, job_id, user["id"])
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.get(f"/download/{job_id}", headers=_auth(token))
+
+        assert resp.status_code == 404
+        body = resp.get_json()
+        assert body["error"] == "Output file not found"
+        assert "download_url" not in body
+
+        assert f"[Download] hit=none job={job_id}" in caplog.text
+        assert "hit=db" not in caplog.text
+        assert "passwd" not in caplog.text
+    finally:
+        _cleanup_job(app_module, job_id)
+        _delete_row(app_module, job_id)
+
+
+def test_download_owner_mismatch_uses_caller_prefix(
+    client, app_module, dev_login, caplog
+):
+    """DB 行指向他人前缀时丢弃该 key：响应只能落在调用者自己的前缀下。"""
+    token_a, user_a = dev_login()
+    _token_b, user_b = dev_login()
+    job_id = _new_job_id("mismatch")
+    object_b = f"skills/{user_b['id']}/{job_id}/output.zip"
+    object_a = f"skills/{user_a['id']}/{job_id}/output.zip"
+    _write_object(object_b)
+    _write_object(object_a)
+    # 内存记录归属 A，DB 行却写 B + B 的 key
+    _insert_row(app_module, user_b["id"], job_id, zip_storage_key=object_b)
+    _create_job(app_module, job_id, user_a["id"])
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.get(f"/download/{job_id}", headers=_auth(token_a))
+
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        download_url = resp.get_json()["download_url"]
+        assert f"/skills/{user_a['id']}/" in download_url
+        assert user_b["id"] not in download_url
+
+        assert f"[Download] owner_mismatch job={job_id}" in caplog.text
+        assert "hit=s3" in caplog.text and "from=derived" in caplog.text
+    finally:
+        _cleanup_job(app_module, job_id)
+        _delete_row(app_module, job_id)
+        _cleanup_key(object_a)
+        _cleanup_key(object_b)
+
+
+def test_job_exists_sees_db_row(app_module):
+    """`_job_exists` 的 DB 行来源：无内存记录、无热产物时也能判定存在。"""
+    job_id = _new_job_id("exists")
+    _insert_row(app_module, "user-exists-check", job_id, zip_storage_key=None)
+    try:
+        assert app_module.job_store.contains(job_id) is False
+        assert app_module._job_exists(job_id) is True
+    finally:
+        _delete_row(app_module, job_id)
+    assert app_module._job_exists(job_id) is False
+
+
+def test_download_rejects_invalid_job_id_segment(client, dev_login):
+    """非法 job_id 段（`%`、超长等）在入口即拒绝，不进鉴权与目录探测。"""
+    token, _user = dev_login()
+
+    for raw in ("%252e%252e", "a" * 200):
+        resp = client.get(f"/download/{raw}", headers=_auth(token))
+        assert resp.status_code == 404
+        assert resp.get_json()["error"] == "Job not found"
