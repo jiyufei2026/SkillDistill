@@ -65,3 +65,5 @@ stop.flag
 *.tmp
 *~
 _*.py
+# 上面的 _*.py 会误伤包标记文件，tests/stubs 需要 __init__.py
+!__init__.py

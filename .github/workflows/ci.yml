@@ -1,0 +1,86 @@
+name: CI Smoke
+
+on:
+  push:
+    branches:
+      - feature/local-storage
+  pull_request:
+    branches:
+      - feature/local-storage
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: 离线冒烟测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # 测试替身仅在 CI 中注入，生产导入路径不受影响
+      PYTHONPATH: ${{ github.workspace }}/tests/stubs
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 启动应用并等待首页 200
+        env:
+          # 离线配置：本地 SQLite + 本地目录存储 + 本地 LLM，不访问任何外部服务
+          USE_LOCAL_DB: "true"
+          USE_LOCAL_STORAGE: "true"
+          LOCAL_DATA_DIR: ${{ runner.temp }}/skilldistill-data
+          DEV_MODE: "true"
+          USE_LOCAL_LLM: "true"
+          DEEPSEEK_API_KEY: "dummy"
+          # 指向本地不可用端口，使 LLM 调用快速失败并走代码内置的兜底逻辑
+          DEEPSEEK_BASE_URL: "http://127.0.0.1:9/v1"
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/app.log"
+          nohup python3 app.py > "$LOG" 2>&1 &
+          echo $! > "$RUNNER_TEMP/app.pid"
+
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 http://127.0.0.1:5000/ || true)
+            if [ "$code" = "200" ]; then
+              echo "首页已就绪（第 ${i} 次探测，HTTP 200）"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "首页 60 秒内未返回 200，应用日志如下："
+          cat "$LOG"
+          exit 1
+
+      - name: 运行冒烟测试
+        env:
+          SMOKE_BASE_URL: http://127.0.0.1:5000
+          SMOKE_JOB_TIMEOUT: "240"
+        run: python3 tests/smoke_test.py
+
+      - name: 失败时输出应用日志
+        if: failure()
+        run: |
+          echo "===== app.log ====="
+          cat "$RUNNER_TEMP/app.log" || true
+
+      - name: 停止应用
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/app.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/app.pid")" 2>/dev/null || true
+          fi
