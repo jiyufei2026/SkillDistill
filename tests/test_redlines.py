@@ -1,10 +1,12 @@
 """三条红线的锚点用例。
 
-这些用例断言的是"修复后应有的正确行为"，当前实现不满足，因此用
+这些用例断言的是"修复后应有的正确行为"。尚未修复的红线用
 pytest.mark.xfail(strict=True) 标记：
 - 当前失败 -> 记为 xfailed，不阻塞 CI；
 - 一旦修复 -> 变为 XPASS，strict 模式下直接报错，提醒去掉 xfail 标记。
 修复 PR 只需让对应用例转绿并删除标记即可。
+
+R1（local_db 链式 update/delete 全表误伤）已修复，用例已转正为普通回归用例。
 """
 
 import json
@@ -12,13 +14,6 @@ import json
 import pytest
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "红线 R1：local_db.QueryBuilder.update()/delete() 在链式过滤条件生效前就提交，"
-        "导致 .update(data).eq(...) 命中全表；此处以 update 作为最小锚点，delete 走同一代码路径"
-    ),
-)
 def test_local_db_chain_update_must_not_touch_other_rows(db_client, unique_id):
     target = unique_id("user")
     bystander = unique_id("user")

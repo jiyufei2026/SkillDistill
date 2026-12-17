@@ -69,13 +69,20 @@ Base.metadata.create_all(engine)
 # ── Query builder (mimics Supabase chaining) ────────────────────────────────
 
 class QueryBuilder:
-    """Mimics Supabase's .table().select().eq().execute() chain."""
+    """Mimics Supabase's .table().select().eq().execute() chain.
+
+    update()/delete() 只记录意图，真正的写库延迟到 execute()，
+    这样 Supabase 风格的 .update(data).eq(...).execute()（先写后过滤）
+    与 .eq(...).update(data).execute() 行为一致，不会误伤全表。
+    """
 
     def __init__(self, model_cls, session):
         self._model = model_cls
         self._session = session
         self._query = session.query(model_cls)
         self._order_desc = False
+        self._has_filter = False
+        self._pending_write: Optional[tuple] = None
 
     def select(self, columns: Optional[str] = None):
         """Supabase-compatible select() — we ignore column list and return all."""
@@ -83,6 +90,7 @@ class QueryBuilder:
 
     def eq(self, column: str, value: Any):
         self._query = self._query.filter(getattr(self._model, column) == value)
+        self._has_filter = True
         return self
 
     def order(self, column: str, desc: bool = False):
@@ -98,16 +106,18 @@ class QueryBuilder:
         return _InsertResult([_row_to_dict(row)])
 
     def update(self, data: dict):
-        self._query.update(data, synchronize_session=False)
-        self._session.commit()
+        # 只记录待执行更新，条件可能在后续 .eq() 中才追加
+        self._pending_write = ("update", data)
         return self
 
     def delete(self):
-        self._query.delete(synchronize_session=False)
-        self._session.commit()
+        # 只记录待执行删除，条件可能在后续 .eq() 中才追加
+        self._pending_write = ("delete", None)
         return self
 
     def execute(self):
+        if self._pending_write is not None:
+            return self._execute_write()
         if self._order_desc:
             col = getattr(self._model, "created_at", None)
             if col is not None:
@@ -115,10 +125,34 @@ class QueryBuilder:
         rows = self._query.all()
         return _SelectResult([_row_to_dict(r) for r in rows])
 
+    def _execute_write(self):
+        action, data = self._pending_write
+        self._pending_write = None
+        # 没有 .eq() 条件时拒绝写库，避免整表被误更新/误删除
+        if not self._has_filter:
+            raise ValueError(
+                f"Refusing unfiltered {action}() on table "
+                f"'{self._model.__tablename__}': add at least one .eq() condition"
+            )
+        if action == "update":
+            affected = self._query.update(data, synchronize_session=False)
+        else:
+            affected = self._query.delete(synchronize_session=False)
+        self._session.commit()
+        return _WriteResult(affected)
+
 
 class _SelectResult:
     def __init__(self, data: list):
         self.data = data
+
+
+class _WriteResult:
+    """update()/delete() 的结果；count 为受影响行数。"""
+
+    def __init__(self, count: int):
+        self.data: list = []
+        self.count = count
 
 
 class _InsertResult:
