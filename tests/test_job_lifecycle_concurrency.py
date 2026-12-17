@@ -16,6 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from job_store import COMPLETED, FAILED, PROCESSING, QUEUED, STOPPED  # noqa: E402
 
 
+def _auth_headers(dev_login):
+    """登录并返回 (请求头, 用户)，用于需要归属的任务控制接口。"""
+    token, user = dev_login()
+    return {"Authorization": f"Bearer {token}"}, user
+
+
 def _create_job(app_module, job_id, **overrides):
     data = {
         "status": QUEUED,
@@ -55,12 +61,13 @@ def test_status_error_message_is_sanitized(client, app_module):
         _delete_job(app_module, job_id)
 
 
-def test_stop_keeps_stopped_status_after_late_worker_write(client, app_module):
+def test_stop_keeps_stopped_status_after_late_worker_write(client, app_module, dev_login):
+    headers, user = _auth_headers(dev_login)
     job_id = f"stage3-stop-{uuid.uuid4()}"
-    _create_job(app_module, job_id, status=PROCESSING, progress=40)
+    _create_job(app_module, job_id, status=PROCESSING, progress=40, user_id=user["id"])
 
     try:
-        resp = client.post(f"/api/stop/{job_id}")
+        resp = client.post(f"/api/stop/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert app_module.job_store.get(job_id)["status"] == STOPPED
 
@@ -75,9 +82,10 @@ def test_stop_keeps_stopped_status_after_late_worker_write(client, app_module):
         _delete_job(app_module, job_id)
 
 
-def test_delete_cancels_worker_waits_and_removes_job(client, app_module):
+def test_delete_cancels_worker_waits_and_removes_job(client, app_module, dev_login):
+    headers, user = _auth_headers(dev_login)
     job_id = f"stage3-delete-{uuid.uuid4()}"
-    _create_job(app_module, job_id, status=PROCESSING, progress=10)
+    _create_job(app_module, job_id, status=PROCESSING, progress=10, user_id=user["id"])
 
     late_writes = []
 
@@ -93,7 +101,7 @@ def test_delete_cancels_worker_waits_and_removes_job(client, app_module):
     thread.start()
     assert app_module.job_store.register_thread(job_id, thread)
 
-    resp = client.delete(f"/api/delete/{job_id}")
+    resp = client.delete(f"/api/delete/{job_id}", headers=headers)
     assert resp.status_code == 200, resp.get_data(as_text=True)
 
     assert thread.is_alive() is False, "delete 应在超时内等待工作线程退出"
@@ -302,9 +310,10 @@ def test_delete_during_slow_persistence_leaves_no_ghost(
 
 
 def test_delete_window_does_not_resurrect_job(
-    client, flask_app, app_module, monkeypatch
+    client, flask_app, app_module, dev_login, monkeypatch
 ):
     """删除窗口内轮询不得按残留 metadata 把任务复活（N1）。"""
+    headers, user = _auth_headers(dev_login)
     job_id = f"stage3-resurrect-{uuid.uuid4()}"
     output_dir = app_module.OUTPUT_FOLDER / job_id
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -319,6 +328,7 @@ def test_delete_window_does_not_resurrect_job(
         progress=50,
         current_step="正在打包",
         output_file=str(output_dir / "skills_output.zip"),
+        user_id=user["id"],
     )
 
     monkeypatch.setattr(app_module, "JOB_CANCEL_TIMEOUT", 0.1)
@@ -334,7 +344,7 @@ def test_delete_window_does_not_resurrect_job(
 
     def delete_call():
         thread_client = flask_app.test_client()
-        resp = thread_client.delete(f"/api/delete/{job_id}")
+        resp = thread_client.delete(f"/api/delete/{job_id}", headers=headers)
         if resp.status_code != 200:
             errors.append(f"{resp.status_code} {resp.get_data(as_text=True)}")
 
@@ -369,8 +379,19 @@ def test_delete_window_does_not_resurrect_job(
         real_rmtree(output_dir, ignore_errors=True)
 
 
-def test_delete_removes_job_restored_after_snapshot(client, app_module, monkeypatch):
-    """delete 取快照后 /api/status 并发恢复的记录，也必须在结束时被移除。"""
+def test_delete_removes_job_restored_after_snapshot(
+    client, app_module, dev_login, app_env, phone_factory, monkeypatch
+):
+    """delete 取快照后 /api/status 并发恢复的记录，也必须在结束时被移除。
+
+    该任务只存在于磁盘（无 store 记录、无 DB 记录），无法解析归属，
+    只有管理员能清理，因此这里用管理员账号发起删除。
+    """
+    admin_phone = phone_factory()
+    app_env(ADMIN_PHONES=admin_phone)
+    token, _user = dev_login(phone=admin_phone)
+    headers = {"Authorization": f"Bearer {token}"}
+
     job_id = f"stage3-restore-race-{uuid.uuid4()}"
     output_dir = app_module.OUTPUT_FOLDER / job_id
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -392,7 +413,7 @@ def test_delete_removes_job_restored_after_snapshot(client, app_module, monkeypa
     monkeypatch.setattr(app_module.job_store, "mark_deleted", mark_after_status_restore)
 
     try:
-        resp = client.delete(f"/api/delete/{job_id}")
+        resp = client.delete(f"/api/delete/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert app_module.job_store.contains(job_id) is False
         assert client.get(f"/api/status/{job_id}").status_code == 404
@@ -402,18 +423,19 @@ def test_delete_removes_job_restored_after_snapshot(client, app_module, monkeypa
 
 
 def test_stop_and_complete_race_has_single_terminal(
-    flask_app, app_module
+    flask_app, app_module, dev_login
 ):
     """两个并发 stop 只有一个 200；stop 与 complete 竞争只产生一个终态。"""
+    headers, user = _auth_headers(dev_login)
     job_id = f"stage3-double-stop-{uuid.uuid4()}"
-    _create_job(app_module, job_id, status=PROCESSING, progress=30)
+    _create_job(app_module, job_id, status=PROCESSING, progress=30, user_id=user["id"])
 
     barrier = threading.Barrier(2)
 
     def stop_call(target_job_id):
         thread_client = flask_app.test_client()
         barrier.wait()
-        return thread_client.post(f"/api/stop/{target_job_id}").status_code
+        return thread_client.post(f"/api/stop/{target_job_id}", headers=headers).status_code
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = [executor.submit(stop_call, job_id) for _ in range(2)]
@@ -424,13 +446,13 @@ def test_stop_and_complete_race_has_single_terminal(
     _delete_job(app_module, job_id)
 
     job_id = f"stage3-stop-complete-{uuid.uuid4()}"
-    _create_job(app_module, job_id, status=PROCESSING, progress=60)
+    _create_job(app_module, job_id, status=PROCESSING, progress=60, user_id=user["id"])
     barrier = threading.Barrier(2)
 
     def stop_racing():
         thread_client = flask_app.test_client()
         barrier.wait()
-        return thread_client.post(f"/api/stop/{job_id}").status_code
+        return thread_client.post(f"/api/stop/{job_id}", headers=headers).status_code
 
     def complete_racing():
         barrier.wait()
@@ -457,9 +479,10 @@ def test_stop_and_complete_race_has_single_terminal(
 
 
 def test_queued_stop_and_delete_leave_no_dirs_or_noise(
-    client, app_module, monkeypatch
+    client, app_module, dev_login, monkeypatch
 ):
     """queued 未启动即 stop / delete：状态正确、无空目录、无异常日志。"""
+    headers, user = _auth_headers(dev_login)
     captured_logs = []
     original_safe_log = app_module.safe_log
 
@@ -471,9 +494,9 @@ def test_queued_stop_and_delete_leave_no_dirs_or_noise(
 
     stop_job_id = f"stage3-queued-stop-{uuid.uuid4()}"
     stop_dir = app_module.OUTPUT_FOLDER / stop_job_id
-    _create_job(app_module, stop_job_id, status=QUEUED)
+    _create_job(app_module, stop_job_id, status=QUEUED, user_id=user["id"])
     try:
-        resp = client.post(f"/api/stop/{stop_job_id}")
+        resp = client.post(f"/api/stop/{stop_job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert app_module.job_store.get(stop_job_id)["status"] == STOPPED
         assert not stop_dir.exists(), "stop 不应创建输出目录"
@@ -484,9 +507,9 @@ def test_queued_stop_and_delete_leave_no_dirs_or_noise(
     delete_job_id = f"stage3-queued-delete-{uuid.uuid4()}"
     delete_dir = app_module.OUTPUT_FOLDER / delete_job_id
     delete_dir.mkdir(parents=True, exist_ok=True)  # 模拟启动早期留下的空目录
-    _create_job(app_module, delete_job_id, status=QUEUED)
+    _create_job(app_module, delete_job_id, status=QUEUED, user_id=user["id"])
     try:
-        resp = client.delete(f"/api/delete/{delete_job_id}")
+        resp = client.delete(f"/api/delete/{delete_job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert app_module.job_store.contains(delete_job_id) is False
         assert not delete_dir.exists(), "delete 应清掉空输出目录"
@@ -502,19 +525,23 @@ def test_queued_stop_and_delete_leave_no_dirs_or_noise(
     assert not noise, noise
 
 
-def test_anonymous_delete_large_ids_does_not_grow_tombstones(client, app_module):
-    """匿名 DELETE 大量未知 id 不得放大墓碑集合。"""
+def test_unknown_delete_ids_do_not_grow_tombstones(client, app_module, dev_login):
+    """未鉴权 DELETE 一律 401；已登录但对未知 id 的 DELETE 不得放大墓碑集合。"""
     before = len(app_module.job_store._deleted)
+    assert client.delete(f"/api/delete/anon-{uuid.uuid4()}").status_code == 401
+
+    headers, _user = _auth_headers(dev_login)
     for _ in range(500):
-        resp = client.delete(f"/api/delete/anon-{uuid.uuid4()}")
+        resp = client.delete(f"/api/delete/anon-{uuid.uuid4()}", headers=headers)
         assert resp.status_code == 404
     assert len(app_module.job_store._deleted) == before
 
 
 def test_delete_removes_store_when_s3_cleanup_raises(
-    client, app_module, monkeypatch
+    client, app_module, dev_login, monkeypatch
 ):
     """delete_job_files 抛异常时，store 记录仍必须被移除。"""
+    headers, user = _auth_headers(dev_login)
     job_id = f"stage3-cleanup-error-{uuid.uuid4()}"
     _create_job(
         app_module,
@@ -523,6 +550,7 @@ def test_delete_removes_store_when_s3_cleanup_raises(
         progress=100,
         output_file=str(app_module.OUTPUT_FOLDER / job_id / "skills_output.zip"),
         original_s3_key="uploads/user/job/book.pdf",
+        user_id=user["id"],
     )
 
     def boom(keys):
@@ -530,7 +558,7 @@ def test_delete_removes_store_when_s3_cleanup_raises(
 
     monkeypatch.setattr(app_module, "delete_job_files", boom)
 
-    resp = client.delete(f"/api/delete/{job_id}")
+    resp = client.delete(f"/api/delete/{job_id}", headers=headers)
     assert resp.status_code == 200, resp.get_data(as_text=True)
     assert app_module.job_store.contains(job_id) is False
     assert app_module.job_store.is_deleted(job_id) is True

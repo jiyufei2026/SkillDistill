@@ -4726,12 +4726,14 @@
                         console.log(`[StopBook] Attempting to stop job: ${jobId}`);
                         
                         // Call backend API to stop the job
-                        const response = await fetch(`/api/stop/${jobId}`, {
+                        const response = await authFetch(`/api/stop/${jobId}`, {
                             method: 'POST',
                             headers: {
                                 'Content-Type': 'application/json'
                             }
                         });
+                        // 401/403 已由 authFetch 清理登录态并提示，这里不再当成功处理
+                        if (!response) return;
 
                         const result = await response.json();
                         console.log(`[StopBook] Response:`, result);
@@ -4781,12 +4783,14 @@
                         console.log(`[DeleteBook] Attempting to delete job: ${jobId}`);
 
                         // Call backend API to delete the job
-                        const response = await fetch(`/api/delete/${jobId}`, {
+                        const response = await authFetch(`/api/delete/${jobId}`, {
                             method: 'DELETE',
                             headers: {
                                 'Content-Type': 'application/json'
                             }
                         });
+                        // 401/403 已由 authFetch 清理登录态并提示，保留本地记录等重新登录
+                        if (!response) return;
 
                         const result = await response.json();
                         console.log(`[DeleteBook] Response:`, result);
