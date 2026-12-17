@@ -1,0 +1,240 @@
+"""下载链固定顺序与命中层级日志（阶段 4 切片 2）。
+
+覆盖 docs/storage-consistency.md §3.1 的固定顺序：
+状态门 → ① DB 记录 → ② 推导 key `skills/{owner}/{job}/output.zip` → ③ 热文件 → 404，
+以及每次命中的固定日志字段 `[Download] hit=db|s3|local|none`：
+
+- hit=s3：对象确认存在（DB 记录提供 key，或按布局推导出的 key）；
+- hit=local：/tmp 热输出目录里的 ZIP；
+- hit=db：对象存在性探测不可用（S3 后端 exists=None），仅凭记录签发的兜底地址；
+- hit=none：四处都没有。
+
+另含两条契约补充：未知 job → 404，他人 job（存在）→ 403。
+"""
+
+import logging
+import os
+import shutil
+import uuid
+import zipfile
+from pathlib import Path
+
+import pytest
+
+
+def _auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _storage_root():
+    return Path(os.environ["LOCAL_DATA_DIR"]) / "storage"
+
+
+def _new_job_id(prefix):
+    return f"dl-{prefix}-{uuid.uuid4()}"
+
+
+def _write_object(key, content=b"PK\x03\x04 storage zip"):
+    """在本地对象存储根目录写一个对象（本地模式下的“S3”）。"""
+    path = _storage_root() / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def _cleanup_key(key):
+    shutil.rmtree((_storage_root() / key).parent, ignore_errors=True)
+
+
+def _insert_row(app_module, user_id, job_id, zip_storage_key=None, pdf_name="book.pdf"):
+    """向 user_skills 插一行已完成记录（本地 SQLite）。"""
+    client = app_module.get_supabase_client(use_service_role=True)
+    client.table("user_skills").insert({
+        "user_id": user_id,
+        "job_id": job_id,
+        "pdf_name": pdf_name,
+        "skills_count": 1,
+        "skills_data": {"skills": [{"skill_id": "s1", "name": "Skill", "description": "d"}]},
+        "status": "completed",
+        "zip_storage_key": zip_storage_key,
+    }).execute()
+    return client
+
+
+def _delete_row(app_module, job_id):
+    app_module.get_supabase_client(use_service_role=True).table(
+        "user_skills"
+    ).delete().eq("job_id", job_id).execute()
+
+
+def _create_job(app_module, job_id, user_id, status="completed", **extra):
+    data = {
+        "status": status,
+        "filename": "book.pdf",
+        "progress": 100,
+        "current_step": "完成",
+        "user_id": user_id,
+    }
+    data.update(extra)
+    assert app_module.job_store.create(job_id, data), f"任务创建失败: {job_id}"
+
+
+def _make_hot_zip(app_module, job_id):
+    """造一个已存在的热产物 ZIP，返回路径。"""
+    output_dir = app_module.OUTPUT_FOLDER / job_id
+    output_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = output_dir / "skills_output.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("SKILL.md", "# demo skill\n")
+    return zip_path
+
+
+def _cleanup_job(app_module, job_id):
+    app_module.job_store.delete(job_id)
+    shutil.rmtree(app_module.OUTPUT_FOLDER / job_id, ignore_errors=True)
+
+
+def test_download_hits_db_record(client, app_module, dev_login, caplog):
+    """DB 行 + 对象存在：按 DB 的 zip_storage_key 命中对象存储，日志 hit=s3。"""
+    token, user = dev_login()
+    job_id = _new_job_id("db")
+    key = f"skills/{user['id']}/{job_id}/output.zip"
+    _write_object(key)
+    _insert_row(app_module, user["id"], job_id, zip_storage_key=key)
+    # 无 output_file、无热产物：命中只可能来自 DB 记录这一层
+    _create_job(app_module, job_id, user["id"])
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.get(f"/download/{job_id}", headers=_auth(token))
+
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        body = resp.get_json()
+        assert body["download_url"].endswith(f"/api/local-download/{key}")
+        assert body["filename"] == "book_skills.zip"
+
+        assert "[Download] hit=s3" in caplog.text
+        assert f"from=db key={key}" in caplog.text
+    finally:
+        _cleanup_job(app_module, job_id)
+        _delete_row(app_module, job_id)
+        _cleanup_key(key)
+
+
+def test_download_falls_back_to_derived_key(client, app_module, dev_login, caplog):
+    """DB 行缺失但推导 key 的对象存在：仍然下载成功，日志 hit=s3 from=derived。"""
+    token, user = dev_login()
+    job_id = _new_job_id("derived")
+    key = f"skills/{user['id']}/{job_id}/output.zip"
+    _write_object(key)
+    _create_job(app_module, job_id, user["id"])
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.get(f"/download/{job_id}", headers=_auth(token))
+
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        body = resp.get_json()
+        assert body["download_url"].endswith(f"/api/local-download/{key}")
+        assert caplog.text.count("hit=s3") == 1
+        assert f"from=derived key={key}" in caplog.text
+    finally:
+        _cleanup_job(app_module, job_id)
+        _delete_row(app_module, job_id)
+        _cleanup_key(key)
+
+
+@pytest.mark.parametrize("exists_result", [None, False])
+def test_download_falls_back_to_hot_file(
+    client, app_module, dev_login, caplog, monkeypatch, exists_result
+):
+    """对象探测返回 None/False 时继续走本层：热文件存在则 hit=local。"""
+    token, user = dev_login()
+    job_id = _new_job_id("hot")
+    key = f"skills/{user['id']}/{job_id}/output.zip"
+    _write_object(key)
+    _insert_row(app_module, user["id"], job_id, zip_storage_key=key)
+    output_file = _make_hot_zip(app_module, job_id)
+    _create_job(app_module, job_id, user["id"], output_file=str(output_file))
+
+    monkeypatch.setattr(app_module, "storage_object_exists", lambda _key: exists_result)
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.get(f"/download/{job_id}", headers=_auth(token))
+
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert "application/zip" in resp.headers["Content-Type"]
+        assert resp.data.startswith(b"PK")
+        assert f"[Download] hit=local job={job_id}" in caplog.text
+    finally:
+        _cleanup_job(app_module, job_id)
+        _delete_row(app_module, job_id)
+        _cleanup_key(key)
+
+
+def test_download_miss_returns_404_and_logs(client, app_module, dev_login, caplog):
+    """DB 行、对象、热文件都没有：404，日志 hit=none 且带 tried 清单。"""
+    token, user = dev_login()
+    job_id = _new_job_id("miss")
+    _create_job(app_module, job_id, user["id"])
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.get(f"/download/{job_id}", headers=_auth(token))
+
+        assert resp.status_code == 404
+        assert resp.get_json()["error"] == "Output file not found"
+
+        assert f"[Download] hit=none job={job_id}" in caplog.text
+        assert "tried=db,s3,local" in caplog.text
+        assert "db_miss" in caplog.text
+    finally:
+        _cleanup_job(app_module, job_id)
+
+
+def test_download_rejects_unfinished_job_before_storage(
+    client, app_module, dev_login, monkeypatch
+):
+    """未完成状态在存储访问之前就被拦下：400，且存储函数一次都没被调用。"""
+    token, user = dev_login()
+    job_id = _new_job_id("unfinished")
+    _create_job(app_module, job_id, user["id"], status="processing", progress=10)
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("未完成状态下不应访问存储")
+
+    monkeypatch.setattr(app_module, "storage_object_exists", _boom)
+    monkeypatch.setattr(app_module, "generate_download_url", _boom)
+    try:
+        resp = client.get(f"/download/{job_id}", headers=_auth(token))
+
+        assert resp.status_code == 400
+        assert resp.get_json()["error"] == "Processing not completed"
+    finally:
+        _cleanup_job(app_module, job_id)
+
+
+def test_download_unknown_job_returns_404(client, dev_login):
+    """未知 job（无 DB 行、无 metadata、无产物）：404 Job not found，而非 403。"""
+    token, _user = dev_login()
+    unknown = f"dl-unknown-{uuid.uuid4()}"
+
+    resp = client.get(f"/download/{unknown}", headers=_auth(token))
+    assert resp.status_code == 404
+    assert resp.get_json()["error"] == "Job not found"
+
+    resp = client.get(f"/api/metadata/{unknown}", headers=_auth(token))
+    assert resp.status_code == 404
+
+    # 未认证仍优先 401，不因未知 id 变成 404
+    assert client.get(f"/download/{unknown}").status_code == 401
+
+
+def test_download_other_users_job_is_403(client, app_module, dev_login):
+    """任务存在但不属于当前用户：仍然是 403，与未知 job 的 404 区分开。"""
+    _token_a, user_a = dev_login()
+    token_b, _user_b = dev_login()
+    job_id = _new_job_id("other")
+    _create_job(app_module, job_id, user_a["id"])
+    try:
+        assert client.get(f"/download/{job_id}", headers=_auth(token_b)).status_code == 403
+        assert client.get(f"/api/metadata/{job_id}", headers=_auth(token_b)).status_code == 403
+    finally:
+        _cleanup_job(app_module, job_id)

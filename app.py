@@ -67,6 +67,7 @@ from storage.s3_storage import (
     generate_download_url,
     delete_job_files,
     read_metadata_from_s3,
+    storage_object_exists,
 )
 
 # SMS integration
@@ -1254,15 +1255,38 @@ def _resolve_job_owner(job_id):
         safe_log(f"[Auth] Resolve owner failed for job {job_id}: {e}")
     return None
 
+def _job_exists(job_id):
+    """任务是否有任何可观测痕迹：内存记录、DB 行、热输出目录产物。
+
+    只用于区分「任务不存在（404）」与「任务存在但归属不明（403）」，
+    不做归属推断；三条来源都没有时一律按不存在处理。
+    """
+    if job_store.contains(job_id):
+        return True
+    if _fetch_skill_row(job_id):
+        return True
+    output_dir = OUTPUT_FOLDER / job_id
+    return (output_dir / 'metadata.json').exists() or (output_dir / 'skills_output.zip').exists()
+
 def _authorize_job_result(job_id):
-    """结果类路由鉴权：401 未登录/无效 token；403 非本人且非管理员。"""
+    """结果类路由鉴权：401 未登录/无效 token；404 任务不存在；403 非本人且非管理员。
+
+    未知 job_id 与越权 job_id 必须可区分（API.md 4.1/4.2）：无 DB 行、无 metadata、
+    无产物文件时返回 404；存在但归属不明（legacy）或属于他人时仍返回 403。
+    """
     user_info, error = _request_user()
     if error:
         return error
     if is_admin(user_info):
         return None
     owner_id = _resolve_job_owner(job_id)
-    if not owner_id or owner_id != user_info['id']:
+    if not owner_id:
+        if not _job_exists(job_id):
+            safe_log(f"[Auth] Unknown job {job_id} for user {user_info['id']}")
+            return jsonify({'error': 'Job not found'}), 404
+        safe_log(f"[Auth] Denied job {job_id} for user {user_info['id']} (owner unknown)")
+        return jsonify({'error': 'You do not have access to this job'}), 403
+    if owner_id != user_info['id']:
         safe_log(f"[Auth] Denied job {job_id} for user {user_info['id']}")
         return jsonify({'error': 'You do not have access to this job'}), 403
     return None
@@ -1319,68 +1343,159 @@ def _authorize_local_path(filename):
         return jsonify({'error': 'You do not have access to this file'}), 403
     return None
 
+# ============================================================================
+# 下载链（阶段 4 切片 2，见 docs/storage-consistency.md §3）
+# 解析顺序固定：状态门 → DB 记录 → 推导 key → 热文件 → 404
+# 每次命中记一条 `[Download] hit=db|s3|local|none`，用于定位「404 缺哪一层」
+# ============================================================================
+
+def _download_filename(name):
+    """下载文件名：`<书名去后缀>_skills.zip`，无可用名字时退回 skills_output.zip。"""
+    stem = Path(name).stem if name else ''
+    return f"{stem}_skills.zip" if stem else 'skills_output.zip'
+
+
+def _derived_zip_key(owner_id, job_id):
+    """按 key 布局推导产物 key；任一段不合规返回 None（不猜测归属）。"""
+    if not _is_safe_key_segment(owner_id) or not _is_safe_key_segment(job_id):
+        return None
+    return f"skills/{owner_id}/{job_id}/output.zip"
+
+
+def _try_storage_download(key):
+    """探测对象并生成下载地址，返回 (state, url)。
+
+    state:
+      'exists'     - 对象确认存在，可直接下发；
+      'unverified' - exists 探测不可用（None），地址可用但未经确认，
+                     仅当热文件也不存在时才作为最后候选；
+      'missing'    - 确认不存在、key 为空或签名失败。
+    """
+    if not key:
+        return 'missing', None
+    exists = storage_object_exists(key)
+    if exists is False:
+        return 'missing', None
+    url = generate_download_url(key, expire_time=3600)
+    if not url:
+        return 'missing', None
+    return ('exists' if exists else 'unverified'), url
+
+
 @app.route('/download/<job_id>')
 def download_result(job_id):
-    """Download processed results - prefer S3 signed URL, fallback to local file"""
+    """下载产物：状态门 → DB 记录 → 推导 key → 热文件 → 404（顺序固定，异常不冒泡）。"""
     denied = _authorize_job_result(job_id)
     if denied:
         return denied
 
-    # Try S3 first: look up zip_storage_key from database
+    job = job_store.get(job_id)
+
+    # ① 状态门先于任何存储访问：未完成的任务不暴露半成品下载地址
+    if job is not None and job.get('status') != 'completed':
+        safe_log(f"[Download] not_completed job={job_id} status={job.get('status')}")
+        return jsonify({'error': 'Processing not completed'}), 400
+
+    reasons = []
+    pending_url = None       # exists 未知时保留的候选地址
+    pending_key = None
+    pending_filename = 'skills_output.zip'
+
+    # ② DB 记录：zip_storage_key 是权威 key
+    row = None
     try:
         client = get_supabase_client(use_service_role=True)
-        skill_response = client.table('user_skills').select('zip_storage_key, pdf_name').eq('job_id', job_id).execute()
-        if skill_response.data and skill_response.data[0].get('zip_storage_key'):
-            s3_key = skill_response.data[0]['zip_storage_key']
-            pdf_name = skill_response.data[0].get('pdf_name', 'output')
-            download_url = generate_download_url(s3_key, expire_time=3600)
-            if download_url:
-                safe_log(f"[Download] Redirecting to S3 signed URL for job {job_id}")
-                # Return the signed URL for the frontend to fetch
-                return jsonify({
-                    'download_url': download_url,
-                    'filename': f"{Path(pdf_name).stem}_skills.zip"
-                })
+        response = client.table('user_skills').select(
+            'zip_storage_key, pdf_name, user_id'
+        ).eq('job_id', job_id).execute()
+        if response.data:
+            row = response.data[0]
     except Exception as e:
-        safe_log(f"[Download] S3 lookup failed, falling back to local: {e}")
+        safe_log(f"[Download] db_error job={job_id}: {e}")
 
-    # Fallback: local file
-    output_file = None
-    filename = 'skills_output.zip'
-
-    job = job_store.get(job_id)
-    if job is not None:
-        if job['status'] != 'completed':
-            return jsonify({'error': 'Processing not completed'}), 400
-        output_file = Path(job['output_file'])
-        filename = f"{Path(job['filename']).stem}_skills.zip"
+    db_key = (row or {}).get('zip_storage_key')
+    if row is None:
+        reasons.append('db_miss')
+    elif not db_key:
+        reasons.append('db_key_empty')
     else:
-        # Flask restarted - try to find on disk directly
-        safe_log(f"[Download] Job {job_id} not in memory, searching disk...")
-        candidate = OUTPUT_FOLDER / job_id / 'skills_output.zip'
-        if candidate.exists():
-            output_file = candidate
-            # Try to get filename from metadata
-            metadata_file = OUTPUT_FOLDER / job_id / 'metadata.json'
-            if metadata_file.exists():
-                try:
-                    with open(metadata_file, 'r', encoding='utf-8') as f:
-                        meta = json.load(f)
-                    source = meta.get('source', '')
-                    if source:
-                        filename = f"{Path(source).stem}_skills.zip"
-                except Exception:
-                    pass
+        state, url = _try_storage_download(db_key)
+        if state == 'exists':
+            safe_log(f"[Download] hit=s3 job={job_id} from=db key={db_key}")
+            return jsonify({
+                'download_url': url,
+                'filename': _download_filename(row.get('pdf_name')),
+            })
+        if state == 'unverified':
+            pending_url, pending_key = url, db_key
+            pending_filename = _download_filename(row.get('pdf_name'))
+            reasons.append('db_exists_unknown')
+        else:
+            reasons.append('db_key_missing')
 
-    if not output_file or not output_file.exists():
-        return jsonify({'error': 'Output file not found'}), 404
+    # ③ 推导 key：DB 行缺失/不可用时按布局推导，仍需对象确认存在
+    owner_id = (row or {}).get('user_id') or _resolve_job_owner(job_id)
+    derived_key = _derived_zip_key(owner_id, job_id)
+    if not owner_id:
+        reasons.append('derived_no_owner')
+    elif not derived_key:
+        reasons.append('derived_invalid_key')
+    elif db_key and derived_key == db_key:
+        reasons.append('derived_same_key')
+    else:
+        derived_filename = _download_filename(
+            (row or {}).get('pdf_name') or (job or {}).get('filename')
+        )
+        state, url = _try_storage_download(derived_key)
+        if state == 'exists':
+            safe_log(f"[Download] hit=s3 job={job_id} from=derived key={derived_key}")
+            return jsonify({'download_url': url, 'filename': derived_filename})
+        if state == 'unverified':
+            if pending_url is None:
+                pending_url, pending_key = url, derived_key
+                pending_filename = derived_filename
+            reasons.append('derived_exists_unknown')
+        else:
+            reasons.append('derived_missing')
 
-    return send_file(
-        output_file,
-        as_attachment=True,
-        download_name=filename,
-        mimetype='application/zip'
+    # ④ 热文件：/tmp 输出目录（容器重启后可能已被清理）
+    if job is not None:
+        output_file = (
+            Path(job['output_file']) if job.get('output_file')
+            else OUTPUT_FOLDER / job_id / 'skills_output.zip'
+        )
+        filename = _download_filename(job.get('filename'))
+    else:
+        output_file = OUTPUT_FOLDER / job_id / 'skills_output.zip'
+        filename = 'skills_output.zip'
+        metadata_file = OUTPUT_FOLDER / job_id / 'metadata.json'
+        if metadata_file.exists():
+            try:
+                with open(metadata_file, 'r', encoding='utf-8') as f:
+                    filename = _download_filename(json.load(f).get('source'))
+            except Exception:
+                pass
+
+    if output_file.exists():
+        safe_log(f"[Download] hit=local job={job_id} path={output_file}")
+        return send_file(
+            output_file,
+            as_attachment=True,
+            download_name=filename,
+            mimetype='application/zip'
+        )
+
+    # ⑤ 未验证地址兜底：探测能力缺失（S3 后端）时不能把「未知」判成「丢失」
+    if pending_url:
+        safe_log(f"[Download] hit=db job={job_id} key={pending_key} exists=unknown")
+        return jsonify({'download_url': pending_url, 'filename': pending_filename})
+
+    # ⑥ 全部未命中
+    safe_log(
+        f"[Download] hit=none job={job_id} owner={owner_id or '-'} "
+        f"tried=db,s3,local reasons={','.join(reasons)}"
     )
+    return jsonify({'error': 'Output file not found'}), 404
 
 @app.route('/api/local-download/<path:filename>')
 def local_download(filename):

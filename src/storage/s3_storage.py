@@ -237,6 +237,44 @@ def generate_download_url(s3_key: str, expire_time: int = 86400) -> Optional[str
         return None
 
 
+def storage_object_exists(key: str) -> Optional[bool]:
+    """
+    Check whether an object exists in the storage backend.
+
+    Args:
+        key: Object key, e.g. skills/{user_id}/{job_id}/output.zip
+
+    Returns:
+        True  - object exists (local backend: exact `is_file()` check)
+        False - object definitely does not exist
+        None  - existence cannot be determined (backend lacks head/list support,
+                or the check itself failed). Callers must NOT treat None as
+                "missing": keep the object as a candidate and log it.
+    """
+    if not key:
+        return False
+
+    # Local mode: exact check on the filesystem
+    if _use_local_storage():
+        try:
+            root = _local_storage_root().resolve()
+            path = (root / key).resolve()
+            # key 可能来自数据库，先确认没有跳出存储根目录
+            try:
+                path.relative_to(root)
+            except ValueError:
+                safe_log(f"[LocalStorage] exists check rejected out-of-root key: {key}")
+                return None
+            return path.is_file()
+        except Exception as e:
+            safe_log(f"[LocalStorage] exists check failed for {key}: {e}")
+            return None
+
+    # S3 mode: S3SyncStorage has no head/list API verified against the bucket,
+    # so a probe would need an extra trial download. Report "unknown".
+    return None
+
+
 def delete_job_files(s3_keys: list[str]) -> int:
     """
     Delete multiple files from S3.
