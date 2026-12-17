@@ -80,6 +80,9 @@ from rate_limit import (
     reset_rate_limits,
 )
 
+# 任务状态机（并发安全 + 终态冻结，见 src/job_store.py）
+from job_store import JobStore
+
 # Enable dev mode for testing (default false: dev-only behaviors must be opted in)
 DEV_MODE = os.getenv('DEV_MODE', 'false').lower() == 'true'
 
@@ -194,8 +197,14 @@ app.config['UPLOAD_FOLDER'] = str(UPLOAD_FOLDER)
 app.config['OUTPUT_FOLDER'] = str(OUTPUT_FOLDER)
 app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_SIZE
 
-# Store job statuses
-jobs = {}
+# Store job statuses (thread-safe; terminal states are frozen)
+job_store = JobStore()
+
+# 协作式取消/删除时等待工作线程退出的上限（秒）
+JOB_CANCEL_TIMEOUT = float(os.getenv('JOB_CANCEL_TIMEOUT_SECONDS', '5'))
+
+# /api/status 对外只返回通用错误摘要；traceback 仅写入服务端日志
+PUBLIC_ERROR_MESSAGE = "Processing failed. Please try again or contact support."
 
 def restore_jobs_from_disk():
     """
@@ -223,8 +232,11 @@ def restore_jobs_from_disk():
                     with open(metadata_file, 'r', encoding='utf-8') as f:
                         metadata = json.load(f)
 
+                    if job_store.contains(job_id):
+                        continue
+
                     # Restore job status
-                    jobs[job_id] = {
+                    job_store.create(job_id, {
                         'status': 'completed',
                         'filename': metadata.get('source', Path(metadata.get('source', '')).name),
                         'uploaded_at': metadata.get('generated_at', ''),
@@ -233,10 +245,10 @@ def restore_jobs_from_disk():
                         'output_file': str(job_dir / 'skills_output.zip'),
                         'download_url': f'/download/{job_id}',
                         'total_skills': metadata.get('total_skills', 0)
-                    }
+                    })
 
                     restored_count += 1
-                    safe_log(f"  ✓ Restored job: {job_id} ({jobs[job_id]['total_skills']} skills)")
+                    safe_log(f"  ✓ Restored job: {job_id} ({metadata.get('total_skills', 0)} skills)")
 
                 except Exception as e:
                     safe_log(f"  ✗ Failed to restore job {job_id}: {e}")
@@ -270,11 +282,11 @@ def restore_jobs_from_database():
                 continue
 
             # Skip if already restored from disk
-            if job_id in jobs:
+            if job_store.contains(job_id):
                 continue
 
             # Restore job from database record
-            jobs[job_id] = {
+            job_store.create(job_id, {
                 'status': 'completed',
                 'filename': record.get('pdf_name', 'unknown.pdf'),
                 'uploaded_at': record.get('created_at', ''),
@@ -286,7 +298,7 @@ def restore_jobs_from_database():
                 'user_id': record.get('user_id', ''),
                 'zip_storage_key': record.get('zip_storage_key'),
                 'metadata_storage_key': record.get('metadata_storage_key'),
-            }
+            })
 
             restored_count += 1
             safe_log(f"  ✓ Restored job from DB: {job_id} ({record.get('skills_count', 0)} skills)")
@@ -379,14 +391,14 @@ def process_pdf(job_id, pdf_path, language, user_id):
 
     # Define progress callback function
     def update_progress(progress, step):
-        """Update job progress in jobs dictionary"""
-        # Check if job should be stopped
-        if jobs.get(job_id, {}).get('should_stop', False):
+        """Update job progress through the job store."""
+        # Cancelled/stopped/deleted: signal the pipeline to stop
+        if job_store.is_cancelled(job_id) or not job_store.update(
+            job_id, progress=progress, current_step=step
+        ):
             safe_log(f"[Process] Job {job_id} stop requested at {progress}%")
             return False  # Signal to stop
 
-        jobs[job_id]['progress'] = progress
-        jobs[job_id]['current_step'] = step
         safe_log(f"[Process] Job {job_id}: {step} (progress: {progress}%)")
         return True  # Continue processing
 
@@ -403,21 +415,23 @@ def process_pdf(job_id, pdf_path, language, user_id):
             output_dir.mkdir(exist_ok=True)
 
         # Initialize pipeline with progress callback
-        jobs[job_id]['status'] = 'processing'
-        jobs[job_id]['current_step'] = '正在初始化处理流程...'
-        jobs[job_id]['progress'] = 5
+        if not job_store.set_status(
+            job_id, 'processing', current_step='正在初始化处理流程...', progress=5
+        ):
+            safe_log(f"[Process] Job {job_id} no longer active, aborting")
+            return
         safe_log(f"[Process] Job {job_id}: Starting pipeline (progress: 5%)")
 
         # Check if should stop before starting
-        if jobs[job_id].get('should_stop', False):
-            jobs[job_id]['status'] = 'stopped'
-            jobs[job_id]['current_step'] = '已手动停止'
+        if job_store.is_cancelled(job_id):
+            job_store.set_status(job_id, 'stopped', current_step='已手动停止')
             safe_log(f"[Process] Job {job_id} stopped before starting")
             return
 
         # Create pipeline instance with progress callback
         # Use original filename (without extension) as book title
-        original_filename = jobs[job_id].get('original_filename', jobs[job_id]['filename'])
+        job = job_store.get(job_id) or {}
+        original_filename = job.get('original_filename') or job.get('filename', 'unknown')
         book_title = Path(original_filename).stem
         pipeline = PDF2SkillsPipeline(
             pdf_path,
@@ -438,41 +452,50 @@ def process_pdf(job_id, pdf_path, language, user_id):
         safe_log(f"[Process] Pipeline returned {len(results.get('skills', []))} skills")
 
         # Check if should stop after pipeline run
-        if jobs[job_id].get('should_stop', False):
-            jobs[job_id]['status'] = 'stopped'
-            jobs[job_id]['current_step'] = '已手动停止'
+        if job_store.is_cancelled(job_id):
+            job_store.set_status(job_id, 'stopped', current_step='已手动停止')
             safe_log(f"[Process] Job {job_id} stopped after pipeline run")
             return
 
         # Update progress
-        jobs[job_id]['current_step'] = '正在保存生成的技能包...'
-        jobs[job_id]['progress'] = 90
+        if not job_store.update(
+            job_id, current_step='正在保存生成的技能包...', progress=90
+        ):
+            safe_log(f"[Process] Job {job_id} no longer active, skipping save")
+            return
         safe_log(f"[Process] Job {job_id}: Saving skills (progress: 90%)")
 
         pipeline.save_results(results)
 
         # Create ZIP file
-        jobs[job_id]['current_step'] = '正在打包下载文件...'
-        jobs[job_id]['progress'] = 95
+        if not job_store.update(
+            job_id, current_step='正在打包下载文件...', progress=95
+        ):
+            safe_log(f"[Process] Job {job_id} no longer active, skipping zip")
+            return
         safe_log(f"[Process] Job {job_id}: Creating ZIP (progress: 95%)")
 
         zip_path = output_dir / 'skills_output.zip'
         create_zip(output_dir, zip_path, exclude=['skills_output.zip'])
 
-        # Complete
-        jobs[job_id]['status'] = 'completed'
-        jobs[job_id]['progress'] = 100
-        jobs[job_id]['current_step'] = '处理完成'
-        jobs[job_id]['output_file'] = str(zip_path)
-        jobs[job_id]['download_url'] = f'/download/{job_id}'
-        jobs[job_id]['total_skills'] = results['stages']['generation']['skills']
+        # Complete (terminal: later writes are dropped by the store)
+        if not job_store.set_status(
+            job_id,
+            'completed',
+            progress=100,
+            current_step='处理完成',
+            output_file=str(zip_path),
+            download_url=f'/download/{job_id}',
+            total_skills=results['stages']['generation']['skills'],
+        ):
+            safe_log(f"[Process] Job {job_id} was stopped/deleted before completion")
+            return
 
         safe_log(f"[Process] Job {job_id} completed: {results['stages']['generation']['skills']} skills generated")
         
         # Upload outputs to S3 for persistent storage
         s3_keys = {}
         try:
-            jobs[job_id]['current_step'] = '正在上传到云端存储...'
             s3_keys = upload_job_outputs(user_id, job_id, output_dir)
             safe_log(f"[S3] Job {job_id}: uploaded {len(s3_keys)} files to S3")
         except Exception as s3_error:
@@ -498,16 +521,17 @@ def process_pdf(job_id, pdf_path, language, user_id):
                     skills_data = json.load(f)
             
             # Create user skill record with S3 keys
+            job = job_store.get(job_id) or {}
             skill_record = {
                 'user_id': user_id,
                 'job_id': job_id,
-                'pdf_name': jobs[job_id].get('original_filename', jobs[job_id]['filename']),
+                'pdf_name': job.get('original_filename') or job.get('filename', 'unknown'),
                 'skills_count': results['stages']['generation']['skills'],
                 'skills_data': skills_data,
                 'status': 'completed',
                 'zip_storage_key': s3_keys.get('zip_key'),
                 'metadata_storage_key': s3_keys.get('metadata_key'),
-                'original_file_storage_key': jobs[job_id].get('original_s3_key'),
+                'original_file_storage_key': job.get('original_s3_key'),
             }
             
             client.table('user_skills').insert(skill_record).execute()
@@ -531,11 +555,15 @@ def process_pdf(job_id, pdf_path, language, user_id):
     except Exception as e:
         import traceback
         import shutil
-        error_msg = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-        jobs[job_id]['status'] = 'failed'
-        jobs[job_id]['error'] = error_msg
-        jobs[job_id]['current_step'] = '处理出错'
-        safe_log(f"Error in process_pdf: {error_msg}")
+        # 完整 traceback 只进服务端日志，对外仅保留通用错误摘要
+        error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
+        job_store.set_status(
+            job_id,
+            'failed',
+            error=PUBLIC_ERROR_MESSAGE,
+            current_step='处理出错',
+        )
+        safe_log(f"Error in process_pdf: {error_detail}")
 
         # Clean up partial output files to save disk space
         try:
@@ -639,7 +667,7 @@ def upload_pdf():
         language = request.form.get('language', 'en')
 
         # Create job entry with user info
-        jobs[job_id] = {
+        job_store.create(job_id, {
             'status': 'queued',
             'filename': filename,
             'original_filename': file.filename,
@@ -647,17 +675,16 @@ def upload_pdf():
             'progress': 0,
             'current_step': 'Waiting to start...',
             'language': language,
-            'thread': None,  # Store thread reference
             'should_stop': False,  # Flag to stop processing
             'user_id': user_id,  # Store user ID (ownership marker)
             'original_s3_key': original_s3_key  # S3 key for original file
-        }
+        })
 
         # Start processing in background thread
         thread = threading.Thread(target=process_pdf, args=(job_id, file_path, language, user_id))
         thread.daemon = True
         thread.start()
-        jobs[job_id]['thread'] = thread
+        job_store.register_thread(job_id, thread)
 
         # Admin accounts don't consume quota
         shown_remaining = -1 if is_admin(user_info) else (remaining_tasks - 1)
@@ -675,9 +702,10 @@ def upload_pdf():
 @app.route('/api/status/<job_id>')
 def get_status(job_id):
     """Get job status. Robust to server restarts."""
-    if job_id not in jobs:
+    job = job_store.get(job_id)
+    if job is None:
         safe_log(f"[Status] Job not found: {job_id}")
-        safe_log(f"[Status] Current jobs: {list(jobs.keys())}")
+        safe_log(f"[Status] Current jobs: {list(job_store.list_jobs().keys())}")
 
         # Check if this is an orphaned job (output directory exists but job not in memory)
         output_dir = OUTPUT_FOLDER / job_id
@@ -691,7 +719,7 @@ def get_status(job_id):
                         metadata = json.load(f)
 
                     # Restore job to memory
-                    jobs[job_id] = {
+                    job_store.create(job_id, {
                         'status': 'completed',
                         'filename': metadata.get('source', Path(metadata.get('source', '')).name),
                         'uploaded_at': metadata.get('generated_at', ''),
@@ -700,7 +728,10 @@ def get_status(job_id):
                         'output_file': str(output_dir / 'skills_output.zip'),
                         'download_url': f'/download/{job_id}',
                         'total_skills': metadata.get('total_skills', 0)
-                    }
+                    })
+                    job = job_store.get(job_id)
+                    if job is None:
+                        return jsonify({'error': 'Job not found'}), 404
 
                     safe_log(f"[Status] ✓ Restored job: {job_id}")
 
@@ -710,9 +741,9 @@ def get_status(job_id):
                         'status': 'completed',
                         'progress': 100,
                         'current_step': '处理完成',
-                        'filename': jobs[job_id]['filename'],
-                        'download_url': jobs[job_id]['download_url'],
-                        'total_skills': jobs[job_id]['total_skills']
+                        'filename': job['filename'],
+                        'download_url': job['download_url'],
+                        'total_skills': job['total_skills']
                     })
                 except Exception as e:
                     safe_log(f"[Status] Failed to restore job {job_id}: {e}")
@@ -730,7 +761,6 @@ def get_status(job_id):
 
         return jsonify({'error': 'Job not found'}), 404
 
-    job = jobs[job_id]
     response = {
         'job_id': job_id,
         'status': job['status'],
@@ -744,7 +774,8 @@ def get_status(job_id):
         response['download_url'] = job['download_url']
 
     if job['status'] == 'failed':
-        response['error'] = job.get('error', 'Unknown error')
+        # 对外只给通用摘要，不泄露 traceback / 内部路径
+        response['error'] = PUBLIC_ERROR_MESSAGE
 
     return jsonify(response)
 
@@ -756,75 +787,70 @@ def stop_job(job_id):
     """
     safe_log(f"[Stop] Attempting to stop job: {job_id}")
 
-    if job_id not in jobs:
+    job = job_store.get(job_id)
+
+    if job is None:
         safe_log(f"[Stop] ✗ Job {job_id} not found")
         # Check if output directory exists (might be an orphaned job from server restart)
         output_dir = OUTPUT_FOLDER / job_id
         if output_dir.exists():
             safe_log(f"[Stop] Found orphaned job directory, marking as stopped")
             # Create a minimal job entry to allow deletion
-            jobs[job_id] = {
+            job_store.create(job_id, {
                 'status': 'stopped',
                 'progress': 0,
                 'current_step': 'Stopped (server restarted)',
                 'filename': 'unknown',
-                'thread': None,
                 'should_stop': True
-            }
+            })
             return jsonify({'success': True, 'job_id': job_id, 'message': 'Job marked as stopped (server restart detected)'})
 
         return jsonify({'error': 'Job not found'}), 404
-
-    job = jobs[job_id]
 
     if job['status'] not in ['queued', 'processing']:
         safe_log(f"[Stop] Job {job_id} cannot be stopped (status: {job['status']})")
         return jsonify({'error': 'Job cannot be stopped (status: {})'.format(job['status'])}), 400
 
-    # Set stop flag
-    job['should_stop'] = True
-    job['status'] = 'stopped'
-    job['current_step'] = '已手动停止'
+    # 协作式取消：原子置取消标记 + stopped（终态冻结，线程之后无法改回 completed）
+    if not job_store.request_stop(job_id):
+        current = job_store.get(job_id)
+        status = current['status'] if current else 'unknown'
+        safe_log(f"[Stop] Job {job_id} cannot be stopped (status: {status})")
+        return jsonify({'error': 'Job cannot be stopped (status: {})'.format(status)}), 400
+
+    # 通知工作线程并等待其退出；超时也不阻塞接口返回
+    job_store.wait_for_exit(job_id, JOB_CANCEL_TIMEOUT)
 
     safe_log(f"[Stop] ✓ Job {job_id} stopped by user")
 
     return jsonify({'success': True, 'job_id': job_id})
-
-    # Set stop flag
-    job['should_stop'] = True
-    job['status'] = 'stopped'
-    job['current_step'] = '已手动停止'
-    safe_log(f"[Stop] Job {job_id} stopped by user")
-
-    return jsonify({
-        'job_id': job_id,
-        'status': 'stopped',
-        'message': 'Job stopped successfully'
-    })
 
 @app.route('/api/delete/<job_id>', methods=['DELETE'])
 def delete_job(job_id):
     """
     Delete a job and its files.
     This function is robust to server restarts - it will clean up files
-    even if the job is not in the jobs dictionary.
+    even if the job is not in the job store.
     """
-    job_found = job_id in jobs
-    job = jobs.get(job_id)
+    job = job_store.get(job_id)
+    job_found = job is not None
 
     safe_log(f"[Delete] Attempting to delete job: {job_id}")
-    safe_log(f"[Delete] Job in jobs dict: {job_found}")
+    safe_log(f"[Delete] Job in store: {job_found}")
 
     if job_found:
-        # Stop the job if it's running
+        # 协作式取消：置标记 -> 通知线程 -> 带超时等待退出 -> 再清文件与记录
         if job['status'] in ['queued', 'processing']:
-            job['should_stop'] = True
-            job['status'] = 'stopped'
+            job_store.request_stop(job_id)
             safe_log(f"[Delete] Stopping running job {job_id}")
+        else:
+            job_store.request_cancel(job_id)
 
-        # Remove job from jobs dictionary first
-        del jobs[job_id]
-        safe_log(f"[Delete] Job {job_id} removed from jobs dict")
+        if not job_store.wait_for_exit(job_id, JOB_CANCEL_TIMEOUT):
+            safe_log(f"[Delete] Job {job_id} thread did not exit in {JOB_CANCEL_TIMEOUT}s")
+
+        job_store.delete(job_id)
+        safe_log(f"[Delete] Job {job_id} removed from store")
 
     # Always try to delete files, even if job not found
     # This handles the case where server restarted and job was lost from memory
@@ -899,8 +925,8 @@ def _request_user():
     return user_info, None
 
 def _resolve_job_owner(job_id):
-    """任务归属：优先内存 jobs，缺失时回退 user_skills 表按 job_id 查 user_id。"""
-    job = jobs.get(job_id)
+    """任务归属：优先内存 job store，缺失时回退 user_skills 表按 job_id 查 user_id。"""
+    job = job_store.get(job_id)
     if job and job.get('user_id'):
         return job['user_id']
     try:
@@ -989,8 +1015,8 @@ def download_result(job_id):
     output_file = None
     filename = 'skills_output.zip'
 
-    if job_id in jobs:
-        job = jobs[job_id]
+    job = job_store.get(job_id)
+    if job is not None:
         if job['status'] != 'completed':
             return jsonify({'error': 'Processing not completed'}), 400
         output_file = Path(job['output_file'])
@@ -1072,7 +1098,7 @@ def list_jobs():
     )
 
     serializable_jobs = []
-    for job_id, job in jobs.items():
+    for job_id, job in job_store.list_jobs().items():
         # 只返回属于当前用户的任务；无归属信息（如磁盘恢复的历史任务）不列出
         if job.get('user_id') != user_id:
             continue
@@ -1088,10 +1114,9 @@ def get_metadata(job_id):
     if denied:
         return denied
 
-    if job_id not in jobs:
+    job = job_store.get(job_id)
+    if job is None:
         return jsonify({'error': 'Job not found'}), 404
-
-    job = jobs[job_id]
 
     if job['status'] != 'completed':
         return jsonify({'error': 'Processing not completed'}), 400
@@ -1798,7 +1823,7 @@ def get_user_skills():
 
         # Also include processing/pending jobs from memory that are not yet in database
         completed_job_ids = {s['job_id'] for s in skills_list}
-        for job_id, job_data in jobs.items():
+        for job_id, job_data in job_store.list_jobs().items():
             if (job_data.get('user_id') == user_id and 
                 job_id not in completed_job_ids and
                 job_data.get('status') in ('processing', 'pending', 'queued')):
