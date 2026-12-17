@@ -6,7 +6,8 @@ pytest.mark.xfail(strict=True) 标记：
 - 一旦修复 -> 变为 XPASS，strict 模式下直接报错，提醒去掉 xfail 标记。
 修复 PR 只需让对应用例转绿并删除标记即可。
 
-R1（local_db 链式 update/delete 全表误伤）已修复，用例已转正为普通回归用例。
+R1（local_db 链式 update/delete 全表误伤）、R2（/api/jobs 未鉴权且泄露 token）
+已修复，用例已转正为普通回归用例。
 """
 
 import json
@@ -35,21 +36,18 @@ def test_local_db_chain_update_must_not_touch_other_rows(db_client, unique_id):
     assert bystander_rows[0]["total_tasks_used"] == 0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="红线 R2：GET /api/jobs 无鉴权，且把 jobs 中保存的 token 原样返回给任意访客",
-)
-def test_jobs_endpoint_must_not_expose_tokens(client, app_module):
+def test_jobs_endpoint_must_not_expose_tokens(client, app_module, dev_login):
+    token, user = dev_login()
     job_id = "redline-jobs-token"
     app_module.jobs[job_id] = {
         "status": "queued",
         "filename": "redline.pdf",
         "progress": 0,
-        "user_id": "redline-user",
+        "user_id": user["id"],
         "token": "secret-token-should-not-leak",
     }
     try:
-        resp = client.get("/api/jobs")
+        resp = client.get("/api/jobs", headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 200
         raw = json.dumps(resp.get_json(), ensure_ascii=False)
         assert "secret-token-should-not-leak" not in raw
