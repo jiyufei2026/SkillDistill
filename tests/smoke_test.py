@@ -3,7 +3,7 @@
 SkillDistill 最小冒烟测试（离线本地模式）
 
 前置条件：
-  1. 服务已启动，且使用离线配置：
+  1. 服务已启动，且使用离线配置（DEV_MODE 默认已为 false，必须显式打开）：
        USE_LOCAL_DB=true USE_LOCAL_STORAGE=true LOCAL_DATA_DIR=<可写目录> DEV_MODE=true
   2. 依赖已安装（requirements.txt，含 requests / reportlab）
 
@@ -59,7 +59,9 @@ class SmokeTest(unittest.TestCase):
         )
         assert resp.status_code == 200, resp.text
         body = resp.json()
-        assert body.get("dev_mode") is True, body
+        assert body.get("dev_mode") is True, (
+            f"服务未以 DEV_MODE=true 启动（DEV_MODE 默认已改为 false）: {body}"
+        )
         assert body.get("dev_code") == "123456", body
 
         resp = requests.post(
