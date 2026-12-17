@@ -72,8 +72,8 @@ from storage.s3_storage import (
 import random
 from datetime import datetime, timedelta
 
-# Enable dev mode for testing (set to False in production)
-DEV_MODE = os.getenv('DEV_MODE', 'true').lower() == 'true'
+# Enable dev mode for testing (default false: dev-only behaviors must be opted in)
+DEV_MODE = os.getenv('DEV_MODE', 'false').lower() == 'true'
 
 
 def _normalize_phone(phone: str) -> str:
