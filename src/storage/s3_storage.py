@@ -209,30 +209,18 @@ def generate_download_url(s3_key: str, expire_time: int = 86400) -> Optional[str
     Returns:
         Presigned URL string, or None if generation failed
     """
-    # Local mode: return a Flask route URL
+    # Local mode: reuse the app's local download route
     if _use_local_storage():
         try:
-            from flask import send_file
-            from app import app
+            from flask import current_app, url_for
 
-            # Register a local download route if not already registered
-            route_key = f"local_download_{hash(s3_key) % 100000}"
-            if route_key not in [r.endpoint for r in app.url_map.iter_rules()]:
-                local_root = _local_storage_root()
-                file_path = local_root / s3_key
+            # Flask 在首个请求之后禁止 add_url_rule，动态注册会破坏下载链路；
+            # 这里直接复用 app.py 已注册的 /api/local-download/<path:filename> 路由
+            if "local_download" not in current_app.view_functions:
+                safe_log("[LocalStorage] local_download route is not registered")
+                return None
 
-                def _local_download(path=file_path):
-                    if not path.exists():
-                        return "File not found", 404
-                    return send_file(str(path), as_attachment=True)
-
-                app.add_url_rule(
-                    f"/api/local-download/{s3_key}",
-                    endpoint=route_key,
-                    view_func=_local_download,
-                )
-
-            url = f"/api/local-download/{s3_key}"
+            url = url_for("local_download", filename=s3_key)
             safe_log(f"[LocalStorage] Generated local download URL: {url}")
             return url
         except Exception as e:

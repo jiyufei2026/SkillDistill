@@ -96,6 +96,17 @@ active_tokens = {}
 
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+# Safe logging function to prevent BrokenPipeError in background processes
+def safe_log(msg: str):
+    """Safe logging that won't crash on BrokenPipeError."""
+    try:
+        app.logger.info(msg)
+    except (BrokenPipeError, OSError):
+        pass
+    except Exception:
+        pass
+
 # Secret key: read from env, or generate and persist to file
 import secrets
 _secret_file = Path("data") / ".secret_key"
@@ -114,16 +125,6 @@ else:
 # Configure logging to reduce noise
 import logging
 from logging.handlers import RotatingFileHandler
-
-# Safe logging function to prevent BrokenPipeError in background processes
-def safe_log(msg: str):
-    """Safe logging that won't crash on BrokenPipeError."""
-    try:
-        app.logger.info(msg)
-    except (BrokenPipeError, OSError):
-        pass
-    except Exception:
-        pass
 
 # Set Werkzeug (Flask's WSGI server) log level to WARNING to reduce log noise
 logging.getLogger('werkzeug').setLevel(logging.WARNING)
@@ -922,7 +923,8 @@ def download_result(job_id):
 def local_download(filename):
     """General local file download route (for local storage mode)."""
     from pathlib import Path
-    local_root = (Path("data") / "storage").resolve()
+    # 与 s3_storage 的本地存储根目录保持一致，支持 LOCAL_DATA_DIR 自定义
+    local_root = (Path(os.getenv("LOCAL_DATA_DIR", "data")) / "storage").resolve()
     file_path = (local_root / filename).resolve()
 
     # Security check: ensure the resolved path is still inside local_root
