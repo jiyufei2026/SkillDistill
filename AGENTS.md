@@ -17,6 +17,8 @@ PDF/EPUB 转 Skills 的 Web 应用，支持文件上传、AI 处理生成知识�
 # 安装依赖
 pip install -r requirements.txt
 
+# DEV_MODE 默认 false（未设置即生产模式），开发调试需显式开启
+
 # 开发模式启动 (固定验证码 123456)
 DEV_MODE=true python3 app.py
 
@@ -53,6 +55,7 @@ DEV_MODE=false python3 app.py
 - **Skill 生成**: 章节检测 → 语义密度分析 → LLM 生成结构化 Skill
 - **认证流程**: 开发模式用固定验证码，生产模式用阿里云短信
 - **任务配额**: 新用户默认 10 个免费任务
+- **管理员**: 由环境变量 `ADMIN_PHONES`（逗号分隔的完整手机号）显式配置；未配置时没有管理员
 - **日志安全**: 使用 `safe_log()` 替代 `print()`，防止后台进程 BrokenPipeError
 - **持久化存储**: 处理结果双写——本地 /tmp + S3 对象存储，数据库存储 S3 key
   - 本地文件用于即时访问和热数据处理
@@ -63,7 +66,7 @@ DEV_MODE=false python3 app.py
 
 ## 配置文件
 - `.env` - 环境变量 (不提交到 Git)
-- `.env.example` - 配置模板
+- 如需本地覆盖可自建 `.env`
 
 ## 常见问题
 - **BrokenPipeError**: 已通过 `safe_log()` 修复，不要在后台进程中使用 `print()`

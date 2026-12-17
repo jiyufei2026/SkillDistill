@@ -683,17 +683,20 @@ token 在调用 `/api/auth/verify-code` 登录成功后获取。
 
 管理员账号拥有无限任务配额，`remaining_tasks` 返回 `-1`。管理员上传不消耗配额。
 
+管理员由环境变量 `ADMIN_PHONES`（逗号分隔的完整手机号，如 `13800138000,13900139000`）显式配置；未配置时没有管理员。
+
 ---
 
 ### 5.4 开发模式
 
-环境变量 `DEV_MODE=true` 时进入开发模式：
+`DEV_MODE` 默认 `false`（未显式设置即生产模式）。环境变量 `DEV_MODE=true` 时进入开发模式：
 
 - 验证码固定为 `123456`，发送验证码接口直接在响应中返回
 - 不依赖阿里云短信服务
-- token 格式为 `dev_token_dev_user_<phone>`，非 JWT
+- token 格式为 `dev_token_dev_user__86<phone>`，非 JWT
+- 该 token 仅在 `DEV_MODE=true` 时被接受，其它环境一律返回 401；即使在开发模式，后缀也必须能还原出合法手机号（空后缀、乱码同样拒绝）
 
-生产模式（`DEV_MODE=false`）：
+生产模式（`DEV_MODE=false`，默认）：
 
 - 通过阿里云短信发送真实验证码
 - 验证码有效期 300 秒，最多尝试 3 次
