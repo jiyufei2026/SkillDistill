@@ -1,0 +1,218 @@
+"""归属持久化与三条恢复路径的用例（阶段 4 切片 1）。
+
+覆盖 docs/storage-consistency.md §4 的验收点：
+- 打包后、上传前把 user_id 写进 metadata.json，但 ZIP 内的 metadata 保持原样；
+- 磁盘恢复带出 user_id，恢复任务出现在所属用户的 /api/jobs；
+- DB 行缺失时按 metadata 归属鉴权（本人 200、他人 403）；
+- 无归属（legacy）任务不列出、非管理员 403、管理员可下载；
+- 伪造含 `/` 的 user_id token 一律 401 且不产生错位存储路径。
+"""
+
+import io
+import json
+import os
+import shutil
+import time
+import uuid
+import zipfile
+from pathlib import Path
+
+
+def _wait_job(client, job_id, timeout=300):
+    """轮询任务直到进入终态，返回最后一次状态体。"""
+    deadline = time.time() + timeout
+    status = None
+    while time.time() < deadline:
+        resp = client.get(f"/api/status/{job_id}")
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        status = resp.get_json()
+        if status["status"] in ("completed", "failed", "stopped"):
+            return status
+        time.sleep(0.5)
+    raise AssertionError(f"任务未在 {timeout}s 内结束: {status}")
+
+
+def _make_output_dir(app_module, job_id, metadata, with_zip=True):
+    """按完成态造输出目录：metadata.json + SKILL.md + skills_output.zip。"""
+    output_dir = app_module.OUTPUT_FOLDER / job_id
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "metadata.json").write_text(
+        json.dumps(metadata, ensure_ascii=False), encoding="utf-8"
+    )
+    (output_dir / "SKILL.md").write_text("# demo skill\n", encoding="utf-8")
+    if with_zip:
+        with zipfile.ZipFile(output_dir / "skills_output.zip", "w") as zf:
+            zf.writestr("SKILL.md", "# demo skill\n")
+    return output_dir
+
+
+def _cleanup(app_module, job_id):
+    app_module.job_store.delete(job_id)
+    shutil.rmtree(app_module.OUTPUT_FOLDER / job_id, ignore_errors=True)
+
+
+def _auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _listed_job_ids(client, token):
+    resp = client.get("/api/jobs", headers=_auth(token))
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    return [item["job_id"] for item in resp.get_json()]
+
+
+def test_upload_writes_ownership_into_metadata(client, app_module, dev_login, small_pdf):
+    """打包之后补写归属：热目录与对象存储都有，ZIP 内始终没有。"""
+    token, user = dev_login()
+    headers = _auth(token)
+    resp = client.post(
+        "/api/upload",
+        headers=headers,
+        data={"file": (io.BytesIO(small_pdf), "ownership.pdf"), "language": "en"},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    job_id = resp.get_json()["job_id"]
+
+    try:
+        status = _wait_job(client, job_id)
+        assert status["status"] == "completed", status
+
+        hot_metadata = json.loads(
+            (app_module.OUTPUT_FOLDER / job_id / "metadata.json").read_text(encoding="utf-8")
+        )
+        assert hot_metadata["job_id"] == job_id
+        assert hot_metadata["user_id"] == user["id"]
+
+        stored_metadata_path = (
+            Path(os.environ["LOCAL_DATA_DIR"])
+            / "storage"
+            / "skills"
+            / user["id"]
+            / job_id
+            / "metadata.json"
+        )
+        assert stored_metadata_path.exists(), "对象存储侧缺少 metadata.json"
+        stored_metadata = json.loads(stored_metadata_path.read_text(encoding="utf-8"))
+        assert stored_metadata["job_id"] == job_id
+        assert stored_metadata["user_id"] == user["id"]
+
+        with zipfile.ZipFile(app_module.OUTPUT_FOLDER / job_id / "skills_output.zip") as zf:
+            zipped_metadata = json.loads(zf.read("metadata.json").decode("utf-8"))
+        # 补写晚于打包：可转发的 ZIP 里不得出现用户标识
+        assert "user_id" not in zipped_metadata
+        assert "job_id" not in zipped_metadata
+    finally:
+        client.delete(f"/api/delete/{job_id}", headers=headers)
+
+
+def test_restore_from_disk_keeps_owner_in_jobs_list(client, app_module, dev_login):
+    """磁盘恢复的任务带 user_id，并出现在该用户的 /api/jobs。"""
+    token, user = dev_login()
+    job_id = f"owner-disk-{uuid.uuid4()}"
+    _make_output_dir(
+        app_module,
+        job_id,
+        {
+            "source": f"/tmp/pdf2skills_uploads/{job_id}_owner.pdf",
+            "total_skills": 1,
+            "job_id": job_id,
+            "user_id": user["id"],
+        },
+    )
+
+    try:
+        assert not app_module.job_store.contains(job_id)
+        app_module.restore_jobs_from_disk()
+
+        job = app_module.job_store.get(job_id)
+        assert job is not None, "磁盘恢复没有建出任务"
+        assert job["user_id"] == user["id"]
+        # 恢复时的展示名不应带上传临时目录与前缀
+        assert job["filename"] == "owner.pdf"
+
+        assert job_id in _listed_job_ids(client, token)
+    finally:
+        _cleanup(app_module, job_id)
+
+
+def test_metadata_owner_allows_owner_download_without_db_row(client, app_module, dev_login):
+    """DB 行缺失、仅 metadata 有归属时：本人可下载，他人 403。"""
+    token_a, user_a = dev_login()
+    token_b, _user_b = dev_login()
+    job_id = f"owner-meta-{uuid.uuid4()}"
+    _make_output_dir(
+        app_module,
+        job_id,
+        {"source": "book.pdf", "total_skills": 1, "job_id": job_id, "user_id": user_a["id"]},
+    )
+
+    try:
+        # 不写 user_skills 行：归属只能来自 metadata
+        app_module.restore_jobs_from_disk()
+        job = app_module.job_store.get(job_id)
+        assert job is not None
+        assert job["user_id"] == user_a["id"]
+
+        resp = client.get(f"/download/{job_id}", headers=_auth(token_a))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert resp.data.startswith(b"PK")
+
+        resp = client.get(f"/download/{job_id}", headers=_auth(token_b))
+        assert resp.status_code == 403
+    finally:
+        _cleanup(app_module, job_id)
+
+
+def test_restore_legacy_metadata_is_unowned(client, app_module, dev_login, app_env):
+    """无归属任务：不出现在任何用户列表，非管理员 403，管理员可下载。"""
+    admin_token, admin_user = dev_login()
+    other_token, _other_user = dev_login()
+    # 必须在两次登录之后再提升管理员，否则两个账号都会成为管理员
+    app_env(ADMIN_PHONES=admin_user["phone"])
+
+    job_id = f"owner-legacy-{uuid.uuid4()}"
+    _make_output_dir(app_module, job_id, {"source": "book.pdf", "total_skills": 1})
+
+    try:
+        app_module.restore_jobs_from_disk()
+        job = app_module.job_store.get(job_id)
+        assert job is not None
+        assert job.get("user_id") is None
+        assert job.get("owner_state") == "unknown"
+
+        assert client.get(f"/download/{job_id}", headers=_auth(other_token)).status_code == 403
+        for token in (admin_token, other_token):
+            assert job_id not in _listed_job_ids(client, token)
+
+        # 管理员可读，便于运维导出
+        resp = client.get(f"/download/{job_id}", headers=_auth(admin_token))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+    finally:
+        _cleanup(app_module, job_id)
+
+
+def test_forged_token_with_slash_is_rejected(client, app_module, small_pdf):
+    """含 `/` 的 user_id 一律 401，且不产生错位存储路径。"""
+    storage_root = Path(os.environ["LOCAL_DATA_DIR"]) / "storage"
+    forged_token = "dev_token_user_13800138000/../../../etc"
+
+    headers = _auth(forged_token)
+    assert client.get("/api/jobs", headers=headers).status_code == 401
+
+    resp = client.post(
+        "/api/upload",
+        headers=headers,
+        data={"file": (io.BytesIO(small_pdf), "forged.pdf"), "language": "en"},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 401
+
+    # 没有按伪造 user 段写出任何对象（含 uploads/ 原件）
+    offenders = []
+    if storage_root.exists():
+        for path in storage_root.rglob("*"):
+            relative = path.relative_to(storage_root)
+            if path.name == "forged.pdf" or "user_13800138000" in relative.parts:
+                offenders.append(str(relative))
+    assert not offenders, f"伪造 user_id 产生了存储路径: {offenders}"
