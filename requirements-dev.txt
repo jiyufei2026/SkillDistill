@@ -1,0 +1,2 @@
+# 测试专用依赖（生产运行时依赖仍在 requirements.txt，不在此声明）
+pytest>=8.0
