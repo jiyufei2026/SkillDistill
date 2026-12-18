@@ -55,9 +55,11 @@ def _git_status(repo_root):
 def test_quota_ledger_follows_local_data_dir_and_is_gitignored(app_module, dev_login):
     """台账含明文 user_id（手机号），落盘位置必须跟随 LOCAL_DATA_DIR 且被 git 忽略。"""
     # 路径约定与本地 DB / 本地存储一致：LOCAL_DATA_DIR 优先，未设置时退回 data/
-    assert app_module._QUOTA_LEDGER_FILE == Path(
-        os.environ["LOCAL_DATA_DIR"]
-    ) / "quota_reservations.json"
+    assert app_module._QUOTA_LEDGER_FILE == (
+        Path(os.environ["LOCAL_DATA_DIR"]) / "quota_reservations.json"
+    ).resolve()
+    # 导入期即定型为绝对路径：不能等到调用时再按当时 cwd 解析
+    assert app_module._QUOTA_LEDGER_FILE.is_absolute()
 
     ignored = subprocess.run(
         ["git", "check-ignore", "-v", "data/quota_reservations.json"],
@@ -76,17 +78,36 @@ def test_quota_ledger_follows_local_data_dir_and_is_gitignored(app_module, dev_l
     assert key_ignored.returncode == 0
 
 
-def test_quota_ledger_does_not_dirty_worktree(app_module, dev_login):
-    """跑一轮预占 / 结算后，工作树不因台账文件产生新的脏条目。"""
+def test_quota_ledger_does_not_dirty_worktree(app_module, dev_login, monkeypatch):
+    """台账落到仓库 data/ 下时也不能让工作树变脏（data/ 必须被忽略）。
+
+    默认路径跟随 LOCAL_DATA_DIR（tmp），那样断言"工作树不变"是空转；这里显式把
+    台账指到仓库内的 data/，让"漏掉 .gitignore 的 data/"这种变异真的能打红。
+    """
     _token, user = dev_login()
+    repo_data_dir = REPO_ROOT / "data"
+    repo_ledger = repo_data_dir / "quota_reservations.json"
+    dir_existed = repo_data_dir.exists()
+
+    monkeypatch.setattr(app_module, "_QUOTA_LEDGER_FILE", repo_ledger)
     before = _git_status(REPO_ROOT)
 
     job_id = f"quota-gitignore-{uuid.uuid4()}"
-    assert app_module._reserve_quota(job_id, user)[0] is True
-    assert _ledger(app_module).get(job_id) == user["id"], "台账应保留真实 id（归还时要用）"
-    assert app_module._refund_quota(job_id) is True
+    try:
+        assert app_module._reserve_quota(job_id, user)[0] is True
+        # 先证明台账确实写进了仓库目录，否则这条用例又变成空转
+        assert repo_ledger.exists(), "台账没有写到仓库 data/ 下，用例无效"
+        assert _ledger(app_module).get(job_id) == user["id"], "台账应保留真实 id（归还时要用）"
 
-    assert _git_status(REPO_ROOT) == before, "台账不该出现在 git status 里"
+        assert app_module._refund_quota(job_id) is True
+        assert _git_status(REPO_ROOT) == before, "台账不该出现在 git status 里"
+    finally:
+        repo_ledger.unlink(missing_ok=True)
+        if not dir_existed:
+            try:
+                repo_data_dir.rmdir()
+            except OSError:
+                pass
 
 
 def _user_row(db_client, user_id):

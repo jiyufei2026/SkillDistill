@@ -233,7 +233,11 @@ _QUOTA_CAS_RETRIES = 5
 # 少了它，进程重启会让所有在途任务「扣了不还」，而且没有任何恢复入口。
 # 路径跟随 LOCAL_DATA_DIR（本地存储 / 本地 DB 的同一约定），未设置时退回 data/；
 # data/ 已在 .gitignore 中（台账带明文 user_id，不能进仓库）。
-_QUOTA_LEDGER_FILE = Path(os.getenv("LOCAL_DATA_DIR") or "data") / "quota_reservations.json"
+# 导入期 resolve 定成绝对路径：否则每次调用按当时 cwd 解析，一旦运行期 chdir 或
+# LOCAL_DATA_DIR 配成相对值，启动恢复读 A、请求期写 B，"扣了不还" 会重新出现。
+_QUOTA_LEDGER_FILE = (
+    Path(os.getenv("LOCAL_DATA_DIR") or "data") / "quota_reservations.json"
+).resolve()
 
 
 class QuotaContentionError(RuntimeError):
