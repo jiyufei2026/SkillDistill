@@ -71,6 +71,15 @@ from storage.s3_storage import (
     storage_object_exists,
 )
 
+# 存储端口（阶段 4 切片 3）：统一后端接口、key/前缀校验与打码
+from storage.port import (
+    InvalidStorageKey,
+    get_storage,
+    job_prefixes,
+    local_storage_root,
+    mask_key as _mask_storage_key_port,
+)
+
 # SMS integration
 import random
 from datetime import datetime, timedelta
@@ -602,11 +611,137 @@ def _mask_uid(value):
 
 
 def _mask_storage_key(key):
-    """存储 key 脱敏：保留 `skills|uploads/{user}/{job}/file` 布局，只把 user 段打码。"""
-    parts = str(key or '').split('/')
-    if len(parts) >= 3 and parts[1]:
-        parts[1] = _mask_uid(parts[1])
-    return '/'.join(parts)
+    """存储 key 脱敏：保留 `skills|uploads/{user}/{job}/file` 布局，只把 user 段打码。
+
+    与 `storage.port.mask_key` 同一实现，避免两处打码规则漂移。
+    """
+    return _mask_storage_key_port(key)
+
+
+# ============================================================================
+# 对象删除与失败清单（阶段 4 切片 3，见 docs/storage-consistency.md §5.2/§5.3）
+# 顺序固定：先删对象 → 写失败清单 → 再删 DB 行 → 最后 job_store.delete。
+# 对象删不干净时保留 DB 行，避免「DB 删了、对象还在」的孤儿无从追溯。
+# ============================================================================
+
+_STORAGE_FAILURES_FILE = 'storage_gc_failures.jsonl'
+
+
+def _storage_failures_path():
+    """失败清单路径：跟随 LOCAL_DATA_DIR（默认 data/，已在 .gitignore 中）。"""
+    return Path(os.getenv('LOCAL_DATA_DIR') or 'data') / _STORAGE_FAILURES_FILE
+
+
+def _mask_error_text(text, owner_id):
+    """把任意文本里出现的完整 owner 替换为打码形态。
+
+    `mask_key` 只按 `split('/')[1]` 定位 user 段，只有错误串恰好以
+    `skills|uploads` 开头时才成立；`OSError` 自带的绝对路径（本地权限/IO 失败）
+    与 `s3://bucket/...` 形态都会让 user 段落到别的下标而漏掉。
+    调用点都拿得到 owner，直接做子串替换，不需要正则。
+    """
+    masked = str(text or '')
+    owner = str(owner_id) if owner_id else ''
+    if owner and owner in masked:
+        masked = masked.replace(owner, _mask_uid(owner))
+    return masked
+
+
+def _record_storage_failure(op, target, job_id, error, backend='', owner_id=None):
+    """向失败清单追加一行 JSON；返回脱敏后的错误文本，供日志复用。
+
+    写不进去只记日志，不影响接口返回。`error` 里可能带完整绝对路径或
+    `s3://bucket/...`（含 user_id），入库前必须按 owner 做替换。
+    """
+    error_text = _mask_error_text(error, owner_id)[:300]
+    entry = {
+        'ts': datetime.now().isoformat(timespec='seconds'),
+        'backend': backend or '-',
+        'op': op,
+        'target': _mask_storage_key(target),
+        'job_id': job_id,
+        'error': error_text,
+    }
+    try:
+        path = _storage_failures_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    except Exception as e:
+        safe_log(f"[Storage] failure_list_unwritable job={job_id} error={type(e).__name__}")
+    return error_text
+
+
+def _delete_job_objects(job_id, owner_id, keys):
+    """删除任务的全部对象：key 并集 + skills/uploads 前缀；返回 (deleted, failed)。
+
+    - 前缀仅在 owner 与 job 都通过 key 段校验时删除；否则记 `prefix_unresolved`
+      并退化为只按键删除，不猜 owner（§5.2）；
+    - 单条失败不中断，聚合写入失败清单，供人工排查（失败对象的自动重试不存在，
+      目前只能人工按清单处理）。
+    """
+    storage = get_storage()
+    deleted = 0
+    failed = 0
+    targets = [key for key in dict.fromkeys(keys or []) if key]
+
+    if targets:
+        try:
+            report = storage.delete(targets)
+        except Exception as e:
+            failed += len(targets)
+            _record_storage_failure(
+                'delete', f'keys={len(targets)}', job_id, e, storage.backend, owner_id
+            )
+            safe_log(
+                f"[Storage][delete] backend={storage.backend} job={job_id} "
+                f"op=delete failed={type(e).__name__}"
+            )
+        else:
+            deleted += report.deleted
+            for target, error in report.failed:
+                failed += 1
+                error_text = _record_storage_failure(
+                    'delete', target, job_id, error, storage.backend, owner_id
+                )
+                safe_log(
+                    f"[Storage][delete] backend={storage.backend} op=delete "
+                    f"key={_mask_storage_key(target)} job={job_id} failed={error_text}"
+                )
+
+    try:
+        prefixes = job_prefixes(owner_id, job_id)
+    except InvalidStorageKey:
+        prefixes = ()
+        safe_log(
+            f"[Storage][delete] job={job_id} prefix_unresolved owner={_mask_uid(owner_id)}"
+        )
+
+    for prefix in prefixes:
+        try:
+            report = storage.delete_prefix(prefix)
+        except Exception as e:
+            failed += 1
+            _record_storage_failure('prefix', prefix, job_id, e, storage.backend, owner_id)
+            safe_log(
+                f"[Storage][delete] backend={storage.backend} op=prefix "
+                f"prefix={_mask_storage_key(prefix)} job={job_id} failed={type(e).__name__}"
+            )
+            continue
+        deleted += report.deleted
+        for target, error in report.failed:
+            failed += 1
+            error_text = _record_storage_failure(
+                'prefix', target or prefix, job_id, error, storage.backend, owner_id
+            )
+            safe_log(
+                f"[Storage][delete] backend={storage.backend} op=prefix "
+                f"prefix={_mask_storage_key(target or prefix)} job={job_id} failed={error_text}"
+            )
+
+    safe_log(f"[Storage][delete] job={job_id} deleted={deleted} failed={failed}")
+    return deleted, failed
+
 
 
 def _fetch_skill_row(job_id, breaker=None):
@@ -1110,13 +1245,23 @@ def process_pdf(job_id, pdf_path, language, user_id):
         db_saved = False
 
         def rollback_persistence():
-            """删除/停止与收尾竞争时，补偿已写入的 DB 行、配额与 S3 对象。"""
+            """删除/停止与收尾竞争时，补偿已写入的 DB 行、配额与对象。"""
             _rollback_user_skill(client, job_id, user_id, db_saved)
             if s3_keys:
                 try:
                     delete_job_files(list(s3_keys.values()))
                 except Exception as cleanup_error:
                     safe_log(f"[Cleanup] Job {job_id}: failed to delete S3 outputs: {cleanup_error}")
+            # 原始上传对象不在 s3_keys 里，且可能只上传了一半：按 skills/uploads
+            # 两个前缀清理，避免停止/失败任务的对象长期残留（补 S5）。
+            try:
+                for prefix in job_prefixes(user_id, job_id):
+                    get_storage().delete_prefix(prefix)
+            except Exception as cleanup_error:
+                safe_log(
+                    f"[Cleanup] Job {job_id}: failed to delete storage prefixes: "
+                    f"{type(cleanup_error).__name__}"
+                )
 
         try:
             client = get_supabase_client(use_service_role=True)
@@ -1327,6 +1472,21 @@ def upload_pdf():
             }):
                 safe_log(f"[Upload] Failed to create job entry: {job_id}")
                 _refund_quota(job_id)
+                # 建任务失败：已上传的原件与热文件都要清掉，否则对象与 /tmp 双孤儿（补 S3）
+                try:
+                    if original_s3_key:
+                        delete_job_files([original_s3_key])
+                    _skills_prefix, uploads_prefix = job_prefixes(user_id, job_id)
+                    get_storage().delete_prefix(uploads_prefix)
+                except Exception as cleanup_error:
+                    safe_log(
+                        f"[Upload] Cleanup after create failure failed: "
+                        f"{type(cleanup_error).__name__}"
+                    )
+                try:
+                    file_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return jsonify({'error': 'Failed to create job'}), 500
 
             # Start processing in background thread
@@ -1575,34 +1735,57 @@ def delete_job(job_id):
             except Exception as e:
                 safe_log(f"[Delete] ✗ Failed to delete uploaded file: {e}")
 
-    # Delete S3 files (job snapshot + database record, deduplicated).
-    # 快照里的 original_s3_key 在 DB 记录缺失时也必须清理，否则会留下孤儿对象。
+    # 对象删除（阶段 4 切片 3）：先取 DB 行拿 key，再删对象，最后删 DB 行。
+    # 旧顺序先删行再删对象：对象删除失败时 key 已随行消失，孤儿无从追溯（S13/S14）。
     s3_keys_to_delete = []
     if job and job.get('original_s3_key'):
         s3_keys_to_delete.append(job['original_s3_key'])
+
+    client = None
+    row = None
+    db_reachable = False
     try:
         client = get_supabase_client(use_service_role=True)
-        skill_response = client.table('user_skills').select('zip_storage_key, metadata_storage_key, original_file_storage_key').eq('job_id', job_id).execute()
+        skill_response = client.table('user_skills').select(
+            'zip_storage_key, metadata_storage_key, original_file_storage_key, user_id'
+        ).eq('job_id', job_id).execute()
+        db_reachable = True
         if skill_response.data:
-            record = skill_response.data[0]
+            row = skill_response.data[0]
             for key_field in ['zip_storage_key', 'metadata_storage_key', 'original_file_storage_key']:
-                key = record.get(key_field)
+                key = row.get(key_field)
                 if key and key not in s3_keys_to_delete:
                     s3_keys_to_delete.append(key)
-
-            # Delete database record
-            client.table('user_skills').delete().eq('job_id', job_id).execute()
-            safe_log(f"[Delete] Deleted database record for job {job_id}")
     except Exception as e:
-        safe_log(f"[Delete] S3/database cleanup error (non-fatal): {e}")
-    finally:
-        if s3_keys_to_delete:
+        # DB 查询失败不再阻断前缀删除：owner 还能从快照/内存记录解析（修 S14）
+        safe_log(f"[Delete] Database lookup failed (non-fatal): {type(e).__name__}")
+
+    owner_id = (job or {}).get('user_id')
+    if not owner_id and row is not None:
+        owner_id = _owner_from_db_row(row)
+    if not owner_id and row is None:
+        owner_id = _resolve_job_owner(job_id)
+
+    objects_deleted, object_failures = _delete_job_objects(
+        job_id, owner_id, s3_keys_to_delete
+    )
+    if objects_deleted:
+        files_deleted = True
+
+    # 对象全部删净才删 DB 行：有失败时保留记录，避免「DB 删了、对象还在」，
+    # 失败清单已写入 storage_gc_failures.jsonl，供人工排查；重试目前是人工动作。
+    if db_reachable and row is not None:
+        if object_failures:
+            safe_log(
+                f"[Delete] Keep user_skills row for retry: job={job_id} "
+                f"failures={object_failures}"
+            )
+        else:
             try:
-                deleted_count = delete_job_files(s3_keys_to_delete)
-                safe_log(f"[Delete] Deleted {deleted_count} S3 files for job {job_id}")
-            except Exception as cleanup_error:
-                # 清理失败不能让 store 记录残留
-                safe_log(f"[Delete] S3 cleanup failed (non-fatal): {cleanup_error}")
+                client.table('user_skills').delete().eq('job_id', job_id).execute()
+                safe_log(f"[Delete] Deleted database record for job {job_id}")
+            except Exception as e:
+                safe_log(f"[Delete] Failed to delete database record (non-fatal): {type(e).__name__}")
 
     # 文件清理完成后再移除 store 记录：避免“记录已删、文件还在”的复活窗口。
     # 无条件删除，覆盖 /api/status 在 delete 取快照后并发恢复记录的窄窗口。
@@ -1968,9 +2151,8 @@ def local_download(filename):
     if denied:
         return denied
 
-    from pathlib import Path
-    # 与 s3_storage 的本地存储根目录保持一致，支持 LOCAL_DATA_DIR 自定义
-    local_root = (Path(os.getenv("LOCAL_DATA_DIR", "data")) / "storage").resolve()
+    # 与 storage.port 的本地存储根目录同一实现，支持 LOCAL_DATA_DIR 自定义
+    local_root = local_storage_root(create=False).resolve()
     file_path = (local_root / filename).resolve()
 
     # Security check: ensure the resolved path is still inside local_root
