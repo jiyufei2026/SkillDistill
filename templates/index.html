@@ -1993,6 +1993,11 @@
             color: rgba(180, 80, 80, 0.6);
         }
 
+        /* 停炉是用户主动动作，用中性色，不沿用失败的红 */
+        .book-card-status.stopped {
+            color: rgba(150, 160, 180, 0.65);
+        }
+
         /* 铭文区 — 序号制技能列表 */
         .book-card-inscriptions {
             padding: 14px 18px;
@@ -2121,6 +2126,15 @@
             flex: 1;
             font-size: 12px;
             color: rgba(180, 80, 80, 0.5);
+            line-height: 1.5;
+        }
+
+        /* 停炉状态：用户主动停止，文案与配色都不复用失败 */
+        .book-card-stopped-msg {
+            padding: 20px 18px;
+            flex: 1;
+            font-size: 12px;
+            color: rgba(150, 160, 180, 0.6);
             line-height: 1.5;
         }
 
@@ -4331,6 +4345,7 @@
                     if (data.success && data.skills) {
                         myBooks = data.skills.map(skill => {
                             const status = skill.status === 'completed' ? 'success' : 
+                                          skill.status === 'stopped' ? 'stopped' :
                                           (skill.status === 'processing' || skill.status === 'queued' || skill.status === 'pending') ? 'processing' : 'error';
                             // Parse skills_data if it's a string
                             let parsedSkillData = null;
@@ -4495,8 +4510,9 @@
                 } else if (book.status === 'processing') {
                     statusLabel = '冶炼中';
                 } else if (book.status === 'stopped') {
+                    // 用户主动停炉：与失败态区分，单独配色
                     statusLabel = '已停炉';
-                    statusClass = ' failed';
+                    statusClass = ' stopped';
                 } else if (book.status === 'failed' || book.status === 'error') {
                     statusLabel = '未铸成';
                     statusClass = ' failed';
@@ -4554,6 +4570,9 @@
                 if (book.status === 'failed' || book.status === 'error') {
                     const failReason = book.error || '处理失败，请重新上传或联系客服';
                     errorHtml = `<div class="book-card-error-msg">${failReason}</div>`;
+                } else if (book.status === 'stopped') {
+                    // 停炉是用户主动动作：给可读原因，不复用「炉损/未铸成」
+                    errorHtml = `<div class="book-card-stopped-msg">已手动停止，未生成技能包；可重新上传同一本书。</div>`;
                 }
 
                 // Build hover actions（悬停图标；删除统一由底部操作条提供，这里不再渲染，避免两个删除按钮）

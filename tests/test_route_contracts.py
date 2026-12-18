@@ -407,14 +407,6 @@ def test_user_skills_contract(client, app_module, dev_login):
         db.table("user_skills").delete().eq("job_id", job_id).execute()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "API.md 2.2 把 stopped 列为 skills[].status 的合法取值，且该接口应列出"
-        "用户所有已处理任务；实际 stopped 任务既没有 user_skills 记录，也不在内存"
-        "投影的过滤集合（processing/pending/queued）里，刷新后彻底不可见。"
-    ),
-)
 def test_user_skills_lists_stopped_job(client, app_module, dev_login):
     token, user = dev_login()
     job_id = _new_job_id("skills-stopped")
