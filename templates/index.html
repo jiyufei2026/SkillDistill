@@ -4498,7 +4498,7 @@
                     statusLabel = '已停炉';
                     statusClass = ' failed';
                 } else if (book.status === 'failed' || book.status === 'error') {
-                    statusLabel = '炉损';
+                    statusLabel = '未铸成';
                     statusClass = ' failed';
                 }
 
@@ -4549,10 +4549,11 @@
                     `;
                 }
 
-                // Build error content
+                // Build error content（失败必须给出可读原因，不能留空白）
                 let errorHtml = '';
-                if ((book.status === 'failed' || book.status === 'error') && book.error) {
-                    errorHtml = `<div class="book-card-error-msg">${book.error}</div>`;
+                if (book.status === 'failed' || book.status === 'error') {
+                    const failReason = book.error || '处理失败，请重新上传或联系客服';
+                    errorHtml = `<div class="book-card-error-msg">${failReason}</div>`;
                 }
 
                 // Build hover actions（悬停图标；删除统一由底部操作条提供，这里不再渲染，避免两个删除按钮）
