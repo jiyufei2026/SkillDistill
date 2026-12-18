@@ -640,7 +640,7 @@ def _record_storage_failure(op, target, job_id, error, backend=''):
         'op': op,
         'target': _mask_storage_key(target),
         'job_id': job_id,
-        'error': str(error)[:300],
+        'error': _mask_storage_key(str(error))[:300],
     }
     try:
         path = _storage_failures_path()
@@ -656,7 +656,8 @@ def _delete_job_objects(job_id, owner_id, keys):
 
     - 前缀仅在 owner 与 job 都通过 key 段校验时删除；否则记 `prefix_unresolved`
       并退化为只按键删除，不猜 owner（§5.2）；
-    - 单条失败不中断，聚合写入失败清单，供离线 GC 重试。
+    - 单条失败不中断，聚合写入失败清单，供人工排查（失败对象的自动重试不存在，
+      目前只能人工按清单处理）。
     """
     storage = get_storage()
     deleted = 0
@@ -1745,7 +1746,7 @@ def delete_job(job_id):
         files_deleted = True
 
     # 对象全部删净才删 DB 行：有失败时保留记录，避免「DB 删了、对象还在」，
-    # 失败清单已写入 storage_gc_failures.jsonl，供重试与离线 GC 使用。
+    # 失败清单已写入 storage_gc_failures.jsonl，供人工排查；重试目前是人工动作。
     if db_reachable and row is not None:
         if object_failures:
             safe_log(

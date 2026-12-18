@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import time
+import types
 import uuid
 from pathlib import Path
 
@@ -138,6 +139,87 @@ def test_gc_limit_caps_candidates(storage_gc, db_client, capsys):
         assert code == storage_gc.EXIT_OK
         assert "candidates=1" in out
         assert all(path.exists() for path in dirs)
+    finally:
+        _cleanup(dirs, None, (), [owner])
+
+
+def test_gc_fail_closed_when_db_rows_truncated(storage_gc, monkeypatch, capsys):
+    """DB 返回拉满 1000 行视为可能被截断：放弃本轮，绝不删除（B1 护栏）。"""
+    owner = _owner()
+    job_id = f"gc-truncated-{uuid.uuid4()}"
+    orphan = _make_job_dir("skills", owner, job_id, age_hours=48)
+
+    class _RowCountClient:
+        def __init__(self, count):
+            self._count = count
+
+        def table(self, name):
+            return self
+
+        def select(self, *args, **kwargs):
+            return self
+
+        def execute(self):
+            return types.SimpleNamespace(
+                data=[{"job_id": f"live-{index}"} for index in range(self._count)]
+            )
+
+    import storage.database.supabase_client as supabase_module
+
+    try:
+        # 边界下（999 行）仍正常统计候选
+        monkeypatch.setattr(
+            supabase_module,
+            "get_supabase_client",
+            lambda *args, **kwargs: _RowCountClient(storage_gc.DB_ROW_LIMIT - 1),
+        )
+        assert storage_gc.main(["--dry-run"]) == storage_gc.EXIT_OK
+        assert "candidates=1" in capsys.readouterr().out
+
+        # 拉满 1000 行：fail closed，一个目录都不动
+        monkeypatch.setattr(
+            supabase_module,
+            "get_supabase_client",
+            lambda *args, **kwargs: _RowCountClient(storage_gc.DB_ROW_LIMIT),
+        )
+        code = storage_gc.main(["--apply"])
+        out = capsys.readouterr().out
+        assert code == storage_gc.EXIT_DB_UNAVAILABLE
+        assert "db_unavailable abort" in out
+        assert orphan.exists(), "行数拉满时不得删除任何目录"
+    finally:
+        _cleanup([orphan], None, (), [owner])
+
+
+def test_gc_rejects_negative_limit(storage_gc):
+    """`--limit` 为负数时报错退出，不能静默变成“不限”。"""
+    owner = _owner()
+    job_id = f"gc-neglimit-{uuid.uuid4()}"
+    orphan = _make_job_dir("skills", owner, job_id, age_hours=48)
+
+    try:
+        with pytest.raises(SystemExit) as excinfo:
+            storage_gc.main(["--apply", "--limit", "-1"])
+        assert excinfo.value.code != 0
+        assert orphan.exists(), "参数非法时不得删除"
+    finally:
+        _cleanup([orphan], None, (), [owner])
+
+
+def test_gc_apply_limit_processes_one_candidate(storage_gc, capsys):
+    """`--apply --limit 1` 只处理一个候选，其余保留到下次。"""
+    owner = _owner()
+    ids = [f"gc-apply-limit-{uuid.uuid4()}" for _ in range(2)]
+    dirs = [_make_job_dir("skills", owner, job_id, age_hours=48) for job_id in ids]
+
+    try:
+        code = storage_gc.main(["--apply", "--limit", "1"])
+        out = capsys.readouterr().out
+
+        assert code == storage_gc.EXIT_OK
+        assert "candidates=1" in out
+        assert "deleted=1" in out
+        assert sum(1 for path in dirs if path.exists()) == 1
     finally:
         _cleanup(dirs, None, (), [owner])
 

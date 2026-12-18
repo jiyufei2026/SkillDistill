@@ -46,6 +46,9 @@ from storage.port import (  # noqa: E402  （必须先补 sys.path）
 
 FAILURES_FILE = "storage_gc_failures.jsonl"
 DEFAULT_MIN_AGE_HOURS = 24.0
+# Supabase/PostgREST 单次响应默认上限；拿满就无法判断是否还有下一页，
+# 少掉的活跃 job 会被误判成孤儿，因此宁可不删（fail closed）。
+DB_ROW_LIMIT = 1000
 
 EXIT_OK = 0
 EXIT_FAILURES = 1
@@ -59,9 +62,14 @@ def _db_job_ids() -> Set[str]:
 
     client = get_supabase_client(use_service_role=True)
     response = client.table("user_skills").select("job_id").execute()
+    rows = getattr(response, "data", None) or []
+    # 护栏：一次拉满就说明结果可能被截断（分页留后续），多出来的活跃 job 不在
+    # active_ids 里，会被当成「孤儿 + 超龄」删掉，这里必须直接放弃本轮。
+    if len(rows) >= DB_ROW_LIMIT:
+        raise RuntimeError("db_rows_truncated")
     return {
         row.get("job_id")
-        for row in (getattr(response, "data", None) or [])
+        for row in rows
         if isinstance(row, dict) and row.get("job_id")
     }
 
@@ -173,15 +181,26 @@ def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     mode.add_argument("--dry-run", action="store_true", help="只打印候选（默认）")
     mode.add_argument("--apply", action="store_true", help="真正删除候选前缀")
     parser.add_argument(
-        "--limit", type=int, default=0, help="最多处理多少个候选（0 表示不限制）"
+        "--limit",
+        type=int,
+        default=0,
+        help="最多处理多少个候选（0 表示不限制，负数非法）",
     )
     parser.add_argument(
         "--min-age-hours",
         type=float,
         default=DEFAULT_MIN_AGE_HOURS,
-        help=f"目录 mtime 至少多久才算孤儿（默认 {DEFAULT_MIN_AGE_HOURS:g} 小时）",
+        help=(
+            f"目录 mtime 至少多久才算孤儿（默认 {DEFAULT_MIN_AGE_HOURS:g} 小时）。"
+            "注意：独立运行看不到内存中的在途任务，0 会把"
+            "「原件已上传、DB 行未写」的任务对象也算成孤儿"
+        ),
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.limit < 0:
+        # 负数不能被 max(0, …) 静默变成“不限”，否则与 help 相反
+        parser.error("--limit 不能为负数")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -208,7 +227,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return EXIT_DB_UNAVAILABLE
 
     candidates, unexpected = _scan(
-        root, active_ids, max(0.0, args.min_age_hours), max(0, args.limit)
+        root, active_ids, max(0.0, args.min_age_hours), args.limit
     )
 
     for prefix, job_id, age_hours in candidates:

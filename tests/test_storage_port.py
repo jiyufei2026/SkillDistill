@@ -33,7 +33,6 @@ from storage.port import (  # noqa: E402
     validate_prefix,
 )
 from storage.s3_storage import (  # noqa: E402
-    KNOWN_OUTPUT_FILES,
     LocalBackend,
     S3Backend,
     upload_job_outputs,
@@ -272,7 +271,8 @@ def test_delete_failure_is_recorded(
     before_lines = failures_file.read_text(encoding="utf-8").splitlines() if failures_file.exists() else []
 
     def boom(self, prefix):
-        raise RuntimeError("boom")
+        # 故意把完整 key 塞进错误信息：S3 报错常见形态，落盘前必须脱敏
+        raise RuntimeError(f"AccessDenied: {prefix}/output.zip")
 
     monkeypatch.setattr(LocalBackend, "delete_prefix", boom)
     try:
@@ -289,8 +289,10 @@ def test_delete_failure_is_recorded(
         assert {entry["op"] for entry in new_entries} == {"prefix"}
         for entry in new_entries:
             assert entry["job_id"] == job_id
-            assert "boom" in entry["error"]
+            assert "AccessDenied" in entry["error"]
             assert user["id"] not in entry["target"]
+            # 错误信息里可能带完整 key（含 user_id），同样必须脱敏
+            assert user["id"] not in entry["error"]
         assert {entry["target"].split("/")[0] for entry in new_entries} == {"skills", "uploads"}
 
         # 对象删除有失败 → DB 行保留，便于重试
@@ -342,7 +344,7 @@ def test_s3_backend_delete_prefix_uses_listing_and_reports_failures():
 
 
 def test_s3_backend_prefix_falls_back_to_known_files():
-    """无 list 能力时退化为布局固定文件名，且日志/注释不宣称彻底清理。"""
+    """无 list 能力时退化为布局固定文件名（字面量钉死，必须含 index.md）。"""
 
     class _NoListClient:
         def __init__(self):
@@ -355,10 +357,28 @@ def test_s3_backend_prefix_falls_back_to_known_files():
     backend = S3Backend(client=client)
 
     report = backend.delete_prefix("skills/u1/j1")
-    assert report.deleted == len(KNOWN_OUTPUT_FILES)
+    assert report.deleted == 3
     assert set(client.attempted) == {
-        f"skills/u1/j1/{name}" for name in KNOWN_OUTPUT_FILES
+        "skills/u1/j1/output.zip",
+        "skills/u1/j1/metadata.json",
+        "skills/u1/j1/index.md",
     }
+
+
+def test_s3_backend_delete_counts_absent_separately():
+    """SDK 报告对象不存在时记入 absent，不算 deleted（避免统计虚高）。"""
+
+    class _Client:
+        def delete_file(self, file_key):
+            if file_key.endswith("missing.zip"):
+                return {"status": "not_found"}
+            return None
+
+    backend = S3Backend(client=_Client())
+    report = backend.delete(["skills/u1/j1/a.zip", "skills/u1/j1/missing.zip"])
+    assert report.deleted == 1
+    assert report.absent == 1
+    assert report.failed == []
 
 
 def test_local_port_delete_prefix_is_idempotent():

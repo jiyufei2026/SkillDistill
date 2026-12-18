@@ -139,10 +139,16 @@ def job_prefixes(owner_id, job_id) -> Tuple[str, str]:
 
 @dataclass
 class DeleteReport:
-    """一次删除操作的结果；`failed` 里是 `(key 或 prefix, 错误摘要)`。"""
+    """一次删除操作的结果。
+
+    `deleted` 只计「确实删掉」的对象；`absent` 计后端确认本就不存在的对象
+    （S3 DeleteObject 幂等，不能都算成删除成功，否则统计虚高）；
+    `failed` 里是 `(key 或 prefix, 错误摘要)`。
+    """
 
     backend: str
     deleted: int = 0
+    absent: int = 0
     failed: List[Tuple[str, str]] = field(default_factory=list)
 
     def add_failure(self, target, error: str) -> None:
@@ -150,6 +156,7 @@ class DeleteReport:
 
     def merge(self, other: "DeleteReport") -> "DeleteReport":
         self.deleted += other.deleted
+        self.absent += other.absent
         self.failed.extend(other.failed)
         return self
 

@@ -105,6 +105,25 @@ def _is_missing_error(error: Exception) -> bool:
     return any(token in text for token in ("nosuchkey", "not found", "404"))
 
 
+def _delete_result_absent(result) -> bool:
+    """SDK 显式报告「对象不存在」时返回 True；无法判定时按已删处理。
+
+    S3 的 DeleteObject 对不存在的 key 也返回成功，把这种调用算成 deleted 会
+    让统计虚高（GC/运维按数字判断清理效果），因此单独记到 `absent`。
+    """
+    if result is False:
+        return True
+    if isinstance(result, dict):
+        if result.get("deleted") is False:
+            return True
+        return str(result.get("status") or "").lower() in (
+            "not_found",
+            "notfound",
+            "absent",
+        )
+    return getattr(result, "deleted", None) is False
+
+
 class LocalBackend:
     """本地对象存储：`LOCAL_DATA_DIR/storage` 下按 key 落盘。"""
 
@@ -193,6 +212,8 @@ class LocalBackend:
                 if path.is_file():
                     path.unlink()
                     report.deleted += 1
+                else:
+                    report.absent += 1
             except InvalidStorageKey as e:
                 report.add_failure(key, f"invalid_key: {e}")
                 safe_log(f"[LocalStorage] delete invalid_key key={_mask_key(key)}")
@@ -274,13 +295,18 @@ class S3Backend:
         for key in dict.fromkeys(keys or ()):
             try:
                 validate_key(key)
-                self.client.delete_file(file_key=key)
-                report.deleted += 1
+                result = self.client.delete_file(file_key=key)
+                if _delete_result_absent(result):
+                    report.absent += 1
+                    safe_log(f"[S3Storage] delete absent key={_mask_key(key)}")
+                else:
+                    report.deleted += 1
             except InvalidStorageKey as e:
                 report.add_failure(key, f"invalid_key: {e}")
             except Exception as e:
-                # 对象本就不存在时删除视为成功（幂等）
+                # 对象本就不存在时删除视为成功（幂等），但不算“删掉了”
                 if _is_missing_error(e):
+                    report.absent += 1
                     safe_log(f"[S3Storage] delete missing key={_mask_key(key)}")
                     continue
                 report.add_failure(key, f"{type(e).__name__}: {e}")

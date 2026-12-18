@@ -268,7 +268,9 @@ uploads/{user_id}/{job_id}/{filename}
 
 1. 日志：`[Storage][delete] backend=local op=prefix prefix=<p> job=<id> failed=<err>`；汇总 `[Storage][delete] job=<id> deleted=<n> failed=<m>`。
 2. 失败清单：`LOCAL_DATA_DIR/storage_gc_failures.jsonl` 追加一行 `{"ts","backend","op","target","job_id","error"}`（本地模式）。写失败退化为纯日志，不影响接口返回。
-3. 接口语义不变：删除仍返回 200（只要任务记录已移除），失败清单供后续 GC 重试；`test_delete_removes_store_when_s3_cleanup_raises` 的约定保持。
+3. 接口语义不变：删除仍返回 200（只要任务记录已移除），失败清单供**人工排查**；`test_delete_removes_store_when_s3_cleanup_raises` 的约定保持。
+
+**失败对象的重试目前是人工动作**：删除失败时故意保留 `user_skills` 行，而离线 GC 的候选是「`job_id` 既不在 `user_skills` 也不在 `job_store`」，这类 job 永远进不了候选，`scripts/storage_gc.py` 也不读取失败清单。清单只用于定位问题，自动重试留到后续阶段。
 
 ### 5.4 离线 GC（切片 3）
 
