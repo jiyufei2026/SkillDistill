@@ -552,6 +552,18 @@ Authorization: Bearer <token>
 }
 ```
 
+**删除语义（重要）**
+
+- 返回 200 且 `message=Job deleted successfully` 只代表**内存任务记录已移除**，
+  不代表对象存储与 `user_skills` 行一定清干净。对象删除失败时仍返回 200，但
+  `user_skills` 行会保留（`/api/user/skills` 里仍能看到该任务），供人工排查；
+  自动重试目前不存在。
+- 对象删除失败会追加到 `LOCAL_DATA_DIR/storage_gc_failures.jsonl`（默认在
+  `data/` 下），每行一个 JSON：`{"ts","backend","op","target","job_id","error"}`，
+  其中 `target`/`error` 里的 user 段已脱敏。
+- S3 后端在没有 list 能力时，「按前缀删除」只覆盖布局里的固定文件名
+  （`output.zip` / `metadata.json` / `index.md`），无法清理其它未知对象。
+
 **错误响应**
 
 | HTTP 状态码 | 场景 |
