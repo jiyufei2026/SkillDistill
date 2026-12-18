@@ -565,37 +565,21 @@ def test_delete_removes_store_when_s3_cleanup_raises(
     assert client.get(f"/api/status/{job_id}").status_code == 404
 
 
-def test_quota_rollback_is_incremental_and_independent(app_module):
-    """配额回滚只做 +1/-1，且 user_skills 删除失败不能阻断配额回滚。"""
-    updates = []
+def test_quota_rollback_refunds_once_and_is_independent(app_module, db_client, dev_login):
+    """收尾补偿：user_skills 删除失败不阻断配额归还，且同一任务只归还一次。
 
-    class _Response:
-        def __init__(self, data):
-            self.data = data
+    新语义下配额在上传时原子预占（余额 -1），回滚只负责把这次预占还回去；
+    `total_tasks_used` 只在成功终态累加，所以回滚不应改动它。
+    """
+    _token, user = dev_login()
+    user_id = user["id"]
+    job_id = f"stage5-rollback-{uuid.uuid4()}"
 
-    class _UsersQuery:
-        def __init__(self, rows):
-            self.rows = rows
-            self.pending = None
+    assert app_module._consume_quota(db_client, user_id) == 9
+    with app_module._QUOTA_LOCK:
+        app_module._quota_reservations[job_id] = user_id
 
-        def select(self, *args):
-            return self
-
-        def eq(self, *args):
-            return self
-
-        def update(self, values):
-            self.pending = values
-            return self
-
-        def execute(self):
-            if self.pending is not None:
-                updates.append(self.pending)
-                self.pending = None
-                return _Response([])
-            return _Response(self.rows)
-
-    class _SkillsQuery:
+    class _BrokenSkills:
         def delete(self):
             return self
 
@@ -606,25 +590,18 @@ def test_quota_rollback_is_incremental_and_independent(app_module):
             raise RuntimeError("user_skills delete failed")
 
     class _Client:
-        def __init__(self, rows):
-            self.users = _UsersQuery(rows)
-
         def table(self, name):
-            return self.users if name == "users" else _SkillsQuery()
+            return _BrokenSkills()
 
-    # 并发任务已把配额从 9 扣到 8；回滚只能 +1 到 9，不能退回 10
-    client = _Client([{"remaining_tasks": 8, "total_tasks_used": 2}])
-    app_module._rollback_user_skill(
-        client, "job-1", "user-1", db_saved=True, quota_updated=True,
-        restore_remaining=True,
-    )
-    assert updates == [{"total_tasks_used": 1, "remaining_tasks": 9}]
+    # user_skills 删除抛错也不能挡住配额归还
+    app_module._rollback_user_skill(_Client(), job_id, user_id, db_saved=True)
 
-    # 管理员未扣 remaining，回滚只回退 total_tasks_used
-    updates.clear()
-    client = _Client([{"remaining_tasks": 8, "total_tasks_used": 2}])
-    app_module._rollback_user_skill(
-        client, "job-2", "user-1", db_saved=True, quota_updated=True,
-        restore_remaining=False,
-    )
-    assert updates == [{"total_tasks_used": 1}]
+    rows = db_client.table("users").select("*").eq("id", user_id).execute().data
+    assert rows[0]["remaining_tasks"] == 10
+    assert rows[0]["total_tasks_used"] == 0
+
+    # 重复补偿不得再次归还（停止/删除/失败三条路径可能都触发）
+    app_module._rollback_user_skill(None, job_id, user_id, db_saved=False)
+    rows = db_client.table("users").select("*").eq("id", user_id).execute().data
+    assert rows[0]["remaining_tasks"] == 10
+    assert rows[0]["total_tasks_used"] == 0

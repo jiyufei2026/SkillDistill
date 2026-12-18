@@ -213,36 +213,155 @@ if JOB_CANCEL_TIMEOUT <= 0:
 PUBLIC_ERROR_MESSAGE = "Processing failed. Please try again or contact support."
 
 
-def _rollback_quota(client, user_id, restore_remaining=True):
-    """增量回滚配额：只做 +1 / -1，避免覆盖并发任务的扣减。"""
-    response = client.table('users').select(
-        'remaining_tasks, total_tasks_used'
-    ).eq('id', user_id).execute()
-    if not response.data:
-        return
-    current = response.data[0]
-    update = {
-        'total_tasks_used': max(0, current.get('total_tasks_used', 0) - 1),
-    }
-    if restore_remaining:
-        update['remaining_tasks'] = current.get('remaining_tasks', 0) + 1
-    client.table('users').update(update).eq('id', user_id).execute()
+# ============================================================================
+# 配额（审计 R7 / 阶段 5）：上传预占 -> 成功计次 -> 失败/停止/删除归还
+#
+# 方案取舍：选「预占式」而不是「完成后原子扣减」。
+# - 预占式在上传入口就用条件更新扣掉 1 次，并发上传当场被拦住，不会超发；
+#   若改成完成后扣减，20 个并发上传仍会全部进入处理，只有 5 个能扣到，
+#   等于白送 15 次，仍然超发。
+# - 失败/停止/删除归还预占，「成功才计费、失败不计费」的用户可见规则不变。
+# - 放行判断只认存储层条件更新的影响行数，active_tokens 缓存余额不参与判断。
+# ============================================================================
+
+_QUOTA_LOCK = threading.Lock()
+# job_id -> user_id：已预占、尚未结算（成功计次或归还）的任务；pop 即结算一次
+_quota_reservations = {}
+# Supabase 侧条件更新（CAS）冲突时的重读次数
+_QUOTA_CAS_RETRIES = 5
 
 
-def _rollback_user_skill(client, job_id, user_id, db_saved, quota_updated, restore_remaining):
-    """补偿已写入的 user_skills 行与配额；两件事分别 try，互不阻断。"""
-    if client is None:
-        return
-    if db_saved:
+def _write_affected(result) -> int:
+    """取写操作的影响行数：Supabase 在 count 头里给，本地适配器在 count 字段里给。"""
+    count = getattr(result, 'count', None)
+    if isinstance(count, int):
+        return count
+    return len(getattr(result, 'data', None) or [])
+
+
+def _cas_field_delta(client, user_id, column, delta, guard=None):
+    """Supabase 侧的条件更新：读当前值 -> 以「旧值相等」为条件写回新值。
+
+    PostgREST 不支持 `SET col = col + n`，所以用带旧值的条件更新（CAS）代替：
+    影响行数为 0 说明被并发写入抢先，重读后重试；超过重试次数按失败返回。
+    返回写入后的值，失败返回 None。
+    """
+    for _ in range(_QUOTA_CAS_RETRIES):
+        try:
+            rows = client.table('users').select(column).eq('id', user_id).execute().data
+        except Exception as e:
+            safe_log(f"[Quota] Failed to read {column}: {e}")
+            return None
+        if not rows:
+            return None
+        current = rows[0].get(column) or 0
+        if guard is not None and not guard(current):
+            return None
+        target = current + delta
+        try:
+            result = (
+                client.table('users')
+                .update({column: target}, count='exact')
+                .eq('id', user_id)
+                .eq(column, current)
+                .execute()
+            )
+        except Exception as e:
+            safe_log(f"[Quota] Failed to update {column}: {e}")
+            return None
+        if _write_affected(result) == 1:
+            return target
+    safe_log(f"[Quota] CAS on {column} exhausted retries for user {_mask_uid(user_id)}")
+    return None
+
+
+def _consume_quota(client, user_id):
+    """原子预占 1 个配额，返回预占后的余额；余额不足返回 None。"""
+    atomic = getattr(client, 'consume_task_quota', None)
+    if callable(atomic):
+        return atomic(user_id)
+    return _cas_field_delta(client, user_id, 'remaining_tasks', -1, guard=lambda v: v > 0)
+
+
+def _release_quota(client, user_id):
+    """原子归还 1 个预占配额，返回归还后的余额。"""
+    atomic = getattr(client, 'release_task_quota', None)
+    if callable(atomic):
+        return atomic(user_id)
+    return _cas_field_delta(client, user_id, 'remaining_tasks', 1)
+
+
+def _record_task_used(client, user_id):
+    """原子累加 total_tasks_used，返回累加后的值。"""
+    atomic = getattr(client, 'record_task_used', None)
+    if callable(atomic):
+        return atomic(user_id)
+    return _cas_field_delta(client, user_id, 'total_tasks_used', 1)
+
+
+def _reserve_quota(job_id, user_info):
+    """上传时预占配额，返回 (是否放行, 响应里的剩余次数)。
+
+    管理员不预占，剩余次数固定返回 -1（表示无限）。余额不足时不允许上传，
+    判断依据是存储层条件更新的结果，而不是 token 里的那份余额。
+    """
+    if is_admin(user_info):
+        return True, -1
+    try:
+        client = get_supabase_client(use_service_role=True)
+        remaining = _consume_quota(client, user_info['id'])
+    except Exception as e:
+        safe_log(f"[Quota] Job {job_id}: reservation failed: {e}")
+        return False, 0
+    if remaining is None:
+        return False, 0
+    with _QUOTA_LOCK:
+        _quota_reservations[job_id] = user_info['id']
+    return True, remaining
+
+
+def _commit_quota(job_id):
+    """任务成功：把预占转成已使用（total_tasks_used +1），此后不再归还。
+
+    预占已被归还（停止/删除抢先）时返回 False，表示这次不再计费。
+    """
+    with _QUOTA_LOCK:
+        user_id = _quota_reservations.pop(job_id, None)
+    if user_id is None:
+        return False
+    try:
+        client = get_supabase_client(use_service_role=True)
+        return _record_task_used(client, user_id) is not None
+    except Exception as e:
+        safe_log(f"[Quota] Job {job_id}: failed to record usage: {e}")
+        return False
+
+
+def _refund_quota(job_id):
+    """失败/停止/删除：归还预占。幂等——同一任务只会归还一次。"""
+    with _QUOTA_LOCK:
+        user_id = _quota_reservations.pop(job_id, None)
+    if user_id is None:
+        return False
+    try:
+        client = get_supabase_client(use_service_role=True)
+        _release_quota(client, user_id)
+    except Exception as e:
+        safe_log(f"[Quota] Job {job_id}: failed to refund reservation: {e}")
+    return True
+
+
+def _rollback_user_skill(client, job_id, user_id, db_saved):
+    """补偿已写入的 user_skills 行与配额预占；两件事分别 try，互不阻断。"""
+    if client is not None and db_saved:
         try:
             client.table('user_skills').delete().eq('job_id', job_id).execute()
         except Exception as e:
             safe_log(f"[Rollback] Job {job_id}: failed to delete user_skills row: {e}")
-    if quota_updated:
-        try:
-            _rollback_quota(client, user_id, restore_remaining)
-        except Exception as e:
-            safe_log(f"[Rollback] Job {job_id}: failed to restore quota: {e}")
+    try:
+        _refund_quota(job_id)
+    except Exception as e:
+        safe_log(f"[Rollback] Job {job_id}: failed to release quota: {e}")
 
 # ============================================================================
 # 归属持久化（阶段 4 切片 1，见 docs/storage-consistency.md §4）
@@ -742,14 +861,10 @@ def process_pdf(job_id, pdf_path, language, user_id):
         # Save skill to user account in database
         client = None
         db_saved = False
-        quota_updated = False
-        quota_decremented = False
 
         def rollback_persistence():
             """删除/停止与收尾竞争时，补偿已写入的 DB 行、配额与 S3 对象。"""
-            _rollback_user_skill(
-                client, job_id, user_id, db_saved, quota_updated, quota_decremented
-            )
+            _rollback_user_skill(client, job_id, user_id, db_saved)
             if s3_keys:
                 try:
                     delete_job_files(list(s3_keys.values()))
@@ -758,14 +873,7 @@ def process_pdf(job_id, pdf_path, language, user_id):
 
         try:
             client = get_supabase_client(use_service_role=True)
-            
-            # Get current user info
-            user_response = client.table('users').select('*').eq('id', user_id).execute()
-            if user_response.data:
-                user_info = user_response.data[0]
-            else:
-                user_info = {}
-            
+
             # Read metadata file
             metadata_file = output_dir / 'metadata.json'
             skills_data = None
@@ -797,19 +905,6 @@ def process_pdf(job_id, pdf_path, language, user_id):
                 rollback_persistence()
                 return
 
-            # Decrease user's remaining tasks (admin accounts don't consume quota)
-            quota_decremented = not is_admin(user_info)
-            if is_admin(user_info):
-                new_remaining = user_info.get('remaining_tasks', 999)
-            else:
-                new_remaining = user_info.get('remaining_tasks', 10) - 1
-            client.table('users').update({
-                'remaining_tasks': new_remaining,
-                'total_tasks_used': user_info.get('total_tasks_used', 0) + 1
-            }).eq('id', user_id).execute()
-            quota_updated = True
-            safe_log(f"[Database] User tasks updated: {user_id}")
-            
         except Exception as db_error:
             safe_log(f"[Database] Error saving skill to user account: {db_error}")
             # Don't fail the job if database save fails
@@ -833,6 +928,11 @@ def process_pdf(job_id, pdf_path, language, user_id):
             rollback_persistence()
             return
 
+        # 终态已确定才把预占转成已使用：失败/停止/删除都已在上面归还，
+        # 不会出现「扣了钱又没有结果」的窗口（审计 R7）。
+        _commit_quota(job_id)
+        safe_log(f"[Database] User tasks updated: {user_id}")
+
         safe_log(f"[Process] Job {job_id} completed: {results['stages']['generation']['skills']} skills generated")
 
     except Exception as e:
@@ -846,6 +946,8 @@ def process_pdf(job_id, pdf_path, language, user_id):
             error=PUBLIC_ERROR_MESSAGE,
             current_step='处理出错',
         )
+        # 失败不计费：归还上传时预占的配额
+        _refund_quota(job_id)
         safe_log(f"Error in process_pdf: {error_detail}")
 
         # Clean up partial output files to save disk space
@@ -908,15 +1010,7 @@ def upload_pdf():
             return jsonify({'error': 'Invalid token'}), 401
         
         user_id = user_info['id']
-        remaining_tasks = user_info['remaining_tasks']
-        
-        # Check if user has remaining tasks (admin bypass)
-        if not is_admin(user_info) and remaining_tasks <= 0:
-            return jsonify({
-                'error': 'You have used all your free tasks. Please contact support for more.',
-                'remaining_tasks': 0
-            }), 403
-        
+
         # Check if file is in request
         if 'file' not in request.files:
             return jsonify({'error': 'No file provided'}), 400
@@ -932,53 +1026,65 @@ def upload_pdf():
         # Generate unique job ID
         job_id = str(uuid.uuid4())
 
-        # Save file
-        filename = secure_filename(file.filename)
-        file_path = UPLOAD_FOLDER / f"{job_id}_{filename}"
-        file.save(str(file_path))
+        # 预占配额：这里才是放行判断，由存储层条件更新原子完成。
+        # token 里带的余额可能来自 active_tokens 缓存，不参与判断，否则并发会超发。
+        reserved, shown_remaining = _reserve_quota(job_id, user_info)
+        if not reserved:
+            return jsonify({
+                'error': 'You have used all your free tasks. Please contact support for more.',
+                'remaining_tasks': 0
+            }), 403
 
-        # Upload original file to S3 in background (non-blocking)
-        original_s3_key = None
         try:
-            original_s3_key = upload_original_file(user_id, job_id, file_path)
-            if original_s3_key:
-                safe_log(f"[Upload] Original file backed up to S3: {original_s3_key}")
-        except Exception as s3_err:
-            safe_log(f"[Upload] S3 backup of original file failed (non-fatal): {s3_err}")
+            # Save file
+            filename = secure_filename(file.filename)
+            file_path = UPLOAD_FOLDER / f"{job_id}_{filename}"
+            file.save(str(file_path))
 
-        # Get language preference
-        language = request.form.get('language', 'en')
+            # Upload original file to S3 in background (non-blocking)
+            original_s3_key = None
+            try:
+                original_s3_key = upload_original_file(user_id, job_id, file_path)
+                if original_s3_key:
+                    safe_log(f"[Upload] Original file backed up to S3: {original_s3_key}")
+            except Exception as s3_err:
+                safe_log(f"[Upload] S3 backup of original file failed (non-fatal): {s3_err}")
 
-        # Create job entry with user info
-        if not job_store.create(job_id, {
-            'status': 'queued',
-            'filename': filename,
-            'original_filename': file.filename,
-            'uploaded_at': datetime.now().isoformat(),
-            'progress': 0,
-            'current_step': 'Waiting to start...',
-            'language': language,
-            'should_stop': False,  # Flag to stop processing
-            'user_id': user_id,  # Store user ID (ownership marker)
-            'original_s3_key': original_s3_key  # S3 key for original file
-        }):
-            safe_log(f"[Upload] Failed to create job entry: {job_id}")
-            return jsonify({'error': 'Failed to create job'}), 500
+            # Get language preference
+            language = request.form.get('language', 'en')
 
-        # Start processing in background thread
-        thread = threading.Thread(target=process_pdf, args=(job_id, file_path, language, user_id))
-        thread.daemon = True
-        thread.start()
-        job_store.register_thread(job_id, thread)
+            # Create job entry with user info
+            if not job_store.create(job_id, {
+                'status': 'queued',
+                'filename': filename,
+                'original_filename': file.filename,
+                'uploaded_at': datetime.now().isoformat(),
+                'progress': 0,
+                'current_step': 'Waiting to start...',
+                'language': language,
+                'should_stop': False,  # Flag to stop processing
+                'user_id': user_id,  # Store user ID (ownership marker)
+                'original_s3_key': original_s3_key  # S3 key for original file
+            }):
+                safe_log(f"[Upload] Failed to create job entry: {job_id}")
+                _refund_quota(job_id)
+                return jsonify({'error': 'Failed to create job'}), 500
 
-        # Admin accounts don't consume quota
-        shown_remaining = -1 if is_admin(user_info) else (remaining_tasks - 1)
-        
+            # Start processing in background thread
+            thread = threading.Thread(target=process_pdf, args=(job_id, file_path, language, user_id))
+            thread.daemon = True
+            thread.start()
+            job_store.register_thread(job_id, thread)
+        except Exception:
+            # 任务没建起来：预占的配额必须归还，否则用户白掉 1 次
+            _refund_quota(job_id)
+            raise
+
         return jsonify({
             'job_id': job_id,
             'status': 'queued',
             'message': 'File uploaded successfully. Processing started.',
-            'remaining_tasks': shown_remaining  # Show tasks after this one
+            'remaining_tasks': shown_remaining  # 预占后的余额，失败/停止会归还
         })
 
     except Exception as e:
@@ -1133,6 +1239,9 @@ def stop_job(job_id):
     # 通知工作线程并等待其退出；超时也不阻塞接口返回
     job_store.wait_for_exit(job_id, JOB_CANCEL_TIMEOUT)
 
+    # 停止不计费：归还上传时预占的配额（幂等，工作线程的收尾补偿不会重复归还）
+    _refund_quota(job_id)
+
     safe_log(f"[Stop] ✓ Job {job_id} stopped by user")
 
     return jsonify({'success': True, 'job_id': job_id})
@@ -1172,6 +1281,9 @@ def delete_job(job_id):
 
         if not job_store.wait_for_exit(job_id, JOB_CANCEL_TIMEOUT):
             safe_log(f"[Delete] Job {job_id} thread did not exit in {JOB_CANCEL_TIMEOUT}s")
+
+    # 删除未完成任务时归还预占的配额；已完成任务在成功终态处已计次，不归还
+    _refund_quota(job_id)
 
     # Always try to delete files, even if job not found
     # This handles the case where server restarted and job was lost from memory

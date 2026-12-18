@@ -1,0 +1,415 @@
+"""配额原子化用例（审计 R7 / 阶段 5）。
+
+结论级覆盖：
+- 并发不超发：N 个线程抢 K 个余额，恰好 K 次成功，余额落在 0 且不为负；
+- 缓存陈旧不放大：token / active_tokens 里的旧余额不参与放行判断；
+- 失败、停止、删除归还预占（幂等），成功才累加 total_tasks_used；
+- 管理员不扣配额，-1（无限）语义保持。
+"""
+
+import io
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _clean_quota_reservations(app_module):
+    """预占登记表是模块级内存状态，用例间必须清空。"""
+    with app_module._QUOTA_LOCK:
+        app_module._quota_reservations.clear()
+    yield
+    with app_module._QUOTA_LOCK:
+        app_module._quota_reservations.clear()
+
+
+def _user_row(db_client, user_id):
+    rows = db_client.table("users").select("*").eq("id", user_id).execute().data
+    assert len(rows) == 1
+    return rows[0]
+
+
+def _set_remaining(db_client, user_id, value):
+    db_client.table("users").update({"remaining_tasks": value}).eq("id", user_id).execute()
+
+
+def _upload(client, headers, pdf_bytes, filename="quota.pdf"):
+    return client.post(
+        "/api/upload",
+        headers=headers,
+        data={"file": (io.BytesIO(pdf_bytes), filename), "language": "en"},
+        content_type="multipart/form-data",
+    )
+
+
+def _wait_terminal(client, job_id, timeout=60):
+    deadline = time.time() + timeout
+    status = None
+    while time.time() < deadline:
+        resp = client.get(f"/api/status/{job_id}")
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        status = resp.get_json()
+        if status["status"] in ("completed", "failed", "stopped"):
+            return status
+        time.sleep(0.05)
+    raise AssertionError(f"任务未在 {timeout}s 内结束: {status}")
+
+
+# ---------------------------------------------------------------------------
+# 存储层：单条条件 UPDATE
+# ---------------------------------------------------------------------------
+
+def test_local_store_consume_is_atomic(app_module, db_client, dev_login):
+    """20 个线程抢 5 个余额：恰好 5 次成功，余额 0 且不为负。
+
+    每个线程各自创建客户端（与每个请求一个 DB 客户端一致），
+    直接打存储层的原子方法，不经过 Flask。
+    """
+    _token, user = dev_login()
+    user_id = user["id"]
+    _set_remaining(db_client, user_id, 5)
+
+    results = []
+    results_lock = threading.Lock()
+
+    def worker():
+        client = app_module.get_supabase_client(use_service_role=True)
+        value = app_module._consume_quota(client, user_id)
+        with results_lock:
+            results.append(value)
+
+    threads = [threading.Thread(target=worker) for _ in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+
+    granted = sorted(value for value in results if value is not None)
+    assert len(granted) == 5, f"应恰好放行 5 次，实际 {granted}"
+    # 每次扣减都基于前一次的结果，说明没有丢更新
+    assert granted == [0, 1, 2, 3, 4]
+    assert _user_row(db_client, user_id)["remaining_tasks"] == 0
+
+
+def test_local_store_consume_never_goes_negative(app_module, db_client, dev_login):
+    """余额为 0 时不再放行，余额停在 0。"""
+    _token, user = dev_login()
+    client = app_module.get_supabase_client(use_service_role=True)
+    _set_remaining(db_client, user["id"], 0)
+
+    assert app_module._consume_quota(client, user["id"]) is None
+    assert app_module._consume_quota(client, user["id"]) is None
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 上传入口：并发不超发
+# ---------------------------------------------------------------------------
+
+def test_concurrent_uploads_admit_exactly_balance(
+    flask_app, app_module, dev_login, small_pdf, db_client, monkeypatch
+):
+    """20 个并发上传抢 5 个余额：5 个 200、15 个 403，余额落在 0。"""
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+    _set_remaining(db_client, user["id"], 5)
+
+    admitted = []
+    admitted_lock = threading.Lock()
+
+    def fake_process(job_id, *args, **kwargs):
+        # 不跑真实管线：本用例只验证入口的预占是否超发
+        with admitted_lock:
+            admitted.append(job_id)
+
+    monkeypatch.setattr(app_module, "process_pdf", fake_process)
+
+    barrier = threading.Barrier(20)
+
+    def upload():
+        with flask_app.test_client() as thread_client:
+            barrier.wait(30)
+            return _upload(thread_client, headers, small_pdf, f"race-{uuid.uuid4().hex}.pdf").status_code
+
+    try:
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            statuses = list(pool.map(lambda _: upload(), range(20)))
+
+        assert statuses.count(200) == 5, f"应恰好放行 5 个上传，实际 {statuses}"
+        assert statuses.count(403) == 15, f"余额用尽应返回 403，实际 {statuses}"
+        assert _user_row(db_client, user["id"])["remaining_tasks"] == 0
+        # 放行的任务各自登记了一次预占，没放行的不登记
+        assert len(admitted) == 5
+    finally:
+        for job_id in admitted:
+            app_module.job_store.delete(job_id)
+
+
+# ---------------------------------------------------------------------------
+# 缓存陈旧：放行只看条件更新结果
+# ---------------------------------------------------------------------------
+
+def test_stale_cached_balance_cannot_admit(app_module, db_client, dev_login):
+    """token 里带着旧余额（10）也不能把余额已用完的用户放进来。"""
+    _token, user = dev_login()
+    _set_remaining(db_client, user["id"], 0)
+
+    stale_info = dict(user, remaining_tasks=10)
+    reserved, remaining = app_module._reserve_quota(f"stale-{uuid.uuid4()}", stale_info)
+
+    assert reserved is False
+    assert remaining == 0
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 0
+
+
+def test_stale_cached_balance_cannot_block(app_module, db_client, dev_login):
+    """反过来也成立：旧余额写 0 但库里还有 1 次，仍应放行。"""
+    _token, user = dev_login()
+    _set_remaining(db_client, user["id"], 1)
+
+    stale_info = dict(user, remaining_tasks=0)
+    job_id = f"stale-{uuid.uuid4()}"
+    reserved, remaining = app_module._reserve_quota(job_id, stale_info)
+
+    assert reserved is True
+    assert remaining == 0
+    assert app_module._refund_quota(job_id) is True
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 1
+
+
+def test_upload_rejects_when_db_balance_exhausted(
+    client, app_module, dev_login, small_pdf, db_client, monkeypatch
+):
+    """active_tokens 里的旧余额不能绕过上传入口的 403。"""
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+    _set_remaining(db_client, user["id"], 0)
+    app_module.active_tokens.setdefault(token, dict(user))["remaining_tasks"] = 10
+    monkeypatch.setattr(app_module, "process_pdf", lambda *args, **kwargs: None)
+
+    resp = _upload(client, headers, small_pdf)
+
+    assert resp.status_code == 403
+    body = resp.get_json()
+    assert body["remaining_tasks"] == 0
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 结算：成功计次、失败/停止/删除归还
+# ---------------------------------------------------------------------------
+
+def test_commit_counts_usage_once(app_module, db_client, dev_login):
+    """成功终态把预占转成已使用；重复结算或事后归还都无效。"""
+    _token, user = dev_login()
+    job_id = f"quota-commit-{uuid.uuid4()}"
+
+    reserved, remaining = app_module._reserve_quota(job_id, user)
+    assert reserved is True and remaining == 9
+
+    assert app_module._commit_quota(job_id) is True
+    row = _user_row(db_client, user["id"])
+    assert row["remaining_tasks"] == 9
+    assert row["total_tasks_used"] == 1
+
+    # 已结算：再 commit / 再 refund 都不再改动余额
+    assert app_module._commit_quota(job_id) is False
+    assert app_module._refund_quota(job_id) is False
+    row = _user_row(db_client, user["id"])
+    assert row["remaining_tasks"] == 9
+    assert row["total_tasks_used"] == 1
+
+
+def test_failed_job_refunds_reservation(
+    client, app_module, dev_login, small_pdf, db_client, monkeypatch
+):
+    """失败任务退费：预占归还，total_tasks_used 不增加。"""
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+    _set_remaining(db_client, user["id"], 3)
+
+    class _Exploding:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("pipeline exploded")
+
+    monkeypatch.setattr(app_module, "PDF2SkillsPipeline", _Exploding)
+
+    resp = _upload(client, headers, small_pdf, "fail.pdf")
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    job_id = resp.get_json()["job_id"]
+    assert resp.get_json()["remaining_tasks"] == 2
+
+    status = _wait_terminal(client, job_id)
+    assert status["status"] == "failed", status
+
+    row = _user_row(db_client, user["id"])
+    assert row["remaining_tasks"] == 3
+    assert row["total_tasks_used"] == 0
+    app_module.job_store.delete(job_id)
+
+
+def test_stop_refunds_reservation(client, app_module, dev_login, db_client):
+    """停止任务退费，且重复停止不会重复归还。"""
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+    job_id = f"quota-stop-{uuid.uuid4()}"
+
+    reserved, _remaining = app_module._reserve_quota(job_id, user)
+    assert reserved is True
+    assert app_module.job_store.create(
+        job_id,
+        {"status": "processing", "filename": "stop.pdf", "user_id": user["id"]},
+    )
+
+    try:
+        resp = client.post(f"/api/stop/{job_id}", headers=headers)
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert _user_row(db_client, user["id"])["remaining_tasks"] == 10
+
+        # 已是终态：再停止被拒，余额不会被重复归还
+        again = client.post(f"/api/stop/{job_id}", headers=headers)
+        assert again.status_code == 400
+        assert _user_row(db_client, user["id"])["remaining_tasks"] == 10
+    finally:
+        app_module.job_store.delete(job_id)
+
+
+def test_delete_refunds_unsettled_job_only(client, app_module, dev_login, db_client):
+    """删除未完成任务归还预占；删除已完成任务不归还（已计次）。"""
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    pending_job = f"quota-delete-pending-{uuid.uuid4()}"
+    assert app_module._reserve_quota(pending_job, user)[0] is True
+    assert app_module.job_store.create(
+        pending_job,
+        {"status": "processing", "filename": "pending.pdf", "user_id": user["id"]},
+    )
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 9
+
+    try:
+        resp = client.delete(f"/api/delete/{pending_job}", headers=headers)
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert _user_row(db_client, user["id"])["remaining_tasks"] == 10
+    finally:
+        app_module.job_store.delete(pending_job)
+
+    done_job = f"quota-delete-done-{uuid.uuid4()}"
+    assert app_module._reserve_quota(done_job, user)[0] is True
+    assert app_module._commit_quota(done_job) is True
+    assert app_module.job_store.create(
+        done_job,
+        {"status": "completed", "filename": "done.pdf", "user_id": user["id"], "progress": 100},
+    )
+
+    try:
+        resp = client.delete(f"/api/delete/{done_job}", headers=headers)
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        row = _user_row(db_client, user["id"])
+        assert row["remaining_tasks"] == 9
+        assert row["total_tasks_used"] == 1
+    finally:
+        app_module.job_store.delete(done_job)
+
+
+def test_admin_upload_keeps_unlimited_semantics(
+    client, app_module, app_env, dev_login, small_pdf, db_client, monkeypatch
+):
+    """管理员不预占：响应 -1，库里余额不变。"""
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+    app_env(ADMIN_PHONES=app_module._normalize_phone(user["phone"]))
+    monkeypatch.setattr(app_module, "process_pdf", lambda *args, **kwargs: None)
+
+    resp = _upload(client, headers, small_pdf, "admin.pdf")
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["remaining_tasks"] == -1
+
+    try:
+        row = _user_row(db_client, user["id"])
+        assert row["remaining_tasks"] == 10
+        assert row["total_tasks_used"] == 0
+        assert app_module._quota_reservations.get(body["job_id"]) is None
+    finally:
+        app_module.job_store.delete(body["job_id"])
+
+
+# ---------------------------------------------------------------------------
+# Supabase 侧：条件更新（CAS）路径
+# ---------------------------------------------------------------------------
+
+class _Resp:
+    def __init__(self, data, count=None):
+        self.data = data
+        self.count = count
+
+
+class _FakeTable:
+    """最小 PostgREST 替身：只有 WHERE 全部匹配才更新，并按 count 头返回影响行数。"""
+
+    def __init__(self, row, log, force_miss=False):
+        self.row = row
+        self.log = log
+        self.force_miss = force_miss
+        self._filters = []
+        self._pending = None
+
+    def select(self, columns=None):
+        return self
+
+    def update(self, values, count=None):
+        self.log.append(dict(values))
+        self._pending = values
+        return self
+
+    def eq(self, column, value):
+        self._filters.append((column, value))
+        return self
+
+    def execute(self):
+        matched = all(self.row.get(column) == value for column, value in self._filters)
+        if self._pending is None:
+            return _Resp([dict(self.row)] if matched else [])
+        if matched and not self.force_miss:
+            self.row.update(self._pending)
+            return _Resp([dict(self.row)], count=1)
+        return _Resp([], count=0)
+
+
+class _FakeSupabaseClient:
+    """没有本地原子方法，走 `_cas_field_delta` 的条件更新分支。"""
+
+    def __init__(self, row, force_miss=False):
+        self.row = row
+        self.force_miss = force_miss
+        self.updates = []
+
+    def table(self, name):
+        return _FakeTable(self.row, self.updates, force_miss=self.force_miss)
+
+
+def test_cas_path_consumes_and_guards(app_module):
+    """Supabase 分支：条件更新按旧值比较，余额不足时不写库。"""
+    row = {"id": "u-1", "remaining_tasks": 2, "total_tasks_used": 0}
+    client = _FakeSupabaseClient(row)
+
+    assert app_module._consume_quota(client, "u-1") == 1
+    assert app_module._consume_quota(client, "u-1") == 0
+    assert app_module._consume_quota(client, "u-1") is None
+    assert app_module._release_quota(client, "u-1") == 1
+    assert app_module._record_task_used(client, "u-1") == 1
+    assert row["remaining_tasks"] == 1
+    assert row["total_tasks_used"] == 1
+
+
+def test_cas_path_reports_failure_when_conditional_update_misses(app_module):
+    """条件更新影响行数为 0（被并发抢先）时不能当作成功，重试耗尽即拒绝。"""
+    row = {"id": "u-2", "remaining_tasks": 5, "total_tasks_used": 0}
+    client = _FakeSupabaseClient(row, force_miss=True)
+
+    assert app_module._consume_quota(client, "u-2") is None
+    assert row["remaining_tasks"] == 5

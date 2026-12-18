@@ -117,6 +117,9 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         cls_job_id = resp.json()["job_id"]
         type(self).job_id = cls_job_id
+        # 新语义：配额在上传时预占，所以这里已经是 9（初始 10）；
+        # 任务失败 / 停止 / 删除会归还，成功才累加 total_tasks_used。
+        self.assertEqual(resp.json()["remaining_tasks"], 9)
 
         deadline = time.time() + JOB_TIMEOUT
         status = None

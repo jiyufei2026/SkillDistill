@@ -239,6 +239,7 @@ Authorization: Bearer <token>
 ```
 
 > `remaining_tasks` 为 `-1` 表示管理员账号，配额无限。
+> 值取自数据库当前余额：处理中的任务已预占配额，因此会先体现为已扣除，任务失败 / 停止 / 删除后归还。
 
 **错误响应**
 
@@ -318,6 +319,11 @@ Authorization: Bearer <token>
 
 上传 PDF/EPUB 文件，自动开始后台处理。每次上传消耗 1 个任务配额（管理员不受限）。
 
+> 配额语义（阶段 5 起）：上传时**预占** 1 次（存储层条件更新 `remaining_tasks > 0` 原子扣减，
+> 不只依赖 token 里的余额），任务成功终态才累加 `total_tasks_used`；任务**失败 / 停止 / 删除**
+> 会归还预占，因此"成功才计费、失败不计费"不变。并发上传同一账号不会超发：余额为 `K` 时
+> 最多 `K` 个上传被放行，其余返回 403。
+
 **请求**
 
 ```
@@ -346,7 +352,7 @@ Content-Type: multipart/form-data
 |------|------|------|
 | job_id | string | 任务 ID，用于后续查询进度、下载结果 |
 | status | string | 初始状态为 `queued` |
-| remaining_tasks | number | 剩余任务数。`-1` 表示管理员无限配额 |
+| remaining_tasks | number | 预占后的剩余任务数。`-1` 表示管理员无限配额 |
 
 **错误响应**
 
