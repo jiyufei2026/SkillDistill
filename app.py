@@ -11,6 +11,7 @@ import json
 import uuid
 import zipfile
 import re
+from collections import deque
 from pathlib import Path
 from datetime import datetime
 from flask import Flask, request, jsonify, send_file, render_template_string, g
@@ -101,6 +102,24 @@ def _is_valid_mobile(phone: str) -> bool:
     return bool(re.fullmatch(r'1\d{10}', phone or ''))
 
 
+_PHONE_INPUT_RE = re.compile(r'(?:\+86)?1\d{10}')
+
+
+def _parse_login_phone(raw) -> str | None:
+    """把登录请求里的手机号归一化为 `+86` 形式；非法返回 None。
+
+    只接受 11 位大陆手机号，允许带 `+86` 前缀，且整串不得有其它字符。
+    调用方拿到 None 一律返回 400，不进入发码、建号与频控流程。
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not _PHONE_INPUT_RE.fullmatch(text):
+        return None
+    phone = _normalize_phone(text)
+    return f'+86{phone}' if _is_valid_mobile(phone) else None
+
+
 # 管理员手机号：逗号分隔的完整手机号，精确匹配；未配置时没有任何管理员
 ADMIN_PHONES = {
     _normalize_phone(p)
@@ -124,6 +143,15 @@ verification_codes = {}  # {phone: {'code': '123456', 'expiry': datetime, 'attem
 # Store active tokens in memory (maps token -> user_info)
 active_tokens = {}
 
+# 撤销名单条数上限：FIFO 淘汰最旧 token，避免匿名 logout 请求无限放大内存
+# （与 src/job_store.py 的墓碑上限同一做法）
+MAX_REVOKED_TOKENS = 8192
+
+# 已登出的 token（含 DEV 模式的无状态 dev_token），鉴权时一律拒绝
+revoked_tokens = set()
+_revoked_tokens_order = deque()
+_revoked_tokens_lock = threading.Lock()
+
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
@@ -136,6 +164,21 @@ def safe_log(msg: str):
         pass
     except Exception:
         pass
+
+
+def _revoke_token(token: str) -> None:
+    """把 token 写入撤销名单，并按 FIFO 上限淘汰最旧条目。
+
+    只允许由 logout 在确认 token 能解析出用户后调用；上限保证匿名伪造
+    token 无法撑大内存（参考 src/job_store.py 的墓碑上限）。
+    """
+    with _revoked_tokens_lock:
+        if token in revoked_tokens:
+            return
+        revoked_tokens.add(token)
+        _revoked_tokens_order.append(token)
+        while len(_revoked_tokens_order) > MAX_REVOKED_TOKENS:
+            revoked_tokens.discard(_revoked_tokens_order.popleft())
 
 # Secret key: read from env, or generate and persist to file
 import secrets
@@ -2075,6 +2118,12 @@ def get_user_from_token(token):
 def _lookup_user_from_token(token):
     """Get user information from token"""
     try:
+        # 已登出的 token 必须先拦掉：DEV token 是无状态自验证串，
+        # 不查撤销名单时 logout 无法真正失效。
+        if token and token in revoked_tokens:
+            app.logger.warning("[Auth] Rejected token: already logged out")
+            return None
+
         # Check if it's a dev mode token
         if token and token.startswith('dev_token_'):
             # DEV 模式以外的环境一律拒绝伪造/遗留的 dev token
@@ -2259,19 +2308,16 @@ def send_verification_code():
     }
     """
     try:
-        data = request.get_json()
-        phone = data.get('phone')
-        
+        data = request.get_json(silent=True)
+        phone = data.get('phone') if isinstance(data, dict) else None
+
         if not phone:
             return jsonify({'error': 'Phone number is required'}), 400
-        
-        # Auto-add +86 prefix if not present
-        if not phone.startswith('+'):
-            # Validate 11-digit Chinese mobile number
-            if len(phone) == 11 and phone.startswith('1'):
-                phone = '+86' + phone
-            else:
-                return jsonify({'error': 'Please enter a valid 11-digit mobile number'}), 400
+
+        # 严格校验：仅 11 位大陆手机号，可带 +86 前缀；非法号码不进入发码流程
+        phone = _parse_login_phone(phone)
+        if phone is None:
+            return jsonify({'error': 'Please enter a valid 11-digit mobile number'}), 400
         
         # 频控：同号冷却 / 单号窗口上限 / 单 IP 窗口上限
         # 必须在任何短信发送动作之前完成，被拒绝的请求不计入计数
@@ -2335,7 +2381,8 @@ def send_verification_code():
         app.logger.error(f"Error sending verification code: {e}")
         import traceback
         app.logger.error(f"Traceback: {traceback.format_exc()}")
-        return jsonify({'error': str(e)}), 500
+        # 固定文案，不回显内部异常文本
+        return jsonify({'error': 'Failed to send verification code. Please try again later.'}), 500
 
 
 @app.route('/api/auth/verify-code', methods=['POST'])
@@ -2361,19 +2408,17 @@ def verify_code_and_login():
     }
     """
     try:
-        data = request.get_json()
-        phone = data.get('phone')
-        token = data.get('token')
+        data = request.get_json(silent=True)
+        phone = data.get('phone') if isinstance(data, dict) else None
+        token = data.get('token') if isinstance(data, dict) else None
         
         if not phone or not token:
             return jsonify({'error': '手机号和验证码是必填项'}), 400
         
-        # Auto-add +86 prefix if not present
-        if not phone.startswith('+'):
-            if len(phone) == 11 and phone.startswith('1'):
-                phone = '+86' + phone
-            else:
-                return jsonify({'error': '请输入正确的11位手机号'}), 400
+        # 与 send-code 相同的严格校验；非法号码直接 400，不查库、不建用户
+        phone = _parse_login_phone(phone)
+        if phone is None:
+            return jsonify({'error': '请输入正确的11位手机号'}), 400
         
         app.logger.info(f"[Auth] Verifying code for phone: {phone}, token: {token[:3]}***")
         
@@ -2540,8 +2585,9 @@ def verify_code_and_login():
         import traceback
         error_details = traceback.format_exc()
         app.logger.error(f"[Auth] Error verifying code: {e}\n{error_details}")
+        # 固定文案，不回显内部异常文本
         return jsonify({
-            'error': f'验证失败：{str(e)}',
+            'error': '验证失败，请稍后重试',
             'code': 'SERVER_ERROR'
         }), 500
 
@@ -2566,9 +2612,11 @@ def logout():
         if not token:
             return jsonify({'error': 'No token provided'}), 400
         
-        # Remove from active_tokens cache
-        if token in active_tokens:
-            del active_tokens[token]
+        # 只撤销能解析出用户的 token：伪造 / 已失效 token 仍然幂等返回成功，
+        # 但不写名单，避免不登录就能撑大撤销名单
+        if get_user_from_token(token):
+            _revoke_token(token)
+        active_tokens.pop(token, None)
         
         # Revoke session with Supabase Auth (for JWT tokens)
         if token.startswith('eyJ'):
@@ -2585,7 +2633,7 @@ def logout():
     
     except Exception as e:
         app.logger.error(f"Error logging out: {e}")
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Logout failed. Please try again later.'}), 500
 
 
 @app.route('/api/user/status', methods=['GET'])
