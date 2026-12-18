@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkillDistill 变异测试装备与首轮深度审查</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --panel:#ffffff; --ink:#1c2430; --muted:#5b6675;
+    --line:#e3e7ec; --brand:#1f6feb; --brand-soft:#e8f0fe;
+    --ok:#0f7b46; --ok-soft:#e6f4ec; --bad:#b42318; --bad-soft:#fdecea;
+    --warn:#9a6700; --warn-soft:#fff4d6; --code:#f3f5f8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;
+    line-height:1.65;font-size:15px}
+  header{background:linear-gradient(135deg,#12233b 0%,#1f4068 100%);color:#fff;padding:44px 28px 36px}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 22px}
+  header .wrap{padding:0 22px}
+  h1{margin:0 0 10px;font-size:30px;letter-spacing:.4px}
+  .sub{color:#c9d6e6;font-size:15px;margin:0}
+  .badges{margin-top:18px;display:flex;flex-wrap:wrap;gap:10px}
+  .badge{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22);
+    border-radius:999px;padding:5px 13px;font-size:13px;color:#eaf1fa}
+  main{padding:30px 0 60px}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+    padding:26px 28px;margin:0 0 22px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+  h2{font-size:21px;margin:0 0 6px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+  h2 .n{color:var(--brand);margin-right:8px;font-variant-numeric:tabular-nums}
+  h3{font-size:16px;margin:22px 0 8px}
+  p{margin:8px 0}
+  .muted{color:var(--muted)}
+  .small{font-size:13px}
+  .grid{display:grid;gap:14px}
+  .g4{grid-template-columns:repeat(4,1fr)}
+  .g3{grid-template-columns:repeat(3,1fr)}
+  .g2{grid-template-columns:repeat(2,1fr)}
+  @media(max-width:820px){.g4,.g3,.g2{grid-template-columns:1fr 1fr}}
+  @media(max-width:560px){.g4,.g3,.g2{grid-template-columns:1fr}}
+  .stat{border:1px solid var(--line);border-radius:12px;padding:16px 18px;background:#fbfcfd}
+  .stat .label{font-size:12.5px;color:var(--muted);letter-spacing:.3px}
+  .stat .value{font-size:27px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
+  .stat .hint{font-size:12px;color:var(--muted);margin-top:2px}
+  .ok{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+  table{width:100%;border-collapse:collapse;margin:12px 0;font-size:13.5px}
+  th,td{border:1px solid var(--line);padding:9px 10px;text-align:left;vertical-align:top}
+  th{background:#f7f9fb;font-weight:600;color:#334155;font-size:13px}
+  tr:nth-child(even) td{background:#fcfdfe}
+  code{background:var(--code);border:1px solid #e6e9ee;border-radius:5px;
+    padding:1px 5px;font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace;font-size:12.5px}
+  pre{background:#0f1b2d;color:#dbe7f5;border-radius:10px;padding:16px 18px;overflow:auto;
+    font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace;font-size:12.5px;line-height:1.55}
+  pre code{background:none;border:none;color:inherit;padding:0;font-size:inherit}
+  .pill{display:inline-block;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:600;white-space:nowrap}
+  .pill.a{background:var(--bad-soft);color:var(--bad)}
+  .pill.b{background:var(--warn-soft);color:var(--warn)}
+  .pill.c{background:var(--brand-soft);color:#1558c0}
+  .pill.ok{background:var(--ok-soft);color:var(--ok)}
+  .callout{border-left:4px solid var(--brand);background:var(--brand-soft);
+    padding:12px 16px;border-radius:0 8px 8px 0;margin:14px 0}
+  .callout.warn{border-left-color:#d4a72c;background:var(--warn-soft)}
+  .callout.bad{border-left-color:#d92d20;background:var(--bad-soft)}
+  .callout.ok{border-left-color:#12b76a;background:var(--ok-soft)}
+  .callout p{margin:4px 0}
+  ul,ol{margin:8px 0 8px 22px;padding:0}
+  li{margin:5px 0}
+  .bar{height:10px;background:#e9edf3;border-radius:999px;overflow:hidden;margin-top:8px}
+  .bar > i{display:block;height:100%;background:linear-gradient(90deg,#12b76a,#3b82f6)}
+  .toc{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+  .toc a{font-size:13px;color:#1558c0;background:var(--brand-soft);text-decoration:none;
+    padding:4px 11px;border-radius:999px}
+  .toc a:hover{background:#d8e6ff}
+  .kv{display:grid;grid-template-columns:150px 1fr;gap:4px 14px;font-size:13.5px}
+  .kv .k{color:var(--muted)}
+  footer{color:var(--muted);font-size:12.5px;text-align:center;padding:0 20px 40px}
+  .mono{font-family:"SFMono-Regular",Consolas,monospace}
+  .nowrap{white-space:nowrap}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>SkillDistill 变异测试装备 + 首轮深度审查</h1>
+    <p class="sub">配额扣减 / 归还 / 结算 与 任务终态冻结 / 取消 的可测性评估</p>
+    <div class="badges">
+      <span class="badge">仓库：jiyufei2026/SkillDistill</span>
+      <span class="badge">分支：feature/local-storage</span>
+      <span class="badge">提交：100c081a</span>
+      <span class="badge">运行日期：2026-12-18</span>
+      <span class="badge">只读业务代码 · 未开 PR · 未推远端</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section id="summary">
+    <h2><span class="n">01</span>执行摘要</h2>
+    <div class="grid g4">
+      <div class="stat">
+        <div class="label">本轮执行 mutant</div>
+        <div class="value">40</div>
+        <div class="hint">上限 40；app.py 共生成 1785 个</div>
+      </div>
+      <div class="stat">
+        <div class="label">首轮 killed / survived</div>
+        <div class="value"><span class="ok">31</span> / <span class="bad">9</span></div>
+        <div class="hint">变异得分 77.5%</div>
+      </div>
+      <div class="stat">
+        <div class="label">timeout / no-tests</div>
+        <div class="value">0 / 0</div>
+        <div class="hint">0 suspicious</div>
+      </div>
+      <div class="stat">
+        <div class="label">首轮总耗时</div>
+        <div class="value">16m22s</div>
+        <div class="hint">平均 24.57s / mutant（4 workers）</div>
+      </div>
+    </div>
+    <div class="bar" aria-label="首轮变异得分 77.5%"><i style="width:77.5%"></i></div>
+    <p class="small muted">横条为首轮变异得分（killed / 执行总数 = 31 / 40）。</p>
+
+    <div class="callout">
+      <p><strong>一句话结论：</strong>配额核心路径的测试网基本有效（77.5%），但 4 个幸存变异指向同一个生产级盲点——<strong>没有任何测试断言配额读写必须使用 service role</strong>；另有 2 个异常分支完全没有用例进入，其中「预占失败却放行」会把配额风控撕开一个口子。</p>
+    </div>
+    <div class="callout warn">
+      <p><strong>结构性发现：</strong>mutmut 会跳过所有带装饰器的函数，<code>@app.route</code> 包裹的 <code>stop_job</code> / <code>delete_job</code> / <code>get_status</code> 因此 <strong>0 个 mutant</strong>，任务终态冻结与取消逻辑在本轮无法被变异测试覆盖。要纳入门禁，需先把路由内的状态机核心抽成无装饰器函数。</p>
+    </div>
+
+    <nav class="toc">
+      <a href="#env">环境与工具</a>
+      <a href="#baseline">基线</a>
+      <a href="#scope">变异范围</a>
+      <a href="#stats">统计</a>
+      <a href="#survivors">Survivor 清单</a>
+      <a href="#analysis">逐条分析</a>
+      <a href="#probe">探针验证</a>
+      <a href="#tests">建议测试</a>
+      <a href="#ci">进 CI</a>
+      <a href="#limits">限制</a>
+    </nav>
+  </section>
+
+  <section id="env">
+    <h2><span class="n">02</span>环境、工具与关键偏差</h2>
+    <div class="kv">
+      <div class="k">代码版本</div><div><span class="mono">100c081a304cabb7bdf1f4ec13e4b08f28624778</span>（feature/local-storage）</div>
+      <div class="k">Python</div><div>3.13.5，venv 位于 <code>/tmp/sd-venv</code></div>
+      <div class="k">pytest</div><div>9.1.1（requirements-dev.txt 要求 &gt;=8.0）</div>
+      <div class="k">测试替身</div><div><code>PYTHONPATH=&lt;repo&gt;/tests/stubs</code></div>
+      <div class="k">运行变量</div><div class="mono small">USE_LOCAL_DB=true · USE_LOCAL_STORAGE=true · DEV_MODE=true · LOCAL_DATA_DIR=/tmp/sd-mutation · USE_LOCAL_LLM=true · DEEPSEEK_API_KEY=dummy · DEEPSEEK_BASE_URL=http://127.0.0.1:9/v1</div>
+      <div class="k">变异工具</div><div>mutmut <strong>3.8.0</strong>（见下方偏差说明）</div>
+      <div class="k">隔离方式</div><div><code>process_isolation=forkserver</code>、<code>forkserver_warmup=collect</code></div>
+      <div class="k">并发</div><div><code>--max-children 4</code></div>
+    </div>
+
+    <h3>工具版本偏差（如实记录）</h3>
+    <div class="callout bad">
+      <p><strong>指定的 <code>mutmut==3.10.0</code> 无法安装。</strong>PyPI 上 mutmut 最高版本为 <strong>3.8.0</strong>，不存在 3.10.0。</p>
+      <p>3.8.0 声明依赖 <code>libcst&gt;=1.9.0</code>，但当前 pip 源最高只有 <code>libcst 1.8.6</code>。实际做法：先装 3.8.0 的 wheel 依赖，再执行 <code>pip install --no-deps mutmut-3.8.0-py3-none-any.whl</code>，最终 <code>mutmut --version</code> 输出 3.8.0，完整跑通 40 个 mutant 与 7 个复验 mutant。此偏差不影响 <code>process_isolation=forkserver</code> 与函数级 mutant 名过滤，但 <strong>CI 上应按 3.8.0 固定版本</strong>，公网 PyPI 可正常解析 libcst 1.9+。</p>
+    </div>
+
+    <h3>临时配置（验证后已删除，未留在仓库）</h3>
+    <pre><code>[mutmut]
+source_paths = app.py
+process_isolation = forkserver
+forkserver_warmup = collect
+pytest_add_cli_args =
+    -x
+    -q
+timeout_multiplier = 3.0
+timeout_constant = 2.0
+also_copy =
+    src/
+    templates/
+    static/
+    assets/</code></pre>
+    <p class="small muted"><code>also_copy</code> 是必要的：mutmut 在 <code>mutants/</code> 下重建工程，app.py 会 <code>sys.path.insert(.../'src')</code> 并依赖 templates/static，不复制会导入失败。</p>
+  </section>
+
+  <section id="baseline">
+    <h2><span class="n">03</span>基线：全量 pytest 为绿</h2>
+    <p>在指定离线变量下执行 <code>python -m pytest -q</code>：</p>
+    <div class="grid g3">
+      <div class="stat"><div class="label">passed</div><div class="value ok">186</div></div>
+      <div class="stat"><div class="label">xfailed</div><div class="value warn">1</div></div>
+      <div class="stat"><div class="label">耗时</div><div class="value">173.47s</div><div class="hint">2 分 53 秒</div></div>
+    </div>
+    <p class="small">唯一 xfail：<code>tests/test_route_contracts.py::test_user_skills_lists_stopped_job</code>，原因是 stopped 任务刷新后不在 <code>/api/user/skills</code> 的投影集合中（与 API.md 2.2 不一致），属既有已知差异，不影响本轮变异结论。</p>
+  </section>
+
+  <section id="scope">
+    <h2><span class="n">04</span>变异范围：为什么只跑 40 个</h2>
+    <p>app.py 单文件共生成 <strong>1785</strong> 个 mutant。按「单轮不超过 40」的约束，通过 <code>mutmut run</code> 的 mutant 名 glob 精确限定两个函数：</p>
+    <table>
+      <thead><tr><th>函数</th><th>起始行</th><th>职责</th><th>生成的 mutant</th><th>本轮执行</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">_reserve_quota</td><td>439</td><td>上传预占：管理员放行、DB 异常、争抢上抛、预占登记与落盘</td><td>24</td><td>24</td></tr>
+        <tr><td class="mono">_commit_quota</td><td>465</td><td>成功结算：出表、落盘、total_tasks_used +1</td><td>16</td><td>16</td></tr>
+        <tr><td colspan="3"><strong>合计</strong></td><td><strong>40</strong></td><td><strong>40</strong></td></tr>
+      </tbody>
+    </table>
+    <pre><code>mutmut run --max-children 4 \
+  'app.x__reserve_quota__mutmut_*' \
+  'app.x__commit_quota__mutmut_*'</code></pre>
+    <p class="small muted">mutmut 3.8 的 <code>only_mutate</code> 只按文件路径匹配（<code>configuration.py</code> 中 <code>fnmatch(path_str, p)</code>），函数级限流实际发生在运行期：用 <code>mutant_name</code> glob 过滤待执行集合。因此生成阶段仍覆盖整个 app.py，但真正执行的只有 40 个。</p>
+
+    <h3>未能纳入本轮的函数</h3>
+    <table>
+      <thead><tr><th>目标</th><th>为什么没跑</th><th>状态</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">stop_job / delete_job / get_status</td><td>带 <code>@app.route</code> 装饰器；mutmut 3.8 在 <code>mutation/file_mutation.py</code> 中显式跳过 decorated FunctionDef，避免重复注册路由与导入副作用</td><td><span class="pill a">0 mutant</span> 未验证</td></tr>
+        <tr><td class="mono">_refund_quota</td><td>20 个 mutant，加进来会超过 40 上限</td><td><span class="pill c">未验证</span></td></tr>
+        <tr><td class="mono">_consume_quota / _release_quota / _record_task_used</td><td>27 / 21 / 21 个 mutant，单函数即接近或超过预算</td><td><span class="pill c">未验证</span></td></tr>
+        <tr><td class="mono">_cas_field_delta</td><td>77 个 mutant，远超预算</td><td><span class="pill c">未验证</span></td></tr>
+        <tr><td class="mono">restore_quota_reservations</td><td>26 个 mutant，超预算</td><td><span class="pill c">未验证</span></td></tr>
+        <tr><td class="mono">_fail_job_on_empty_skills</td><td>24 个 mutant，若与终态冻结一起跑会挤掉配额核心路径</td><td><span class="pill c">未验证</span></td></tr>
+      </tbody>
+    </table>
+    <div class="callout">
+      <p>建议下一轮把 <code>_refund_quota</code>（20）与 <code>_fail_job_on_empty_skills</code>（24）拆成两轮各 ≤40；终态冻结若要可变异，先做「路由薄壳 + 纯函数核心」的抽取，这是测试装备的前置改造，不是业务逻辑改动。</p>
+    </div>
+  </section>
+
+  <section id="stats">
+    <h2><span class="n">05</span>硬指标</h2>
+    <table>
+      <thead><tr><th>指标</th><th>数值</th><th>口径 / 来源</th></tr></thead>
+      <tbody>
+        <tr><td>app.py 生成的 mutant 总数</td><td>1785</td><td>mutmut 生成阶段输出：<code>1 files mutated</code>；meta 键数量</td></tr>
+        <tr><td>本轮执行 mutant 总数</td><td><strong>40</strong></td><td>mutant 名 glob 过滤后实际执行</td></tr>
+        <tr><td>killed</td><td class="ok"><strong>31</strong></td><td>exit code 1 / 3</td></tr>
+        <tr><td>survived</td><td class="bad"><strong>9</strong></td><td>exit code 0</td></tr>
+        <tr><td>timeout</td><td>0</td><td>exit code 24 / 36 / 152 / 255 等</td></tr>
+        <tr><td>no tests / suspicious / skipped</td><td>0 / 0 / 0</td><td>exit code 33 / 35 / 34</td></tr>
+        <tr><td>首轮变异得分</td><td>31 / 40 = <strong>77.5%</strong></td><td>killed ÷ 执行总数</td></tr>
+        <tr><td>首轮总耗时</td><td><strong>16m22.648s</strong></td><td><code>time mutmut run ...</code> 的 real</td></tr>
+        <tr><td>平均每个 mutant 耗时</td><td><strong>24.57s</strong></td><td>982.648s ÷ 40</td></tr>
+        <tr><td>复验运行耗时</td><td>7m12.345s</td><td>含新增探针的覆盖统计 + clean tests + 7 个 mutant，不参与上面的平均值</td></tr>
+        <tr><td>补测后变异得分</td><td>38 / 40 = <strong>95.0%</strong></td><td>7 个 survivor 被探针测试杀死；剩余 2 个为日志等价变异</td></tr>
+      </tbody>
+    </table>
+
+    <h3>按函数拆分</h3>
+    <table>
+      <thead><tr><th>函数</th><th>mutant</th><th>killed</th><th>survived</th><th>存活率</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">_reserve_quota</td><td>24</td><td>19</td><td>5</td><td>20.8%</td></tr>
+        <tr><td class="mono">_commit_quota</td><td>16</td><td>12</td><td>4</td><td>25.0%</td></tr>
+        <tr><td><strong>合计</strong></td><td><strong>40</strong></td><td><strong>31</strong></td><td><strong>9</strong></td><td><strong>22.5%</strong></td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section id="survivors">
+    <h2><span class="n">06</span>Survivor 清单（9 条）</h2>
+    <p class="small muted">行号来自 app.py 当前提交；diff 通过 <code>mutmut show &lt;mutant&gt;</code> 获取。</p>
+    <table>
+      <thead>
+        <tr><th>#</th><th>mutant</th><th>文件:行</th><th>函数</th><th>原语句</th><th>变异后语句</th><th>分类</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>1</td><td class="mono small">reserve_6</td><td class="mono nowrap">app.py:450</td><td class="mono">_reserve_quota</td>
+          <td><code>client = get_supabase_client(use_service_role=True)</code></td>
+          <td><code>client = get_supabase_client(use_service_role=None)</code></td>
+          <td><span class="pill b">b 断言太弱</span></td>
+        </tr>
+        <tr>
+          <td>2</td><td class="mono small">reserve_7</td><td class="mono nowrap">app.py:450</td><td class="mono">_reserve_quota</td>
+          <td><code>client = get_supabase_client(use_service_role=True)</code></td>
+          <td><code>client = get_supabase_client(use_service_role=False)</code></td>
+          <td><span class="pill b">b 断言太弱</span></td>
+        </tr>
+        <tr>
+          <td>3</td><td class="mono small">reserve_15</td><td class="mono nowrap">app.py:455</td><td class="mono">_reserve_quota</td>
+          <td><code>safe_log(f"[Quota] Job {job_id}: reservation failed: {e}")</code></td>
+          <td><code>safe_log(None)</code></td>
+          <td><span class="pill c">c 等价</span></td>
+        </tr>
+        <tr>
+          <td>4</td><td class="mono small">reserve_16</td><td class="mono nowrap">app.py:456</td><td class="mono">_reserve_quota</td>
+          <td><code>return False, 0</code></td>
+          <td><code>return True, 0</code></td>
+          <td><span class="pill a">a 测试缺失</span></td>
+        </tr>
+        <tr>
+          <td>5</td><td class="mono small">reserve_17</td><td class="mono nowrap">app.py:456</td><td class="mono">_reserve_quota</td>
+          <td><code>return False, 0</code></td>
+          <td><code>return False, 1</code></td>
+          <td><span class="pill c">c 等价</span></td>
+        </tr>
+        <tr>
+          <td>6</td><td class="mono small">commit_8</td><td class="mono nowrap">app.py:476</td><td class="mono">_commit_quota</td>
+          <td><code>client = get_supabase_client(use_service_role=True)</code></td>
+          <td><code>client = get_supabase_client(use_service_role=None)</code></td>
+          <td><span class="pill b">b 断言太弱</span></td>
+        </tr>
+        <tr>
+          <td>7</td><td class="mono small">commit_9</td><td class="mono nowrap">app.py:476</td><td class="mono">_commit_quota</td>
+          <td><code>client = get_supabase_client(use_service_role=True)</code></td>
+          <td><code>client = get_supabase_client(use_service_role=False)</code></td>
+          <td><span class="pill b">b 断言太弱</span></td>
+        </tr>
+        <tr>
+          <td>8</td><td class="mono small">commit_15</td><td class="mono nowrap">app.py:479</td><td class="mono">_commit_quota</td>
+          <td><code>safe_log(f"[Quota] Job {job_id}: failed to record usage: {e}")</code></td>
+          <td><code>safe_log(None)</code></td>
+          <td><span class="pill c">c 等价</span></td>
+        </tr>
+        <tr>
+          <td>9</td><td class="mono small">commit_16</td><td class="mono nowrap">app.py:480</td><td class="mono">_commit_quota</td>
+          <td><code>return False</code></td>
+          <td><code>return True</code></td>
+          <td><span class="pill a">a 测试缺失</span></td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="small">分类计数：(a) 测试缺失 <strong>2</strong> · (b) 断言太弱 <strong>4</strong> · (c) 等价变异 <strong>3</strong>。</p>
+  </section>
+
+  <section id="analysis">
+    <h2><span class="n">07</span>逐条缺口分析</h2>
+
+    <h3>缺口 1：<code>use_service_role</code> 从未被断言（4 个 survivor）</h3>
+    <p><strong>survivor：</strong>reserve_6 / reserve_7 / commit_8 / commit_9（app.py:450、476）</p>
+    <p><strong>分类：</strong><span class="pill b">b 断言太弱</span>。现有用例确实执行到了这两行（<code>test_quota_atomic.py</code> 的预占、结算、上传并发用例都会走），但只断言余额、台账、<code>total_tasks_used</code>，没有任何断言检查传给 <code>get_supabase_client</code> 的 <code>use_service_role</code>。</p>
+    <p><strong>为什么本地杀不掉：</strong>离线模式使用 <code>LocalSupabaseClient</code>，它不区分 anon / service role，参数传 <code>True/False/None</code> 行为一致。</p>
+    <p><strong>生产风险：</strong>Supabase 的 <code>users</code> 更新依赖 service role 绕过 RLS。若该参数退化为 False，预占可能更新 0 行 → <code>_consume_quota</code> 返回 None → 所有上传 403；结算则可能静默不计次。属于「本地全绿、线上配额失灵」的典型盲区。</p>
+
+    <h3>缺口 2：预占的后端异常分支没有用例（survivor reserve_16）</h3>
+    <p><strong>survivor：</strong>reserve_16（app.py:456，<code>return False, 0</code> → <code>return True, 0</code>）</p>
+    <p><strong>分类：</strong><span class="pill a">a 测试缺失</span>。<code>except Exception</code> 分支只被 <code>QuotaContentionError</code> 的上抛路径覆盖，普通 DB 异常从未穿过 <code>_reserve_quota</code>。</p>
+    <p><strong>行为后果：</strong>存储层报错时本应拒绝上传，变异后返回放行 → 请求继续落盘、建任务，但没有预占登记、也没有台账，终态的成功/失败结算都无从谈起，等于在 DB 故障窗口内绕过配额。</p>
+
+    <h3>缺口 3：结算失败路径的返回值契约（survivor commit_16）</h3>
+    <p><strong>survivor：</strong>commit_16（app.py:480，<code>return False</code> → <code>return True</code>）</p>
+    <p><strong>分类：</strong><span class="pill a">a 测试缺失</span>。异常分支无用例；同时 <code>process_pdf</code> 第 1180 行调用 <code>_commit_quota(job_id)</code> 时丢弃了返回值，所以今天没有对外行为差异，影响等级低于缺口 2。但函数 docstring 明确「失败返回 False」，且预占此时已经出表——若未来调用方依赖返回值做补偿，错误契约会放大「扣了不记」问题。</p>
+
+    <h3>缺口 4：失败返回值第二项（survivor reserve_17）</h3>
+    <p><strong>survivor：</strong>reserve_17（app.py:456，<code>return False, 0</code> → <code>return False, 1</code>）</p>
+    <p><strong>分类：</strong><span class="pill c">c 等价变异</span>。上传入口在 <code>reserved</code> 为 False 时直接返回字面量 <code>remaining_tasks: 0</code>，第二项不会被使用，对外行为无差异。探针用精确元组断言可以杀死它，但那属于内部契约加固，不是线上缺陷。</p>
+
+    <h3>缺口 5：日志文案变异（2 个 survivor）</h3>
+    <p><strong>survivor：</strong>reserve_15 / commit_15（app.py:455、479，<code>safe_log(f"...")</code> → <code>safe_log(None)</code>）</p>
+    <p><strong>分类：</strong><span class="pill c">c 等价变异</span>。只改变日志内容，<code>safe_log(None)</code> 不会抛异常，业务状态与返回值均不变。不建议为日志文案写断言（脆弱且收益低）；若可观测性是硬要求，应改为结构化日志字段并单独测试。</p>
+  </section>
+
+  <section id="probe">
+    <h2><span class="n">08</span>探针验证：补一条测试，真的能杀死吗？</h2>
+    <p>针对缺口 1–3，临时新增 <code>tests/test_mutation_gap_probe_tmp.py</code>（4 条用例），先在原代码上跑通，再用同一批 mutant 复跑。验证后测试文件已删除。</p>
+    <table>
+      <thead><tr><th>探针测试</th><th>断言什么</th><th>原代码</th><th>杀死的 mutant</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="mono small">test_quota_settlement_uses_service_role</td>
+          <td>用 spy 替换 <code>get_supabase_client</code>，断言预占与结算的每次调用都满足 <code>use_service_role is True</code></td>
+          <td><span class="pill ok">通过</span></td>
+          <td>reserve_6、reserve_7、commit_8、commit_9</td>
+        </tr>
+        <tr>
+          <td class="mono small">test_reserve_denies_when_backend_errors</td>
+          <td>客户端抛 RuntimeError；断言返回 <code>(False, 0)</code>，且 job 不在 <code>_quota_reservations</code></td>
+          <td><span class="pill ok">通过</span></td>
+          <td>reserve_16、reserve_17</td>
+        </tr>
+        <tr>
+          <td class="mono small">test_commit_reports_failure_when_usage_write_fails</td>
+          <td>让 <code>_record_task_used</code> 抛异常；断言 <code>_commit_quota</code> 返回 False</td>
+          <td><span class="pill ok">通过</span></td>
+          <td>commit_16</td>
+        </tr>
+        <tr>
+          <td class="mono small">test_reserve_propagates_contention</td>
+          <td>客户端抛 <code>QuotaContentionError</code>；断言异常继续上抛</td>
+          <td><span class="pill ok">通过</span></td>
+          <td>未直接命中本轮 survivor（配套防回归，建议保留）</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="grid g3">
+      <div class="stat"><div class="label">原代码探针结果</div><div class="value ok">4 passed</div><div class="hint">0.53s</div></div>
+      <div class="stat"><div class="label">复验后翻转</div><div class="value">7 → killed</div><div class="hint">survived → killed</div></div>
+      <div class="stat"><div class="label">复验后剩余 survivor</div><div class="value bad">2</div><div class="hint">均为日志等价变异</div></div>
+    </div>
+    <p class="small muted">复验命令与首轮一致，仅把 mutant 名逐个列出；运行耗时 7m12.345s（包含新用例的覆盖统计重建、clean tests 与 7 个 mutant）。</p>
+    <p><strong>结论：</strong>9 个 survivor 中 7 个是真实可杀的测试缺口，2 个是等价变异。补测后本轮变异得分从 <strong>77.5%</strong> 提升到 <strong>95.0%</strong>。</p>
+  </section>
+
+  <section id="tests">
+    <h2><span class="n">09</span>建议新增的测试</h2>
+    <p>按性价比排序。前三条就是本轮探针验证过的，可直接落入仓库。</p>
+    <table>
+      <thead><tr><th>#</th><th>测什么</th><th>断言什么</th><th>放哪个文件</th><th>预计杀死</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>1</td>
+          <td>配额读写必须走 service role：预占、结算、归还三条路径</td>
+          <td>spy <code>get_supabase_client</code>；每次调用 <code>kwargs["use_service_role"] is True</code>；同时保留余额与台账断言</td>
+          <td class="mono small">tests/test_quota_atomic.py</td>
+          <td>4（reserve_6/7、commit_8/9）</td>
+        </tr>
+        <tr>
+          <td>2</td>
+          <td>预占遇到普通后端异常必须拒绝，且不留台账</td>
+          <td><code>_reserve_quota(...) == (False, 0)</code>；<code>job_id not in _quota_reservations</code>；台账文件不新增该 job</td>
+          <td class="mono small">tests/test_quota_atomic.py</td>
+          <td>2（reserve_16/17）</td>
+        </tr>
+        <tr>
+          <td>3</td>
+          <td>结算写库失败时返回 False，并明确预占去向</td>
+          <td>monkeypatch <code>_record_task_used</code> 抛错；断言 <code>_commit_quota</code> 为 False；若产品要求不丢预占，再断言条目被回填台账（当前实现未回填，需先确认预期）</td>
+          <td class="mono small">tests/test_quota_atomic.py</td>
+          <td>1（commit_16）</td>
+        </tr>
+        <tr>
+          <td>4</td>
+          <td>把终态冻结 / 取消的核心从路由薄壳里抽成纯函数（如 <code>_stop_job_core</code>、<code>_delete_job_core</code>、<code>_status_payload</code>），再测：终态不可回写、重复 stop/delete 幂等、删除墓碑阻止复活</td>
+          <td><code>set_status</code> 对 terminal 返回 False；重复 stop 返回 400/False；delete 后 <code>create</code> 返回 False；stop/delete 各只归还一次配额</td>
+          <td class="mono small">tests/test_job_lifecycle_concurrency.py（扩展）<br>或新增 tests/test_job_transition_core.py</td>
+          <td>结构改造后才可被 mutmut 覆盖（当前 0 mutant）</td>
+        </tr>
+        <tr>
+          <td>5</td>
+          <td>0 技能终态：<code>_fail_job_on_empty_skills</code> 的 first-writer-wins 与配额归还</td>
+          <td>先 request_stop 再触发空结果 → set_status False 且不再 refund；正常空结果 → failed + refund 一次 + 目录清理</td>
+          <td class="mono small">tests/test_empty_skills.py（扩展）</td>
+          <td>下一轮 <code>_fail_job_on_empty_skills</code> 的 24 个 mutant</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="callout ok">
+      <p><strong>最值得补的三条（与结尾回报一致）：</strong>① service role 契约；② 预占后端异常拒绝；③ 结算失败返回值契约。前两条直接对应生产风险，第三条防止未来调用方误信返回值。</p>
+    </div>
+  </section>
+
+  <section id="ci">
+    <h2><span class="n">10</span>如何进 CI：夜间任务，不阻塞 PR</h2>
+    <p>约束：只在 schedule 触发，PR 不跑；job 级 <code>continue-on-error: true</code>，失败不阻断任何人。产物留存便于趋势对比。</p>
+    <pre><code>name: Mutation Nightly
+
+on:
+  schedule:
+    # 每天 18:30 UTC = 次日 02:30 Asia/Shanghai
+    - cron: "30 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutmut:
+    name: 夜间变异测试（不阻塞 PR）
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      PYTHONPATH: ${{ github.workspace }}/tests/stubs
+      USE_LOCAL_DB: "true"
+      USE_LOCAL_STORAGE: "true"
+      DEV_MODE: "true"
+      LOCAL_DATA_DIR: ${{ runner.temp }}/sd-mutation
+      USE_LOCAL_LLM: "true"
+      DEEPSEEK_API_KEY: "dummy"
+      DEEPSEEK_BASE_URL: "http://127.0.0.1:9/v1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+          pip install mutmut==3.8.0
+
+      - name: 写入 mutmut 配置
+        run: |
+          cat &gt; setup.cfg &lt;&lt;'EOF'
+          [mutmut]
+          source_paths = app.py
+          process_isolation = forkserver
+          forkserver_warmup = collect
+          pytest_add_cli_args =
+              -x
+              -q
+          timeout_multiplier = 3.0
+          timeout_constant = 2.0
+          also_copy =
+              src/
+              templates/
+              static/
+              assets/
+          EOF
+
+      - name: 只变异配额预占与结算
+        run: |
+          mutmut run --max-children 4 \
+            'app.x__reserve_quota__mutmut_*' \
+            'app.x__commit_quota__mutmut_*'
+
+      - name: 导出统计
+        if: always()
+        run: mutmut export-cicd-stats || true
+
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutmut-nightly
+          path: |
+            mutants/mutmut-cicd-stats.json
+            mutants/app.py.meta
+          if-no-files-found: warn</code></pre>
+
+    <h3>预计耗时</h3>
+    <table>
+      <thead><tr><th>阶段</th><th>实测 / 估计</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>依赖安装</td><td>未验证</td><td>GitHub Runner 网络与缓存情况未知，不估算</td></tr>
+        <tr><td>mutant 生成</td><td>实测 22.5s</td><td>本沙箱，app.py 全文件生成 1785 个</td></tr>
+        <tr><td>40 个 mutant 执行</td><td>实测 16m22s</td><td>本沙箱 4 workers；GitHub Runner 核数不同，未验证</td></tr>
+        <tr><td>冷缓存覆盖统计</td><td>未单独计时</td><td>首次运行需统计 test → function 映射；本沙箱「生成 + 统计」两阶段从 10:55 走到 10:59，未拆分计时；暖缓存会显著更快</td></tr>
+        <tr><td><strong>夜间 job 合计</strong></td><td><strong>预计 20–25 分钟</strong></td><td>含安装与统计；标注为估计值，未在 GitHub Runner 实测</td></tr>
+      </tbody>
+    </table>
+    <p class="small muted">趋势查看：<code>mutmut browse</code> 或直接读 <code>mutants/mutmut-cicd-stats.json</code> 的 killed / survived / total。nightly 失败只发通知，不设 required check。</p>
+  </section>
+
+  <section id="limits">
+    <h2><span class="n">11</span>限制与未验证项</h2>
+    <ul>
+      <li><strong>mutmut 版本：</strong>指定的 3.10.0 不存在，实际 3.8.0 + libcst 1.8.6（--no-deps）。版本差异可能影响个别 mutant 的生成结果；本轮全部数字来自 3.8.0 实跑。</li>
+      <li><strong>路由状态机：</strong><code>stop_job / delete_job / get_status</code> 因装饰器被 mutmut 跳过，<strong>0 mutant</strong>，其终态冻结与取消行为未纳入本轮变异结论；现有行为测试（<code>test_job_lifecycle_concurrency.py</code>）存在，但未被变异验证。</li>
+      <li><strong>未执行函数：</strong><code>_refund_quota</code>、<code>_consume_quota</code>、<code>_release_quota</code>、<code>_record_task_used</code>、<code>_cas_field_delta</code>、<code>restore_quota_reservations</code>、<code>_fail_job_on_empty_skills</code> 等均未变异，状态为「未验证」。</li>
+      <li><strong>Supabase 真实 RLS：</strong>service role 的生产影响基于代码语义推断，未连真实 Supabase 验证；本轮只证明「没有测试锁定该参数」。</li>
+      <li><strong>CI 耗时：</strong>GitHub Runner 上的实际耗时未验证。</li>
+      <li><strong>业务代码：</strong>未做任何逻辑修改；临时 <code>setup.cfg</code>、<code>mutants/</code>、探针测试文件均已删除，<code>git status</code> 干净。</li>
+    </ul>
+  </section>
+
+  <section id="appendix">
+    <h2><span class="n">12</span>附录：复现命令与产物</h2>
+    <h3>首轮</h3>
+    <pre><code>cd &lt;repo&gt;
+python3.13 -m venv /tmp/sd-venv
+/tmp/sd-venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+/tmp/sd-venv/bin/pip install mutmut==3.8.0
+
+export PYTHONPATH=$PWD/tests/stubs
+export USE_LOCAL_DB=true USE_LOCAL_STORAGE=true DEV_MODE=true \
+       LOCAL_DATA_DIR=/tmp/sd-mutation USE_LOCAL_LLM=true \
+       DEEPSEEK_API_KEY=dummy DEEPSEEK_BASE_URL=http://127.0.0.1:9/v1
+
+/tmp/sd-venv/bin/python -m pytest -q        # 186 passed, 1 xfailed
+
+# 写入上面的 setup.cfg 后：
+time /tmp/sd-venv/bin/mutmut run --max-children 4 \
+  'app.x__reserve_quota__mutmut_*' \
+  'app.x__commit_quota__mutmut_*'</code></pre>
+    <h3>查看 survivor</h3>
+    <pre><code>/tmp/sd-venv/bin/mutmut results
+/tmp/sd-venv/bin/mutmut show 'app.x__reserve_quota__mutmut_16'</code></pre>
+    <p class="small muted">报告由本次实际运行输出生成；所有统计数字来自 mutmut 终端输出、<code>mutants/app.py.meta</code> 与 shell <code>time</code>。未实测的项目已逐项标注「未验证」。</p>
+  </section>
+
+</main>
+<footer>
+  SkillDistill · 变异测试与质量保障 · 2026-12-18 · 只读审查，未修改业务逻辑
+</footer>
+</body>
+</html>
