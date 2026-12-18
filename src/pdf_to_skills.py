@@ -889,18 +889,41 @@ Guidelines:
             parsed = parse_json_block(
                 result_text, expect='dict', required_keys=('results',)
             )
+            results = parsed.data.get('results') if parsed.ok else None
 
-            if parsed.ok:
-                results = parsed.data['results']
+            if parsed.ok and not isinstance(results, list):
+                # {"results": "oops"} 这类结构错配：给出显式原因，而不是等
+                # 后续 .get() 抛 AttributeError 被记成「密度分析异常」
+                self._mark_degraded('density_schema:results_not_list')
+                safe_log(f"  [Degraded] density results is not a list: {type(results).__name__}")
+                for chapter in batch:
+                    chapter.density_score = 50
+                    chapter.key_concepts = ['unknown']
+                    chapter.trigger_scenarios = ['general use']
+            elif parsed.ok:
+                if parsed.repaired:
+                    # 回复被截断后补全：拿到的分数是半截数据，必须留痕
+                    self._mark_degraded('density_json_truncated_repaired')
+                covered = set()
                 for result in results:
                     idx = result.get('index', 0)
                     if idx < len(batch):
+                        covered.add(idx)
                         batch[idx].density_score = result.get('density_score', 50)
                         batch[idx].key_concepts = result.get('key_concepts', [])
                         batch[idx].trigger_scenarios = result.get('trigger_scenarios', [])
 
                         safe_log(f"  [{idx+1}] {batch[idx].title[:30]}... - Density: {batch[idx].density_score}, "
                               f"Concepts: {len(batch[idx].key_concepts)}, Scenarios: {len(batch[idx].trigger_scenarios)}")
+                missing = [i for i in range(len(batch)) if i not in covered]
+                if missing:
+                    # 有章节没拿到结果：落到默认分，且必须留痕（否则 0 分静默下沉）
+                    self._mark_degraded('density_json_partial')
+                    safe_log(f"  [Degraded] density partial: {len(missing)}/{len(batch)} chapters unmatched")
+                    for i in missing:
+                        batch[i].density_score = 50
+                        batch[i].key_concepts = ['unknown']
+                        batch[i].trigger_scenarios = ['general use']
             else:
                 # Fallback: assign default scores（降级必须可见，否则等于静默）
                 self._mark_degraded(f"density_json:{parsed.error}")
@@ -1197,7 +1220,9 @@ Now convert the provided content into a standard Skill format. Output ONLY the J
             )
 
             result_text = self._extract_text_from_response(response)
-            parsed = parse_json_block(result_text, expect='dict')
+            parsed = parse_json_block(
+                result_text, expect='dict', required_keys=('name', 'description')
+            )
 
             if parsed.ok:
                 result_data = parsed.data
@@ -1327,7 +1352,12 @@ class BookSkillBuilder:
 
         try:
             safe_log(f"[BookSkillBuilder] Generating book metadata via LLM...")
-            response = self.client.invoke(messages=messages, temperature=0.3, max_completion_tokens=1000)
+            response = self.client.invoke(
+                messages=messages,
+                model=resolve_model_name(),
+                temperature=0.3,
+                max_completion_tokens=1000,
+            )
             result_text = _response_text(response)
 
             parsed = parse_json_block(
@@ -1768,10 +1798,15 @@ class PDF2SkillsPipeline:
             book_title=book_title,
             language=self.language
         )
+        # 上游阶段（密度分析等）的降级先灌进 builder，保证 SKILL.md frontmatter
+        # 与 metadata.json 的降级口径一致；build 内新产生的再回写 results
+        degradations = results.setdefault('degradations', [])
+        for reason in degradations:
+            if reason not in builder.degradations:
+                builder.degradations.append(reason)
+
         layered = builder.build(skills_to_save, results.get('stages', {}).get('groups', []))
 
-        # 书籍元数据阶段（build 内的一次 LLM 调用）的降级同样要落进 metadata.json
-        degradations = results.setdefault('degradations', [])
         for reason in builder.degradations:
             if reason not in degradations:
                 degradations.append(reason)
@@ -1860,7 +1895,7 @@ These skills are designed to be integrated into your daily workflow, providing p
         metadata = {
             'source': str(self.pdf_path),
             'language': self.language,
-            'generated_at': time.strftime("%Y-%m-%d %H:%M:%S"),
+            'generated_at': utc_now_iso(),
             'total_skills': len(results['skills']),
             'skills': []
         }

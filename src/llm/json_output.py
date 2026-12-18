@@ -76,18 +76,22 @@ def parse_json_block(
         sources.append(text)
 
     first_error = None
+    schema_error = None
     for source in sources:
         for start in _start_positions(source):
             parsed = _parse_from(source, start, expect, required_keys)
             if parsed.ok:
                 return parsed
-            # schema 错误说明 JSON 本身合法，只是结构/字段不对：换起点也没用
+            # JSON 本身合法但结构/字段不对：记下来继续扫后面的起点——
+            # 前面的 `[1]`、围栏里的示例块都可能先被扫到，答案在后面
             if parsed.error and parsed.error.startswith("schema:"):
-                return parsed
+                if schema_error is None:
+                    schema_error = parsed.error
+                continue
             if first_error is None:
                 first_error = parsed.error
 
-    return ParseResult(error=first_error or "no_json_found")
+    return ParseResult(error=schema_error or first_error or "no_json_found")
 
 
 def _start_positions(text: str) -> List[int]:
@@ -116,6 +120,7 @@ def _parse_from(
         for repaired_text in _truncated_candidates(text[start:]):
             candidates.append((repaired_text, True))
 
+    schema_error = None
     for raw, truncated in candidates:
         deduped = _strip_trailing_commas(raw)
         variants = [(raw, truncated)]
@@ -128,9 +133,14 @@ def _parse_from(
                 continue
             error = _validate(data, expect, required_keys)
             if error:
-                return ParseResult(error=error)
+                # 结构不符不代表这段文本没救：还有其它补全变体/起点可试
+                if schema_error is None:
+                    schema_error = error
+                continue
             return ParseResult(data=data, ok=True, repaired=changed)
 
+    if schema_error:
+        return ParseResult(error=schema_error)
     return ParseResult(error="invalid_json")
 
 

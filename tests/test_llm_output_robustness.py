@@ -413,3 +413,142 @@ def test_model_name_default_is_not_hardcoded_in_call_site(monkeypatch):
     StandardSkillGenerator(client).generate([_chapter()])
 
     assert client.calls[-1]["model"] == llm_config.DEFAULT_MODEL_NAME
+
+
+# ---------------------------------------------------------------------------
+# 评审阻塞项回归：B1 schema 校验、B2 密度截断、B3 降级口径、B4 时间格式
+# ---------------------------------------------------------------------------
+
+class TestSchemaKeepsScanning:
+    """B1：结构不对不能提前终止扫描，也不能静默产出空技能。"""
+
+    def test_schema_mismatch_keeps_scanning_to_later_json(self):
+        text = '步骤 [1]：先做 A；最终结果：{"name": "定价", "description": "当定价时使用"}'
+        parsed = parse_json_block(text, expect="dict", required_keys=("name", "description"))
+        assert parsed.ok is True
+        assert parsed.data["name"] == "定价"
+
+    def test_example_fence_then_answer_fence(self):
+        text = (
+            "示例：\n```json\n{\"skill_id\": \"example-only\"}\n```\n"
+            "答案：\n```json\n"
+            '{"skill_id": "real", "name": "定价", "description": "当定价时使用"}\n'
+            "```"
+        )
+        parsed = parse_json_block(text, expect="dict", required_keys=("name", "description"))
+        assert parsed.ok is True
+        assert parsed.data["skill_id"] == "real"
+
+    def test_all_candidates_schema_mismatch_returns_schema_error(self):
+        parsed = parse_json_block(
+            '{"skills": []}', expect="dict", required_keys=("name", "description")
+        )
+        assert parsed.ok is False
+        assert parsed.error == "schema:missing_keys:name,description"
+
+    def test_empty_object_skill_output_is_degraded(self):
+        skill = StandardSkillGenerator(_FakeClient("{}")).generate([_chapter()])
+
+        assert skill.degraded is True
+        assert skill.degradation_reason == (
+            "json_parse_failed:schema:missing_keys:name,description"
+        )
+
+    def test_wrong_shape_skill_output_is_degraded(self):
+        skill = StandardSkillGenerator(
+            _FakeClient('{"skills": [{"name": "x"}]}')
+        ).generate([_chapter()])
+
+        assert skill.degraded is True
+        assert "schema:missing_keys" in skill.degradation_reason
+
+
+class TestDensityTruncationVisible:
+    """B2：密度分析消费半截数据必须留痕。"""
+
+    def test_truncated_batch_marks_repaired(self):
+        payload = (
+            '{"results": [{"index": 0, "density_score": 88, "key_concepts": ["定价"], '
+            '"trigger_scenarios": ["给新品定价时"]}, {"index": 1, "density_sc'
+        )
+        analyzer = SemanticDensityAnalyzer(_FakeClient(payload), batch_size=5)
+        chapters = [_chapter("Chapter 1: A"), _chapter("Chapter 2: B")]
+
+        analyzer.analyze(chapters)
+
+        assert [c.density_score for c in chapters] == [88, 50]
+        assert "density_json_truncated_repaired" in analyzer.degradations
+
+    def test_partial_results_mark_partial(self):
+        payload = (
+            '{"results": [{"index": 0, "density_score": 88, "key_concepts": ["定价"], '
+            '"trigger_scenarios": ["给新品定价时"]},'
+        )
+        analyzer = SemanticDensityAnalyzer(_FakeClient(payload), batch_size=5)
+        chapters = [_chapter("Chapter 1: A"), _chapter("Chapter 2: B")]
+
+        analyzer.analyze(chapters)
+
+        assert [c.density_score for c in chapters] == [88, 50]
+        assert "density_json_truncated_repaired" in analyzer.degradations
+        assert "density_json_partial" in analyzer.degradations
+
+    def test_results_not_list_marks_schema_not_exception(self):
+        analyzer = SemanticDensityAnalyzer(_FakeClient('{"results": "oops"}'), batch_size=5)
+        chapters = [_chapter("Chapter 1: A")]
+
+        analyzer.analyze(chapters)
+
+        assert chapters[0].density_score == 50
+        assert analyzer.degradations == ["density_schema:results_not_list"]
+
+
+class TestDegradationConsistency:
+    """B3/B4：SKILL.md 与 metadata.json 的降级原因、时间格式必须同口径。"""
+
+    def _pipeline(self, tmp_path, client):
+        pipeline = object.__new__(PDF2SkillsPipeline)
+        pipeline.output_dir = tmp_path
+        pipeline.pdf_path = Path("book.pdf")
+        pipeline.language = "zh"
+        pipeline.book_title = "Book"
+        pipeline.llm_client = client
+        return pipeline
+
+    def test_save_results_keeps_same_degradation_reasons(self, tmp_path):
+        metadata_json = json.dumps(
+            {"slug": "s", "description": "d", "category": "c"}, ensure_ascii=False
+        )
+        pipeline = self._pipeline(tmp_path, _FakeClient(metadata_json))
+
+        pipeline.save_results(
+            {
+                "skills": [_make_skill()],
+                "degradations": ["density_json:invalid_json"],
+                "stages": {},
+            }
+        )
+
+        front = _frontmatter((tmp_path / "SKILL.md").read_text(encoding="utf-8"))
+        metadata = json.loads((tmp_path / "metadata.json").read_text(encoding="utf-8"))
+        assert "density_json:invalid_json" in front["metadata"]["degraded_reason"]
+        assert "density_json:invalid_json" in metadata["degradations"]
+
+    def test_metadata_generated_at_is_utc_iso8601(self, tmp_path):
+        pipeline = self._pipeline(tmp_path, _FakeClient("{}"))
+
+        pipeline._save_metadata({"skills": [_make_skill()]})
+
+        metadata = json.loads((tmp_path / "metadata.json").read_text(encoding="utf-8"))
+        stamp = datetime.fromisoformat(metadata["generated_at"])
+        assert stamp.tzinfo is not None
+        assert stamp.utcoffset() == timedelta(0), metadata["generated_at"]
+        assert abs((datetime.now(timezone.utc) - stamp).total_seconds()) < 600
+
+    def test_book_metadata_call_passes_configured_model(self, monkeypatch):
+        monkeypatch.setenv("LLM_MODEL", "unit-test-model")
+        client = _FakeClient(json.dumps({"slug": "s", "description": "d"}))
+
+        BookSkillBuilder(client, "Book").build([_make_skill()], [])
+
+        assert client.calls[-1]["model"] == "unit-test-model"
