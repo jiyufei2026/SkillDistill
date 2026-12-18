@@ -418,7 +418,7 @@ def test_upload_error_branches(client, app_module, dev_login, small_pdf):
         content_type="multipart/form-data",
     )
     assert resp.status_code == 400
-    assert resp.get_json()["error"] == "Only PDF and EPUB files are allowed"
+    assert resp.get_json()["error"] == "Only PDF files are allowed"
 
     # 配额用尽：把该用户剩余任务置 0（管理员除外）
     token_quota, user_quota = dev_login()
@@ -434,6 +434,52 @@ def test_upload_error_branches(client, app_module, dev_login, small_pdf):
     body = resp.get_json()
     assert body["remaining_tasks"] == 0
     assert "error" in body
+
+
+def test_upload_rejects_epub_without_side_effects(client, app_module, dev_login):
+    """POST /api/upload：EPUB 返回 400，且不建 job、不扣配额、不写存储对象。"""
+    token, user = dev_login()
+    headers = _auth(token)
+
+    db = app_module.get_supabase_client(use_service_role=True)
+
+    def _quota():
+        row = db.table("users").select("*").eq("id", user["id"]).execute().data[0]
+        return row["remaining_tasks"], row["total_tasks_used"]
+
+    before_quota = _quota()
+    before_jobs = set(app_module.job_store.list_jobs())
+    before_uploads = {p.name for p in app_module.UPLOAD_FOLDER.glob("*")}
+    user_upload_dir = (
+        Path(os.environ["LOCAL_DATA_DIR"]) / "storage" / "uploads" / user["id"]
+    )
+    before_user_objects = (
+        {p for p in user_upload_dir.rglob("*") if p.is_file()}
+        if user_upload_dir.exists()
+        else set()
+    )
+
+    resp = client.post(
+        "/api/upload",
+        headers=headers,
+        data={"file": (io.BytesIO(b"PK\x03\x04 fake epub payload"), "book.epub")},
+        content_type="multipart/form-data",
+    )
+
+    assert resp.status_code == 400, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert "EPUB" in body["error"] and "PDF" in body["error"]
+    assert "job_id" not in body
+
+    assert set(app_module.job_store.list_jobs()) == before_jobs
+    assert {p.name for p in app_module.UPLOAD_FOLDER.glob("*")} == before_uploads
+    assert _quota() == before_quota
+    after_user_objects = (
+        {p for p in user_upload_dir.rglob("*") if p.is_file()}
+        if user_upload_dir.exists()
+        else set()
+    )
+    assert after_user_objects == before_user_objects
 
 
 def test_status_contract(client, app_module, dev_login):
