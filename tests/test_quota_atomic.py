@@ -9,13 +9,18 @@
 
 import io
 import json
+import os
+import subprocess
 import threading
 import time
 import types
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
@@ -34,6 +39,54 @@ def _ledger(app_module):
     if not app_module._QUOTA_LEDGER_FILE.exists():
         return {}
     return json.loads(app_module._QUOTA_LEDGER_FILE.read_text(encoding="utf-8"))
+
+
+def _git_status(repo_root):
+    result = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout
+
+
+def test_quota_ledger_follows_local_data_dir_and_is_gitignored(app_module, dev_login):
+    """台账含明文 user_id（手机号），落盘位置必须跟随 LOCAL_DATA_DIR 且被 git 忽略。"""
+    # 路径约定与本地 DB / 本地存储一致：LOCAL_DATA_DIR 优先，未设置时退回 data/
+    assert app_module._QUOTA_LEDGER_FILE == Path(
+        os.environ["LOCAL_DATA_DIR"]
+    ) / "quota_reservations.json"
+
+    ignored = subprocess.run(
+        ["git", "check-ignore", "-v", "data/quota_reservations.json"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert ignored.returncode == 0, f"data/ 未被忽略: {ignored.stderr}"
+    assert "data/" in ignored.stdout
+
+    # 历史遗留的密钥文件同样不应入库
+    key_ignored = subprocess.run(
+        ["git", "check-ignore", "-q", "data/.secret_key"],
+        cwd=REPO_ROOT,
+    )
+    assert key_ignored.returncode == 0
+
+
+def test_quota_ledger_does_not_dirty_worktree(app_module, dev_login):
+    """跑一轮预占 / 结算后，工作树不因台账文件产生新的脏条目。"""
+    _token, user = dev_login()
+    before = _git_status(REPO_ROOT)
+
+    job_id = f"quota-gitignore-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+    assert _ledger(app_module).get(job_id) == user["id"], "台账应保留真实 id（归还时要用）"
+    assert app_module._refund_quota(job_id) is True
+
+    assert _git_status(REPO_ROOT) == before, "台账不该出现在 git status 里"
 
 
 def _user_row(db_client, user_id):

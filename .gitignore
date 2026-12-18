@@ -57,6 +57,10 @@ Thumbs.db
 *.pid
 stop.flag
 
+# 本地运行期数据目录：data/.secret_key、data/quota_reservations.json（含明文 user_id）
+# 一律不入库，避免密钥与手机号进 git 历史
+data/
+
 # Preview files
 .preview
 .codegraph

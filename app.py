@@ -231,8 +231,9 @@ _quota_reservations = {}
 _QUOTA_CAS_RETRIES = 5
 # 预占台账：内存表是工作集，落盘文件才是重启后的唯一线索。
 # 少了它，进程重启会让所有在途任务「扣了不还」，而且没有任何恢复入口。
-# 路径在导入期定死（与 data/.secret_key 一致），避免运行期 cwd 变化后写到别处。
-_QUOTA_LEDGER_FILE = (Path("data") / "quota_reservations.json").resolve()
+# 路径跟随 LOCAL_DATA_DIR（本地存储 / 本地 DB 的同一约定），未设置时退回 data/；
+# data/ 已在 .gitignore 中（台账带明文 user_id，不能进仓库）。
+_QUOTA_LEDGER_FILE = Path(os.getenv("LOCAL_DATA_DIR") or "data") / "quota_reservations.json"
 
 
 class QuotaContentionError(RuntimeError):
