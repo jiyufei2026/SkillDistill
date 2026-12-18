@@ -493,6 +493,26 @@ class TestDensityTruncationVisible:
         assert "density_json_truncated_repaired" in analyzer.degradations
         assert "density_json_partial" in analyzer.degradations
 
+    def test_duplicate_index_marks_partial(self):
+        """等长但 index 重复：条目数 == 章节数，靠 index 覆盖判定才能发现问题。
+
+        退回字面 `len(results) < len(batch)` 判定时本条必须变红：第 2 个章节
+        没有任何 result 指向它，会静默停在 0 分且不留降级原因。
+        """
+        payload = (
+            '{"results": ['
+            '{"index": 0, "density_score": 88, "key_concepts": ["定价"], "trigger_scenarios": ["给新品定价时"]},'
+            '{"index": 0, "density_score": 66, "key_concepts": ["定位"], "trigger_scenarios": ["做定位时"]}'
+            "]}"
+        )
+        analyzer = SemanticDensityAnalyzer(_FakeClient(payload), batch_size=5)
+        chapters = [_chapter("Chapter 1: A"), _chapter("Chapter 2: B")]
+
+        analyzer.analyze(chapters)
+
+        assert [c.density_score for c in chapters] == [66, 50], "未覆盖章节必须落默认分，不能停在 0"
+        assert "density_json_partial" in analyzer.degradations
+
     def test_results_not_list_marks_schema_not_exception(self):
         analyzer = SemanticDensityAnalyzer(_FakeClient('{"results": "oops"}'), batch_size=5)
         chapters = [_chapter("Chapter 1: A")]
