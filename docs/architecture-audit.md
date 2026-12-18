@@ -240,7 +240,7 @@ GET /download/<job_id>                   app.py:862-919
 ### 阶段 6：解析与 LLM 质量（4–5 天）
 
 - 目标：让"失败"和"低质"可见，而不是伪装成成功。
-- 范围：EPUB 明确支持或明确 400 拒绝；乱码判定改为可解释指标并补扫描件检测（0 文本层 → 明确失败）；LLM 解析抽公共 `parse_json_block()`（去围栏、截断修复、schema 校验），失败重试 1 次后写 `degraded=true`；`Skill.to_markdown` 改用 YAML 序列化；去掉硬编码日期与模型名（走环境变量）。
+- 范围：EPUB 明确支持或明确 400 拒绝；乱码判定改为可解释指标并补扫描件检测（0 文本层 → 明确失败）；LLM 解析抽公共 `parse_json_block()`（去围栏、截断修复、schema 校验），解析失败一次即写 `degraded=true` 继续（解析层不重试，重试只在 `src/llm/local_llm.py` 的传输层做 3 次）；`Skill.to_markdown` 改用 YAML 序列化；去掉硬编码日期与模型名（走环境变量）。
 - 验证：golden 样例集对比（章节数、技能数、frontmatter 可被 YAML 解析、降级标记正确）。
 - 回滚：解析器与生成器均为纯函数级替换，按函数 revert。
 

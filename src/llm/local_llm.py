@@ -5,12 +5,13 @@ Drop-in replacement for coze_coding_dev_sdk.LLMClient,
 backed by any OpenAI-compatible API (DeepSeek, OpenAI, Ollama, etc.)
 """
 
-import os
 import time
 from typing import Any, List, Optional
 
 from langchain_core.messages import BaseMessage
 from langchain_openai import ChatOpenAI
+
+from llm.config import resolve_local_llm_settings
 
 
 def safe_log(msg: str) -> None:
@@ -34,9 +35,7 @@ class LocalLLMClient:
         Args:
             ctx: Ignored (kept for API compatibility with Coze LLMClient)
         """
-        api_key = os.getenv("DEEPSEEK_API_KEY")
-        base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-        model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+        api_key, base_url, model = resolve_local_llm_settings()
 
         if not api_key:
             raise ValueError("DEEPSEEK_API_KEY is not set")

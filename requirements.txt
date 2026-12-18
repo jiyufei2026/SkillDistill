@@ -37,5 +37,8 @@ Pillow>=10.0.0
 requests>=2.31.0
 cssutils>=2.8.0
 
+# YAML frontmatter serialization (src/pdf_to_skills.py)，显式声明避免依赖上游传递依赖
+PyYAML>=6.0
+
 # Database (required by src/storage/database/local_db.py when USE_LOCAL_DB=true)
 sqlalchemy>=2.0
