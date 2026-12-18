@@ -19,16 +19,24 @@ import uuid
 import time
 import logging
 import sys
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass
 from collections import defaultdict
+
+import yaml
 
 # PDF processing
 import pdfplumber
 
 # LLM integration
 from coze_coding_dev_sdk import LLMClient
+
+# LLM 输出去围栏/截断修复与模型配置集中在 src/llm 下
+from llm.config import resolve_model_name
+from llm.json_output import parse_json_block
 
 
 def _get_llm_client(ctx):
@@ -52,6 +60,30 @@ def safe_log(msg: str):
         pass
     except Exception:
         pass
+
+
+class SkillGenerationError(RuntimeError):
+    """生成阶段完全无法产出内容（不可降级，由上层按失败处理）。"""
+
+
+def utc_now_iso() -> str:
+    """运行时生成 UTC ISO8601 时间戳（秒级），替代写死的时间。"""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _response_text(response) -> str:
+    """把 LLM 返回内容统一成字符串（兼容 str / 多模态 list / 其他对象）。"""
+    content = getattr(response, 'content', response)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        if content and isinstance(content[0], str):
+            return " ".join(content)
+        return " ".join(
+            item.get("text", "") for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+    return str(content)
 
 
 # ============================================================================
@@ -95,12 +127,33 @@ class Skill:
     decision_rules: List[str]    # Actionable decision rules
     mental_models: List[str]     # Underlying mental models
     source_chapters: List[str]
+    degraded: bool = False               # LLM 输出不可用、回退模板时为 True
+    degradation_reason: Optional[str] = None  # 可检索的降级原因
+
+    def frontmatter(self) -> str:
+        """序列化 YAML frontmatter。
+
+        交给 yaml.safe_dump 做真正的序列化：description 里出现冒号、引号、
+        换行或 `#` 时也不会产出非法 YAML。width 放大以禁用折行，避免中文
+        被按宽度折断后多出空格。
+        """
+        payload: Dict[str, object] = {
+            'name': self.name,
+            'description': self.description,
+        }
+        if self.degraded:
+            payload['metadata'] = {
+                'degraded': True,
+                'degraded_reason': self.degradation_reason or 'unknown',
+            }
+        return yaml.safe_dump(
+            payload, allow_unicode=True, sort_keys=False, width=10 ** 9
+        ).strip()
 
     def to_markdown(self) -> str:
         """Convert skill to standard Markdown format (Chinese)."""
         content = f"""---
-name: {self.name}
-description: {self.description}
+{self.frontmatter()}
 ---
 
 # {self.name}
@@ -676,6 +729,15 @@ class SemanticDensityAnalyzer:
         self.client = llm_client
         self.batch_size = batch_size
         self.max_workers = max_workers
+        # 降级原因汇总（并发批次会写入，需加锁），由 pipeline 透出到 metadata
+        self.degradations: List[str] = []
+        self._degradation_lock = threading.Lock()
+
+    def _mark_degraded(self, reason: str) -> None:
+        """记录一次降级原因，供产物 metadata 暴露。"""
+        with self._degradation_lock:
+            if reason not in self.degradations:
+                self.degradations.append(reason)
 
     def analyze(self, chapters: List[Chapter]) -> List[Chapter]:
         """
@@ -738,6 +800,7 @@ class SemanticDensityAnalyzer:
                     safe_log(f"[DensityAnalyzer] Completed batch {batch_idx+1}/{len(batches)}")
                 except Exception as e:
                     safe_log(f"[DensityAnalyzer] Batch {batch_idx+1} failed: {e}")
+                    self._mark_degraded(f"density_batch_exception:{type(e).__name__}")
                     # Assign default scores
                     for chapter in batch:
                         chapter.density_score = 50
@@ -816,17 +879,19 @@ Guidelines:
 
             response = self.client.invoke(
                 messages=messages,
-                model="doubao-seed-2-0-lite-260215",
+                model=resolve_model_name(),
                 temperature=0.3,
                 max_completion_tokens=2000
             )
 
-            # Parse response
+            # Parse response（围栏 / 前后说明 / 尾随逗号 / 截断都在 parse_json_block 里处理）
             result_text = self._extract_text_from_response(response)
-            result_data = self._parse_json_response(result_text)
+            parsed = parse_json_block(
+                result_text, expect='dict', required_keys=('results',)
+            )
 
-            if result_data and 'results' in result_data:
-                results = result_data['results']
+            if parsed.ok:
+                results = parsed.data['results']
                 for result in results:
                     idx = result.get('index', 0)
                     if idx < len(batch):
@@ -837,8 +902,9 @@ Guidelines:
                         safe_log(f"  [{idx+1}] {batch[idx].title[:30]}... - Density: {batch[idx].density_score}, "
                               f"Concepts: {len(batch[idx].key_concepts)}, Scenarios: {len(batch[idx].trigger_scenarios)}")
             else:
-                # Fallback: assign default scores
-                safe_log(f"  Using fallback density scores for all chapters in batch")
+                # Fallback: assign default scores（降级必须可见，否则等于静默）
+                self._mark_degraded(f"density_json:{parsed.error}")
+                safe_log(f"  [Degraded] density fallback for batch {batch_idx+1}: {parsed.error}")
                 for chapter in batch:
                     chapter.density_score = 50
                     chapter.key_concepts = ['unknown']
@@ -846,6 +912,7 @@ Guidelines:
 
         except Exception as e:
             safe_log(f"  Error analyzing batch: {e}")
+            self._mark_degraded(f"density_exception:{type(e).__name__}")
             import traceback
             traceback.print_exc()
 
@@ -859,27 +926,7 @@ Guidelines:
 
     def _extract_text_from_response(self, response) -> str:
         """Extract text from LLM response."""
-        if isinstance(response.content, str):
-            return response.content
-        elif isinstance(response.content, list):
-            if response.content and isinstance(response.content[0], str):
-                return " ".join(response.content)
-            else:
-                return " ".join(item.get("text", "") for item in response.content if isinstance(item, dict) and item.get("type") == "text")
-        else:
-            return str(response.content)
-
-    def _parse_json_response(self, text: str) -> Optional[dict]:
-        """Parse JSON from LLM response."""
-        try:
-            json_start = text.find('{')
-            json_end = text.rfind('}') + 1
-            if json_start >= 0 and json_end > json_start:
-                json_str = text[json_start:json_end]
-                return json.loads(json_str)
-        except json.JSONDecodeError:
-            pass
-        return None
+        return _response_text(response)
 
 
 # ============================================================================
@@ -992,8 +1039,17 @@ class StandardSkillGenerator:
             chapter_group: List of related chapters
 
         Returns:
-            Skill object
+            Skill object（LLM 输出不可解析时返回带 degraded 标记的模板技能）
+
+        Raises:
+            SkillGenerationError: 章节分组为空，连模板都无从生成——这是调用方
+                缺陷/上游数据缺失，必须显式失败，不能伪装成降级成功。
         """
+        if not chapter_group:
+            raise SkillGenerationError(
+                "chapter_group is empty: nothing to generate a skill from"
+            )
+
         # Combine chapter content
         combined_title = chapter_group[0].title
         if len(chapter_group) > 1:
@@ -1135,15 +1191,16 @@ Now convert the provided content into a standard Skill format. Output ONLY the J
         try:
             response = self.client.invoke(
                 messages=messages,
-                model="doubao-seed-2-0-lite-260215",
+                model=resolve_model_name(),
                 temperature=0.3,
                 max_completion_tokens=4000
             )
 
             result_text = self._extract_text_from_response(response)
-            result_data = self._parse_json_response(result_text)
+            parsed = parse_json_block(result_text, expect='dict')
 
-            if result_data:
+            if parsed.ok:
+                result_data = parsed.data
                 skill = Skill(
                     skill_id=result_data.get('skill_id', f'skill-{uuid.uuid4().hex[:8]}'),
                     name=result_data.get('name', combined_title),
@@ -1156,46 +1213,38 @@ Now convert the provided content into a standard Skill format. Output ONLY the J
                     mental_models=result_data.get('mental_models', []),
                     common_pitfalls=result_data.get('common_pitfalls', []),
                     examples=result_data.get('examples', []),
-                    source_chapters=[c.title for c in chapter_group]
+                    source_chapters=[c.title for c in chapter_group],
+                    # 截断已被修复说明模型输出不完整，内容只能算降级
+                    degraded=parsed.repaired,
+                    degradation_reason='json_truncated_repaired' if parsed.repaired else None,
                 )
                 safe_log(f"  Generated skill: {skill.skill_id}")
+                if skill.degraded:
+                    safe_log(f"  [Degraded] skill {skill.skill_id}: {skill.degradation_reason}")
                 return skill
-            else:
-                # Fallback
-                return self._generate_fallback_skill(chapter_group)
+
+            safe_log(f"  [Degraded] skill JSON unparsable: {parsed.error}")
+            return self._generate_fallback_skill(
+                chapter_group, reason=f"json_parse_failed:{parsed.error}"
+            )
 
         except Exception as e:
             safe_log(f"  Error generating skill: {e}")
             import traceback
             traceback.print_exc()
-            return self._generate_fallback_skill(chapter_group)
+            return self._generate_fallback_skill(
+                chapter_group, reason=f"llm_error:{type(e).__name__}"
+            )
 
     def _extract_text_from_response(self, response) -> str:
         """Extract text from LLM response."""
-        if isinstance(response.content, str):
-            return response.content
-        elif isinstance(response.content, list):
-            if response.content and isinstance(response.content[0], str):
-                return " ".join(response.content)
-            else:
-                return " ".join(item.get("text", "") for item in response.content if isinstance(item, dict) and item.get("type") == "text")
-        else:
-            return str(response.content)
+        return _response_text(response)
 
-    def _parse_json_response(self, text: str) -> Optional[dict]:
-        """Parse JSON from LLM response."""
-        try:
-            json_start = text.find('{')
-            json_end = text.rfind('}') + 1
-            if json_start >= 0 and json_end > json_start:
-                json_str = text[json_start:json_end]
-                return json.loads(json_str)
-        except json.JSONDecodeError:
-            pass
-        return None
+    def _generate_fallback_skill(self, chapter_group: List[Chapter], reason: str) -> Skill:
+        """Generate a fallback skill when LLM fails.
 
-    def _generate_fallback_skill(self, chapter_group: List[Chapter]) -> Skill:
-        """Generate a fallback skill when LLM fails."""
+        回退产物必须带降级标记，不能像以前那样静默伪装成正常技能。
+        """
         chapter = chapter_group[0]
         skill_id = f'skill-{uuid.uuid4().hex[:8]}'
 
@@ -1211,7 +1260,9 @@ Now convert the provided content into a standard Skill format. Output ONLY the J
             mental_models=[],
             common_pitfalls=["Not understanding the context", "Skipping validation steps", "Overlooking edge cases"],
             examples=[f"Example: Apply this to {chapter.title}"],
-            source_chapters=[c.title for c in chapter_group]
+            source_chapters=[c.title for c in chapter_group],
+            degraded=True,
+            degradation_reason=reason,
         )
 
 
@@ -1227,6 +1278,8 @@ class BookSkillBuilder:
         self.client = llm_client
         self.book_title = book_title
         self.language = language
+        # 书籍级元数据降级原因，pipeline 会合并进 metadata.json
+        self.degradations: List[str] = []
 
     def _generate_book_metadata(self, skills: List[Skill]) -> Dict:
         """Generate book-level metadata via LLM: slug, description, category, scenarios."""
@@ -1275,17 +1328,22 @@ class BookSkillBuilder:
         try:
             safe_log(f"[BookSkillBuilder] Generating book metadata via LLM...")
             response = self.client.invoke(messages=messages, temperature=0.3, max_completion_tokens=1000)
-            result_text = response.content if isinstance(response.content, str) else str(response.content)
+            result_text = _response_text(response)
 
-            # Parse JSON
-            import json
-            json_start = result_text.find('{')
-            json_end = result_text.rfind('}') + 1
-            if json_start >= 0 and json_end > json_start:
-                metadata = json.loads(result_text[json_start:json_end])
+            parsed = parse_json_block(
+                result_text, expect='dict', required_keys=('slug', 'description')
+            )
+            if parsed.ok:
+                metadata = parsed.data
+                if parsed.repaired:
+                    self.degradations.append('book_metadata_json_truncated_repaired')
                 safe_log(f"[BookSkillBuilder] Book metadata generated: slug={metadata.get('slug')}")
                 return metadata
+
+            self.degradations.append(f"book_metadata_json:{parsed.error}")
+            safe_log(f"[BookSkillBuilder] Book metadata degraded: {parsed.error}, using fallback")
         except Exception as e:
+            self.degradations.append(f"book_metadata_exception:{type(e).__name__}")
             safe_log(f"[BookSkillBuilder] Failed to generate book metadata: {e}, using fallback")
 
         # Fallback: basic metadata
@@ -1329,19 +1387,48 @@ class BookSkillBuilder:
 
         return files
 
+    def _degradation_reasons(self, skills: List[Skill]) -> List[str]:
+        """汇总书籍级与技能级降级原因（去重排序），供产物标记使用。"""
+        reasons = list(self.degradations)
+        for skill in skills:
+            if getattr(skill, 'degraded', False):
+                reasons.append(skill.degradation_reason or 'skill_degraded_unknown')
+        return sorted(set(reasons))
+
+    def _build_frontmatter(self, skills: List[Skill]) -> str:
+        """用 yaml.safe_dump 生成核心 SKILL.md 的 frontmatter。
+
+        description / category 里出现冒号、引号、换行、`#` 时依然是合法 YAML；
+        generated 用运行时 UTC ISO8601，不再是写死日期。
+        """
+        meta = self.metadata
+        front_metadata: Dict[str, object] = {
+            'version': '1.0.0',
+            'category': meta.get('category', 'general'),
+            'source': f'《{self.book_title}》',
+            'generated': utc_now_iso(),
+        }
+        reasons = self._degradation_reasons(skills)
+        if reasons:
+            front_metadata['degraded'] = True
+            front_metadata['degraded_reason'] = '; '.join(reasons)
+
+        payload = {
+            'name': meta.get('slug') or self.book_title.lower().replace(' ', '-'),
+            'description': meta.get('description') or f"从《{self.book_title}》提炼的核心技能包。",
+            'metadata': front_metadata,
+        }
+        return yaml.safe_dump(
+            payload, allow_unicode=True, sort_keys=False, width=10 ** 9
+        ).strip()
+
     def _build_core_skill_md(self, skills: List[Skill]) -> str:
         """Build the core SKILL.md (index + overview) in Chinese, with proper metadata."""
         meta = self.metadata
 
         lines = [
             "---",
-            f"name: {meta.get('slug', self.book_title.lower().replace(' ', '-'))}",
-            f'description: "{meta.get("description", f"从《{self.book_title}》提炼的核心技能包。")}"',
-            "metadata:",
-            f'  version: 1.0.0',
-            f'  category: {meta.get("category", "general")}',
-            f'  source: 《{self.book_title}》',
-            f'  generated: 2026-09-24',
+            self._build_frontmatter(skills),
             "---",
             "",
             f"# 《{self.book_title}》",
@@ -1629,8 +1716,17 @@ class PDF2SkillsPipeline:
             skills.append(skill)
             time.sleep(0.5)  # Rate limiting
 
-        results['stages']['generation'] = {'skills': len(skills)}
+        results['stages']['generation'] = {
+            'skills': len(skills),
+            'degraded': sum(1 for skill in skills if skill.degraded),
+        }
         results['skills'] = skills
+
+        # 密度分析阶段的降级也要能被上层看到（此前是静默给默认分）
+        results.setdefault('degradations', [])
+        for reason in getattr(analyzer, 'degradations', []):
+            if reason not in results['degradations']:
+                results['degradations'].append(reason)
 
         safe_log("\n" + "="*70)
         safe_log(f" Pipeline Complete: {len(skills)} skills generated")
@@ -1673,6 +1769,12 @@ class PDF2SkillsPipeline:
             language=self.language
         )
         layered = builder.build(skills_to_save, results.get('stages', {}).get('groups', []))
+
+        # 书籍元数据阶段（build 内的一次 LLM 调用）的降级同样要落进 metadata.json
+        degradations = results.setdefault('degradations', [])
+        for reason in builder.degradations:
+            if reason not in degradations:
+                degradations.append(reason)
 
         # Save core SKILL.md
         (self.output_dir / "SKILL.md").write_text(layered['SKILL.md'], encoding='utf-8')
@@ -1769,9 +1871,22 @@ These skills are designed to be integrated into your daily workflow, providing p
                 'name': skill.name,
                 'description': skill.description
             }
+            if getattr(skill, 'degraded', False):
+                skill_info['degraded'] = True
+                skill_info['degradation_reason'] = skill.degradation_reason or 'unknown'
             metadata['skills'].append(skill_info)
             if idx < 5 or idx >= len(results['skills']) - 2:  # Show first 5 and last 2
                 safe_log(f"[Metadata]   {idx+1}. {skill.skill_id}: {skill.name}")
+
+        # 降级可见：解析失败/回退模板的产物必须在 metadata.json 里留痕，不能静默
+        degradations = list(results.get('degradations') or [])
+        for skill in results['skills']:
+            if getattr(skill, 'degraded', False):
+                degradations.append(skill.degradation_reason or 'skill_degraded_unknown')
+        metadata['degraded'] = bool(degradations)
+        metadata['degradations'] = sorted(set(degradations))
+        if degradations:
+            safe_log(f"[Metadata] Degraded output: {metadata['degradations']}")
 
         metadata_path = self.output_dir / 'metadata.json'
         with open(metadata_path, 'w', encoding='utf-8') as f:
