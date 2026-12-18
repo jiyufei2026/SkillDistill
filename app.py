@@ -11,6 +11,7 @@ import json
 import uuid
 import zipfile
 import re
+from collections import deque
 from pathlib import Path
 from datetime import datetime
 from flask import Flask, request, jsonify, send_file, render_template_string, g
@@ -142,8 +143,14 @@ verification_codes = {}  # {phone: {'code': '123456', 'expiry': datetime, 'attem
 # Store active tokens in memory (maps token -> user_info)
 active_tokens = {}
 
+# 撤销名单条数上限：FIFO 淘汰最旧 token，避免匿名 logout 请求无限放大内存
+# （与 src/job_store.py 的墓碑上限同一做法）
+MAX_REVOKED_TOKENS = 8192
+
 # 已登出的 token（含 DEV 模式的无状态 dev_token），鉴权时一律拒绝
 revoked_tokens = set()
+_revoked_tokens_order = deque()
+_revoked_tokens_lock = threading.Lock()
 
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
@@ -157,6 +164,21 @@ def safe_log(msg: str):
         pass
     except Exception:
         pass
+
+
+def _revoke_token(token: str) -> None:
+    """把 token 写入撤销名单，并按 FIFO 上限淘汰最旧条目。
+
+    只允许由 logout 在确认 token 能解析出用户后调用；上限保证匿名伪造
+    token 无法撑大内存（参考 src/job_store.py 的墓碑上限）。
+    """
+    with _revoked_tokens_lock:
+        if token in revoked_tokens:
+            return
+        revoked_tokens.add(token)
+        _revoked_tokens_order.append(token)
+        while len(_revoked_tokens_order) > MAX_REVOKED_TOKENS:
+            revoked_tokens.discard(_revoked_tokens_order.popleft())
 
 # Secret key: read from env, or generate and persist to file
 import secrets
@@ -2516,8 +2538,10 @@ def logout():
         if not token:
             return jsonify({'error': 'No token provided'}), 400
         
-        # 撤销名单：DEV token 是无状态自验证串，只删 active_tokens 无法真正失效
-        revoked_tokens.add(token)
+        # 只撤销能解析出用户的 token：伪造 / 已失效 token 仍然幂等返回成功，
+        # 但不写名单，避免不登录就能撑大撤销名单
+        if get_user_from_token(token):
+            _revoke_token(token)
         active_tokens.pop(token, None)
         
         # Revoke session with Supabase Auth (for JWT tokens)

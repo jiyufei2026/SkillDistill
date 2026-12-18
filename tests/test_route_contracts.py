@@ -279,6 +279,35 @@ def test_logout_without_json_body_does_not_500(client, dev_login):
     assert resp.status_code == 200
 
 
+def test_logout_forged_tokens_not_remembered(client, app_module):
+    """未认证/伪造 token 连打 logout：仍幂等返回成功，但不写入撤销名单。"""
+    before = len(app_module.revoked_tokens)
+
+    for _ in range(50):
+        resp = client.post("/api/auth/logout", headers=_auth("forged-" + uuid.uuid4().hex))
+        assert resp.status_code == 200
+
+    assert len(app_module.revoked_tokens) == before
+    assert len(app_module._revoked_tokens_order) == before
+
+
+def test_revoked_tokens_evict_oldest_when_over_limit(
+    client, app_module, dev_login, monkeypatch
+):
+    """撤销名单到上限后按 FIFO 淘汰最旧 token，不会无限增长。"""
+    monkeypatch.setattr(app_module, "MAX_REVOKED_TOKENS", 2)
+
+    tokens = [dev_login()[0] for _ in range(3)]
+    for token in tokens:
+        assert client.post("/api/auth/logout", headers=_auth(token)).status_code == 200
+
+    assert len(app_module.revoked_tokens) <= 2
+    # 最旧的一条被淘汰后重新可用，最近两条仍是已撤销状态
+    assert client.get("/api/user/status", headers=_auth(tokens[0])).status_code == 200
+    assert client.get("/api/user/status", headers=_auth(tokens[1])).status_code == 401
+    assert client.get("/api/user/status", headers=_auth(tokens[2])).status_code == 401
+
+
 @pytest.mark.parametrize(
     "phone",
     [
