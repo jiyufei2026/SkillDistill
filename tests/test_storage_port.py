@@ -12,6 +12,7 @@
 """
 
 import json
+import logging
 import os
 import shutil
 import sys
@@ -26,6 +27,7 @@ sys.path.insert(0, str(REPO_ROOT / "tests" / "stubs"))
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from storage.port import (  # noqa: E402
+    DeleteReport,
     InvalidStorageKey,
     get_storage,
     job_prefixes,
@@ -295,13 +297,92 @@ def test_delete_failure_is_recorded(
             assert user["id"] not in entry["error"]
         assert {entry["target"].split("/")[0] for entry in new_entries} == {"skills", "uploads"}
 
-        # 对象删除有失败 → DB 行保留，便于重试
+        # 对象删除有失败 → DB 行保留，便于人工排查
         rows = db_client.table("user_skills").select("*").eq("job_id", job_id).execute().data
         assert len(rows) == 1
     finally:
         _cleanup_job(app_module, job_id)
         db_client.table("user_skills").delete().eq("job_id", job_id).execute()
         shutil.rmtree(zip_path.parent, ignore_errors=True)
+
+
+def _abs_path_error(owner, prefix):
+    """本地权限/IO 失败的典型形态：OSError 自带绝对路径，user 段不在 [1]。"""
+    return PermissionError(
+        f"[Errno 13] Permission denied: '/var/lib/skilldistill/storage/{prefix}/output.zip'"
+    )
+
+
+def _s3_uri_error(owner, prefix):
+    """S3 SDK 常见形态：错误串以 s3://bucket/ 开头，user 段同样不在 [1]。"""
+    return RuntimeError(f"Delete failed for s3://bucket/{prefix}")
+
+
+@pytest.mark.parametrize("mode", ["raised", "reported"], ids=["raised", "reported"])
+@pytest.mark.parametrize(
+    "make_error", [_abs_path_error, _s3_uri_error], ids=["abs-path", "s3-uri"]
+)
+def test_delete_failure_redacts_owner_in_any_error_shape(
+    client, app_module, dev_login, monkeypatch, caplog, mode, make_error
+):
+    """错误串不是以 skills|uploads 开头时也必须脱敏：JSONL 与日志都不含完整 user_id。
+
+    覆盖本地后端 `f"{type(e).__name__}: {e}"` 带绝对路径这条最常见路径，
+    以及 `s3://bucket/...` 形态；三种泄漏点（清单入库、两处日志）都要挡住。
+    """
+    token, user = dev_login()
+    job_id = _job_id("redact")
+    _create_job(app_module, job_id, user["id"])
+
+    failures_file = Path(os.environ["LOCAL_DATA_DIR"]) / "storage_gc_failures.jsonl"
+    before_lines = (
+        failures_file.read_text(encoding="utf-8").splitlines() if failures_file.exists() else []
+    )
+
+    if mode == "raised":
+        def boom(self, prefix):
+            raise make_error(user["id"], prefix)
+
+        monkeypatch.setattr(LocalBackend, "delete_prefix", boom)
+    else:
+        class _ReportingStorage:
+            backend = "local"
+
+            def delete(self, keys):
+                return DeleteReport(backend="local")
+
+            def delete_prefix(self, prefix):
+                return DeleteReport(
+                    backend="local",
+                    failed=[(prefix, str(make_error(user["id"], prefix)))],
+                )
+
+        monkeypatch.setattr(app_module, "get_storage", lambda: _ReportingStorage())
+
+    try:
+        with caplog.at_level(logging.INFO, logger="app"):
+            resp = client.delete(f"/api/delete/{job_id}", headers=_auth(token))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert app_module.job_store.contains(job_id) is False
+
+        new_lines = failures_file.read_text(encoding="utf-8").splitlines()[len(before_lines):]
+        assert new_lines, "失败必须落盘"
+        entries = [json.loads(line) for line in new_lines]
+        for entry in entries:
+            assert user["id"] not in entry["target"]
+            assert user["id"] not in entry["error"]
+            assert "****" in entry["error"], entry["error"]
+        assert all(user["id"] not in line for line in new_lines)
+
+        # 日志同样不得回显完整 user_id（三种泄漏点里的两处日志）
+        assert user["id"] not in caplog.text
+        # 形态本身仍然可辨认：脱敏不是把错误整段吞掉
+        assert any(
+            "Permission denied" in entry["error"] or "s3://bucket" in entry["error"]
+            for entry in entries
+        )
+    finally:
+        _cleanup_job(app_module, job_id)
 
 
 def test_s3_backend_delete_prefix_uses_listing_and_reports_failures():

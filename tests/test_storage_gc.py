@@ -237,7 +237,10 @@ def test_gc_failure_is_recorded(storage_gc, monkeypatch, capsys):
         backend = "local"
 
         def delete_prefix(self, prefix):
-            raise RuntimeError("boom")
+            # 本地权限/IO 失败的典型形态：绝对路径里带完整 owner
+            raise PermissionError(
+                f"[Errno 13] Permission denied: '/srv/data/storage/{prefix}/output.zip'"
+            )
 
     monkeypatch.setattr(storage_gc, "get_storage", lambda: _BoomStorage())
     try:
@@ -252,8 +255,9 @@ def test_gc_failure_is_recorded(storage_gc, monkeypatch, capsys):
         assert len(lines) - len(before) == 1
         entry = json.loads(lines[-1])
         assert entry["job_id"] == job_id
-        assert "boom" in entry["error"]
+        assert "Permission denied" in entry["error"], "错误形态应保留，不能被整段吞掉"
         assert owner not in failures_file.read_text(encoding="utf-8"), "失败清单里的 user 段必须打码"
+        assert "****" in entry["error"]
     finally:
         _cleanup([orphan], None, (), [owner])
 

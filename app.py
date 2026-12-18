@@ -632,15 +632,35 @@ def _storage_failures_path():
     return Path(os.getenv('LOCAL_DATA_DIR') or 'data') / _STORAGE_FAILURES_FILE
 
 
-def _record_storage_failure(op, target, job_id, error, backend=''):
-    """向失败清单追加一行 JSON；写不进去只记日志，不影响接口返回。"""
+def _mask_error_text(text, owner_id):
+    """把任意文本里出现的完整 owner 替换为打码形态。
+
+    `mask_key` 只按 `split('/')[1]` 定位 user 段，只有错误串恰好以
+    `skills|uploads` 开头时才成立；`OSError` 自带的绝对路径（本地权限/IO 失败）
+    与 `s3://bucket/...` 形态都会让 user 段落到别的下标而漏掉。
+    调用点都拿得到 owner，直接做子串替换，不需要正则。
+    """
+    masked = str(text or '')
+    owner = str(owner_id) if owner_id else ''
+    if owner and owner in masked:
+        masked = masked.replace(owner, _mask_uid(owner))
+    return masked
+
+
+def _record_storage_failure(op, target, job_id, error, backend='', owner_id=None):
+    """向失败清单追加一行 JSON；返回脱敏后的错误文本，供日志复用。
+
+    写不进去只记日志，不影响接口返回。`error` 里可能带完整绝对路径或
+    `s3://bucket/...`（含 user_id），入库前必须按 owner 做替换。
+    """
+    error_text = _mask_error_text(error, owner_id)[:300]
     entry = {
         'ts': datetime.now().isoformat(timespec='seconds'),
         'backend': backend or '-',
         'op': op,
         'target': _mask_storage_key(target),
         'job_id': job_id,
-        'error': _mask_storage_key(str(error))[:300],
+        'error': error_text,
     }
     try:
         path = _storage_failures_path()
@@ -649,6 +669,7 @@ def _record_storage_failure(op, target, job_id, error, backend=''):
             f.write(json.dumps(entry, ensure_ascii=False) + '\n')
     except Exception as e:
         safe_log(f"[Storage] failure_list_unwritable job={job_id} error={type(e).__name__}")
+    return error_text
 
 
 def _delete_job_objects(job_id, owner_id, keys):
@@ -669,7 +690,9 @@ def _delete_job_objects(job_id, owner_id, keys):
             report = storage.delete(targets)
         except Exception as e:
             failed += len(targets)
-            _record_storage_failure('delete', f'keys={len(targets)}', job_id, e, storage.backend)
+            _record_storage_failure(
+                'delete', f'keys={len(targets)}', job_id, e, storage.backend, owner_id
+            )
             safe_log(
                 f"[Storage][delete] backend={storage.backend} job={job_id} "
                 f"op=delete failed={type(e).__name__}"
@@ -678,10 +701,12 @@ def _delete_job_objects(job_id, owner_id, keys):
             deleted += report.deleted
             for target, error in report.failed:
                 failed += 1
-                _record_storage_failure('delete', target, job_id, error, storage.backend)
+                error_text = _record_storage_failure(
+                    'delete', target, job_id, error, storage.backend, owner_id
+                )
                 safe_log(
                     f"[Storage][delete] backend={storage.backend} op=delete "
-                    f"key={_mask_storage_key(target)} job={job_id} failed={error}"
+                    f"key={_mask_storage_key(target)} job={job_id} failed={error_text}"
                 )
 
     try:
@@ -697,7 +722,7 @@ def _delete_job_objects(job_id, owner_id, keys):
             report = storage.delete_prefix(prefix)
         except Exception as e:
             failed += 1
-            _record_storage_failure('prefix', prefix, job_id, e, storage.backend)
+            _record_storage_failure('prefix', prefix, job_id, e, storage.backend, owner_id)
             safe_log(
                 f"[Storage][delete] backend={storage.backend} op=prefix "
                 f"prefix={_mask_storage_key(prefix)} job={job_id} failed={type(e).__name__}"
@@ -706,10 +731,12 @@ def _delete_job_objects(job_id, owner_id, keys):
         deleted += report.deleted
         for target, error in report.failed:
             failed += 1
-            _record_storage_failure('prefix', target or prefix, job_id, error, storage.backend)
+            error_text = _record_storage_failure(
+                'prefix', target or prefix, job_id, error, storage.backend, owner_id
+            )
             safe_log(
                 f"[Storage][delete] backend={storage.backend} op=prefix "
-                f"prefix={_mask_storage_key(target or prefix)} job={job_id} failed={error}"
+                f"prefix={_mask_storage_key(target or prefix)} job={job_id} failed={error_text}"
             )
 
     safe_log(f"[Storage][delete] job={job_id} deleted={deleted} failed={failed}")

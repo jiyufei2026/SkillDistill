@@ -8,7 +8,9 @@
 mtime 早于 `--min-age-hours`（默认 24 小时）。
 
 安全约束：
-- **fail closed**：DB 查询抛错直接退出，不做任何删除；
+- **fail closed**：DB 查询抛错、或一次查询就拉满 `DB_ROW_LIMIT`（可能被截断）
+  时直接退出，不做任何删除；`DB_ROW_LIMIT` 对应 Supabase 项目的 Max Rows 设置，
+  调整服务端上限后必须同步本常量，否则护栏会误判；
 - 不匹配布局的路径一律跳过并记 `unexpected_layout`；
 - 只支持本地后端；S3 全量 GC 需要先确认 SDK 的 list/head 能力，本切片不做；
 - 不 import app.py：避免拉起 Flask 应用、启动期 DB/磁盘恢复等副作用，
@@ -40,6 +42,7 @@ from storage.port import (  # noqa: E402  （必须先补 sys.path）
     get_storage,
     local_storage_root,
     mask_key,
+    mask_segment,
     use_local_storage,
     validate_prefix,
 )
@@ -155,14 +158,23 @@ def _scan(root: Path, active_ids: Set[str], min_age_hours: float,
 
 
 def _record_failure(target: str, job_id: str, error: str, backend: str) -> None:
-    """失败清单追加一行；写不进去只打印，不影响退出码判断。"""
+    """失败清单追加一行；写不进去只打印，不影响退出码判断。
+
+    错误串可能带完整绝对路径或 `s3://bucket/...`（含 user_id），入库前按
+    前缀里的 owner 做子串替换；不能用 `mask_key`，它只认 `split('/')[1]`。
+    """
+    parts = str(target or "").split("/")
+    owner = parts[1] if len(parts) >= 3 and parts[0] in LAYOUT_PREFIXES else ""
+    error_text = str(error or "")
+    if owner and owner in error_text:
+        error_text = error_text.replace(owner, mask_segment(owner))
     entry = {
         "ts": datetime.now().isoformat(timespec="seconds"),
         "backend": backend,
         "op": "prefix",
         "target": mask_key(target),
         "job_id": job_id,
-        "error": str(error)[:300],
+        "error": error_text[:300],
     }
     path = local_storage_root(create=False).parent / FAILURES_FILE
     try:
