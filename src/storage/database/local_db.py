@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 from sqlalchemy import create_engine, Column, String, Integer, Boolean, DateTime, Text, JSON
 from sqlalchemy import asc as sa_asc, desc as sa_desc
+from sqlalchemy import update as sa_update
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.sql import func
 
@@ -221,6 +222,55 @@ class LocalSupabaseClient:
         if model_cls is None:
             raise ValueError(f"Unknown table: {name}")
         return QueryBuilder(model_cls, self._session)
+
+    # ── 配额原子操作 ────────────────────────────────────────────────────────
+    # 配额不能用「先 select 再 update」：并发下会互相覆盖，余额还能减成负数。
+    # 下面三个方法各自对应一条单语句 UPDATE，放行/归还只认影响行数。
+
+    def consume_task_quota(self, user_id: str) -> Optional[int]:
+        """预占 1 个配额：UPDATE ... SET remaining_tasks = remaining_tasks - 1
+        WHERE id = ? AND remaining_tasks > 0。
+
+        返回预占后的余额；余额不足或用户不存在返回 None（调用方据此拒绝）。
+        """
+        return self._atomic_quota_update(
+            sa_update(LocalUser)
+            .where(LocalUser.id == user_id, LocalUser.remaining_tasks > 0)
+            .values(remaining_tasks=LocalUser.remaining_tasks - 1)
+            .returning(LocalUser.remaining_tasks)
+        )
+
+    def release_task_quota(self, user_id: str) -> Optional[int]:
+        """归还 1 个预占配额，返回归还后的余额；用户不存在返回 None。"""
+        return self._atomic_quota_update(
+            sa_update(LocalUser)
+            .where(LocalUser.id == user_id)
+            .values(remaining_tasks=LocalUser.remaining_tasks + 1)
+            .returning(LocalUser.remaining_tasks)
+        )
+
+    def record_task_used(self, user_id: str) -> Optional[int]:
+        """成功计次：total_tasks_used + 1，返回累加后的值；用户不存在返回 None。"""
+        return self._atomic_quota_update(
+            sa_update(LocalUser)
+            .where(LocalUser.id == user_id)
+            .values(total_tasks_used=LocalUser.total_tasks_used + 1)
+            .returning(LocalUser.total_tasks_used)
+        )
+
+    def _atomic_quota_update(self, statement) -> Optional[int]:
+        """执行单条 UPDATE ... RETURNING 并提交，返回被更新行的新值。
+
+        失败必须显式 rollback：会话是按请求复用的，留着脏事务会让后续语句
+        看到失败前的中途状态，甚至把上一笔失败的写入带进下一次提交。
+        """
+        try:
+            row = self._session.execute(statement).first()
+            self._session.commit()
+        except Exception:
+            self._session.rollback()
+            raise
+        return row[0] if row is not None else None
 
     def __del__(self):
         try:
