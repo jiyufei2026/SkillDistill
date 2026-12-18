@@ -197,18 +197,26 @@ def test_send_code_contract(client, phone_factory):
     assert body["dev_code"] == "123456"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "API.md 1.1 规定手机号为空/缺参返回 400；实际不带 JSON 请求体时 "
-        "request.get_json() 抛 415 被兜底成 500，且响应体回显内部异常文本。"
-        "应在解析处把 415 归一为 400。"
-    ),
-)
 def test_send_code_without_json_body_returns_400(client):
+    """无 JSON 请求体时按缺参返回 400 固定文案，不能是 500 或回显内部异常。"""
     resp = client.post("/api/auth/send-code")
 
     assert resp.status_code == 400
+    assert resp.get_json()["error"] == "Phone number is required"
+    raw = resp.get_data(as_text=True)
+    assert "Unsupported Media Type" not in raw
+    assert "Traceback" not in raw
+
+
+def test_verify_code_without_json_body_returns_400(client):
+    """verify-code 同样不能因缺 JSON 体把 415/异常兜底成 500 并回显。"""
+    resp = client.post("/api/auth/verify-code")
+
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "手机号和验证码是必填项"
+    raw = resp.get_data(as_text=True)
+    assert "Unsupported Media Type" not in raw
+    assert "Traceback" not in raw
 
 
 def test_verify_code_contract(client, phone_factory):
@@ -250,36 +258,67 @@ def test_logout_contract(client, dev_login):
     assert body["message"] == "Logged out successfully"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "API.md 1.3 声明 logout 使当前 token 失效；DEV 模式下 dev_token 是无状态 "
-        "自验证串（仅从后缀还原手机号），logout 只清 active_tokens 缓存，"
-        "退出后同一 token 仍能通过 /api/user/status。需要为 dev token 建撤销名单"
-        "或改为服务端会话。"
-    ),
-)
 def test_logout_invalidates_token(client, dev_login):
+    """登出后同一 token 访问受保护接口必须 401（DEV token 也要真失效）。"""
     token, _user = dev_login()
+    assert client.get("/api/user/status", headers=_auth(token)).status_code == 200
     assert client.post("/api/auth/logout", headers=_auth(token)).status_code == 200
 
-    resp = client.get("/api/user/status", headers=_auth(token))
+    assert client.get("/api/user/status", headers=_auth(token)).status_code == 401
+    assert client.get("/api/user/skills", headers=_auth(token)).status_code == 401
 
-    assert resp.status_code == 401
+
+def test_logout_without_json_body_does_not_500(client, dev_login):
+    """logout 不解析请求体：缺体仍是 400/200，不能变成 500。"""
+    resp = client.post("/api/auth/logout", content_type="application/json")
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "No token provided"
+
+    token, _user = dev_login()
+    resp = client.post("/api/auth/logout", headers=_auth(token), content_type="application/json")
+    assert resp.status_code == 200
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "API.md 1.1 要求非法手机号返回 400；实现只对不以 '+' 开头的号码做 11 位校验，"
-        "带 '+' 前缀的任意字符串（如 '+abcdef'）会直接进入发码流程并返回 200，"
-        "绕过了号码格式校验。"
-    ),
+@pytest.mark.parametrize(
+    "phone",
+    [
+        "+abcdef",
+        "+86",
+        "+861380013800",
+        "+86138001380001",
+        "8613800138000",
+        "1380013800a",
+        13800138000,
+    ],
 )
-def test_send_code_rejects_plus_prefixed_invalid_phone(client):
-    resp = client.post("/api/auth/send-code", json={"phone": "+abcdef"})
+def test_send_code_rejects_invalid_phone(client, phone):
+    """伪前缀/长度不对/含非数字/非字符串一律 400，不进入发码流程。"""
+    resp = client.post("/api/auth/send-code", json={"phone": phone})
 
     assert resp.status_code == 400
+    body = resp.get_json()
+    assert body["error"] == "Please enter a valid 11-digit mobile number"
+    assert "dev_code" not in body
+
+
+def test_send_code_accepts_plus_86_prefixed_phone(client, phone_factory):
+    """合法号码带 +86 前缀应被接受，并在开发模式返回固定验证码。"""
+    phone = "+86" + phone_factory()
+
+    resp = client.post("/api/auth/send-code", json={"phone": phone})
+
+    assert resp.status_code == 200
+    assert resp.get_json()["dev_mode"] is True
+
+
+def test_verify_code_rejects_invalid_phone_without_creating_user(client, db_client):
+    """verify-code 的非法号码同样 400，且不落库建用户。"""
+    resp = client.post("/api/auth/verify-code", json={"phone": "+abcdef", "token": "123456"})
+
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "请输入正确的11位手机号"
+    rows = db_client.table("users").select("*").eq("phone", "+abcdef").execute().data
+    assert rows == []
 
 
 # ---------------------------------------------------------------------------

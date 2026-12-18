@@ -53,7 +53,7 @@ Content-Type: application/json
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| phone | string | 是 | 手机号，11 位中国大陆号码（自动补 +86 前缀） |
+| phone | string | 是 | 手机号，11 位中国大陆号码，可带 `+86` 前缀；含其它字符（如 `+abcdef`）一律视为格式无效 |
 
 **响应 — 成功**
 
@@ -86,11 +86,15 @@ Content-Type: application/json
 
 | HTTP 状态码 | 场景 | 示例 |
 |-------------|------|------|
-| 400 | 手机号为空 | `{"error": "Phone number is required"}` |
-| 400 | 手机号格式无效 | `{"error": "Please enter a valid 11-digit mobile number"}` |
+| 400 | 手机号为空，或请求体缺失/不是 JSON 对象 | `{"error": "Phone number is required"}` |
+| 400 | 手机号格式无效（非 11 位大陆号、伪 `+` 前缀、含其它字符） | `{"error": "Please enter a valid 11-digit mobile number"}` |
 | 429 | 触发频控（冷却/单号/单 IP 超限） | `{"error": "Verification code already sent. Please wait before requesting again.", "retry_after": 60}` |
 | 500 | 短信服务未配置 | `{"error": "Aliyun SMS service not configured"}` |
 | 500 | 短信发送失败 | `{"error": "SMS sending failed"}` |
+| 500 | 服务端未预期异常 | `{"error": "Failed to send verification code. Please try again later."}` |
+
+> 500 响应一律返回固定文案，不回显异常文本或堆栈；详细原因只写服务端日志。
+> 只有通过格式校验的号码才会进入频控计数与短信发送流程。
 
 **频控（R19）**
 
@@ -142,7 +146,7 @@ Content-Type: application/json
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| phone | string | 是 | 手机号（同发送验证码格式） |
+| phone | string | 是 | 手机号（同发送验证码格式：11 位大陆号，可带 `+86` 前缀） |
 | token | string | 是 | 短信验证码（开发模式固定 `123456`） |
 
 **响应 — 成功**
@@ -173,19 +177,21 @@ Content-Type: application/json
 
 | HTTP 状态码 | code 字段 | 场景 |
 |-------------|-----------|------|
-| 400 | — | 手机号或验证码为空 |
+| 400 | — | 手机号或验证码为空，或请求体缺失/不是 JSON 对象 |
+| 400 | — | 手机号格式无效（与 send-code 同一套校验） |
 | 401 | `INVALID_TOKEN` | 开发模式下验证码错误 |
 | 404 | `NOT_FOUND` | 该手机号未发送过验证码 |
 | 401 | `EXPIRED` | 验证码已过期 |
 | 401 | `TOO_MANY_ATTEMPTS` | 验证码尝试次数过多（≥3次） |
 | 401 | `INVALID_CODE` | 验证码错误（含 `attempts_left` 字段） |
-| 500 | `SERVER_ERROR` | 服务器内部错误 |
+| 500 | `SERVER_ERROR` | 服务器内部错误，固定文案 `{"error": "验证失败，请稍后重试", "code": "SERVER_ERROR"}`，不回显异常文本 |
 
 ---
 
 ### 1.3 退出登录
 
-使当前 token 失效。
+使当前 token 失效。登出后该 token 立即进入服务端撤销名单，再访问任何受保护接口均返回 `401`；
+DEV 模式的 `dev_token_*` 同样会被真正撤销（不只是清理内存缓存）。该接口不读取请求体。
 
 **请求**
 
@@ -207,7 +213,8 @@ Authorization: Bearer <token>
 
 | HTTP 状态码 | 场景 |
 |-------------|------|
-| 400 | 未提供 token |
+| 400 | 未提供 token（`{"error": "No token provided"}`） |
+| 500 | 服务端未预期异常，固定文案 `{"error": "Logout failed. Please try again later."}` |
 
 ---
 
@@ -725,8 +732,10 @@ token 在调用 `/api/auth/verify-code` 登录成功后获取。
 
 ```json
 {"error": "No token provided"}     // 400：未提供 token
-{"error": "Invalid token"}          // 401：token 无效或已过期
+{"error": "Invalid token"}          // 401：token 无效、已过期或已登出
 ```
+
+> 已通过 `/api/auth/logout` 撤销的 token（含 DEV 模式的 `dev_token_*`）一律按 `401` 处理。
 
 ---
 
