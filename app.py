@@ -229,6 +229,66 @@ _QUOTA_LOCK = threading.Lock()
 _quota_reservations = {}
 # Supabase 侧条件更新（CAS）冲突时的重读次数
 _QUOTA_CAS_RETRIES = 5
+# 预占台账：内存表是工作集，落盘文件才是重启后的唯一线索。
+# 少了它，进程重启会让所有在途任务「扣了不还」，而且没有任何恢复入口。
+# 路径在导入期定死（与 data/.secret_key 一致），避免运行期 cwd 变化后写到别处。
+_QUOTA_LEDGER_FILE = (Path("data") / "quota_reservations.json").resolve()
+
+
+class QuotaContentionError(RuntimeError):
+    """条件更新争抢过密、重试耗尽。
+
+    此时余额未必为 0，不能当成「配额用完」拒绝，否则会把「稍后重试」误报成 403。
+    """
+
+
+def _load_quota_ledger():
+    """读预占台账；文件缺失或损坏按空表处理（不猜状态，宁可不重复归还）。"""
+    try:
+        if not _QUOTA_LEDGER_FILE.exists():
+            return {}
+        with open(_QUOTA_LEDGER_FILE, 'r', encoding='utf-8') as f:
+            entries = json.load(f)
+    except Exception as e:
+        safe_log(f"[Quota] Failed to read reservation ledger: {e}")
+        return {}
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        str(job_id): user_id
+        for job_id, user_id in entries.items()
+        if isinstance(user_id, str) and user_id
+    }
+
+
+def _write_quota_ledger(entries):
+    """整表落盘：tmp + fsync + os.replace，重启不会读到半截 JSON。
+
+    与 `_write_ownership_metadata` 同一手法；失败只记日志——台账写不进去不该
+    让上传或结算失败，最坏结果是重启后这笔预占无法自动归还。
+    """
+    tmp_file = _QUOTA_LEDGER_FILE.with_name(_QUOTA_LEDGER_FILE.name + '.tmp')
+    try:
+        _QUOTA_LEDGER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp_file, 'w', encoding='utf-8') as f:
+            json.dump(entries, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, _QUOTA_LEDGER_FILE)
+        return True
+    except Exception as e:
+        safe_log(f"[Quota] Failed to persist reservation ledger: {e}")
+        try:
+            if tmp_file.exists():
+                tmp_file.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _persist_reservations_locked():
+    """把当前内存表整表写回台账；调用方必须已持有 `_QUOTA_LOCK`。"""
+    return _write_quota_ledger(dict(_quota_reservations))
 
 
 def _write_affected(result) -> int:
@@ -243,8 +303,9 @@ def _cas_field_delta(client, user_id, column, delta, guard=None):
     """Supabase 侧的条件更新：读当前值 -> 以「旧值相等」为条件写回新值。
 
     PostgREST 不支持 `SET col = col + n`，所以用带旧值的条件更新（CAS）代替：
-    影响行数为 0 说明被并发写入抢先，重读后重试；超过重试次数按失败返回。
-    返回写入后的值，失败返回 None。
+    影响行数为 0 说明被并发写入抢先，重读后重试。
+    返回写入后的值；余额不足/用户不存在/写失败返回 None；
+    重试耗尽但余额未必为 0 时抛 `QuotaContentionError`。
     """
     for _ in range(_QUOTA_CAS_RETRIES):
         try:
@@ -271,12 +332,24 @@ def _cas_field_delta(client, user_id, column, delta, guard=None):
             return None
         if _write_affected(result) == 1:
             return target
+
+    # 重试耗尽：多读一次区分「余额真的用完」与「争抢激烈」，后者不能回 403
+    try:
+        rows = client.table('users').select(column).eq('id', user_id).execute().data
+        current = (rows[0].get(column) or 0) if rows else None
+    except Exception:
+        current = None
+    if current is not None and guard is not None and not guard(current):
+        return None
     safe_log(f"[Quota] CAS on {column} exhausted retries for user {_mask_uid(user_id)}")
-    return None
+    raise QuotaContentionError(f"conditional update on {column} exhausted retries")
 
 
 def _consume_quota(client, user_id):
-    """原子预占 1 个配额，返回预占后的余额；余额不足返回 None。"""
+    """原子预占 1 个配额，返回预占后的余额；余额不足返回 None。
+
+    Supabase 分支争抢过密时抛 `QuotaContentionError`（余额未必为 0）。
+    """
     atomic = getattr(client, 'consume_task_quota', None)
     if callable(atomic):
         return atomic(user_id)
@@ -304,12 +377,16 @@ def _reserve_quota(job_id, user_info):
 
     管理员不预占，剩余次数固定返回 -1（表示无限）。余额不足时不允许上传，
     判断依据是存储层条件更新的结果，而不是 token 里的那份余额。
+    预占成功即落台账（`data/quota_reservations.json`），进程重启后可归还。
+    争抢过密（CAS 重试耗尽但余额未必为 0）抛 `QuotaContentionError`。
     """
     if is_admin(user_info):
         return True, -1
     try:
         client = get_supabase_client(use_service_role=True)
         remaining = _consume_quota(client, user_info['id'])
+    except QuotaContentionError:
+        raise
     except Exception as e:
         safe_log(f"[Quota] Job {job_id}: reservation failed: {e}")
         return False, 0
@@ -317,6 +394,7 @@ def _reserve_quota(job_id, user_info):
         return False, 0
     with _QUOTA_LOCK:
         _quota_reservations[job_id] = user_info['id']
+        _persist_reservations_locked()
     return True, remaining
 
 
@@ -327,8 +405,9 @@ def _commit_quota(job_id):
     """
     with _QUOTA_LOCK:
         user_id = _quota_reservations.pop(job_id, None)
-    if user_id is None:
-        return False
+        if user_id is None:
+            return False
+        _persist_reservations_locked()
     try:
         client = get_supabase_client(use_service_role=True)
         return _record_task_used(client, user_id) is not None
@@ -338,17 +417,63 @@ def _commit_quota(job_id):
 
 
 def _refund_quota(job_id):
-    """失败/停止/删除：归还预占。幂等——同一任务只会归还一次。"""
+    """失败/停止/删除：归还预占。幂等——同一任务只会归还一次。
+
+    先出表再写库；写库失败时把条目塞回并重新落盘，否则这条预占会彻底丢失
+    （只能等下次启动从台账补还）。
+    """
     with _QUOTA_LOCK:
         user_id = _quota_reservations.pop(job_id, None)
-    if user_id is None:
-        return False
+        if user_id is None:
+            return False
+        _persist_reservations_locked()
     try:
         client = get_supabase_client(use_service_role=True)
-        _release_quota(client, user_id)
+        if _release_quota(client, user_id) is None:
+            raise RuntimeError(f"release_task_quota returned no row for {_mask_uid(user_id)}")
     except Exception as e:
-        safe_log(f"[Quota] Job {job_id}: failed to refund reservation: {e}")
+        safe_log(f"[Quota] Job {job_id}: failed to refund reservation, re-queued: {e}")
+        with _QUOTA_LOCK:
+            _quota_reservations[job_id] = user_id
+            _persist_reservations_locked()
+        return False
     return True
+
+
+def restore_quota_reservations():
+    """启动恢复：归还上一进程遗留的预占，返回归还成功的条数。
+
+    台账里的残留只可能属于在途任务——成功任务在终态已删除条目，失败/停止/删除
+    也已归还，因此残留项可无条件归还。归还后条目出表并落盘，避免重复归还。
+    """
+    entries = _load_quota_ledger()
+    if not entries:
+        with _QUOTA_LOCK:
+            _quota_reservations.clear()
+            _persist_reservations_locked()
+        return 0
+
+    safe_log(f"[Quota] Found {len(entries)} leftover reservation(s) from previous run")
+    refunded = 0
+    leftovers = {}
+    for job_id, user_id in entries.items():
+        try:
+            client = get_supabase_client(use_service_role=True)
+            if _release_quota(client, user_id) is None:
+                raise RuntimeError("release returned no row")
+            refunded += 1
+            safe_log(f"[Quota] Refunded leftover reservation: job={job_id}")
+        except Exception as e:
+            # 归还失败的条目保留在台账，下次启动继续尝试，不能静默丢弃
+            leftovers[job_id] = user_id
+            safe_log(f"[Quota] Failed to refund leftover reservation {job_id}: {e}")
+
+    with _QUOTA_LOCK:
+        _quota_reservations.clear()
+        _quota_reservations.update(leftovers)
+        _persist_reservations_locked()
+    safe_log(f"[Quota] Leftover reservations refunded: {refunded}/{len(entries)}")
+    return refunded
 
 
 def _rollback_user_skill(client, job_id, user_id, db_saved):
@@ -664,6 +789,10 @@ try:
 finally:
     # 用完即释放，不让启动期映射常驻内存
     del _db_rows_on_startup
+
+# 预占归还必须晚于任务恢复：台账残留只可能属于上一进程的在途任务（成功任务在终态
+# 已删除条目），所以可无条件归还，否则每次重启都会让在途任务各白掉 1 次配额。
+restore_quota_reservations()
 
 def allowed_file(filename):
     """Check if file has allowed extension"""
@@ -1035,7 +1164,12 @@ def upload_pdf():
 
         # 预占配额：这里才是放行判断，由存储层条件更新原子完成。
         # token 里带的余额可能来自 active_tokens 缓存，不参与判断，否则并发会超发。
-        reserved, shown_remaining = _reserve_quota(job_id, user_info)
+        try:
+            reserved, shown_remaining = _reserve_quota(job_id, user_info)
+        except QuotaContentionError:
+            # 争抢过密，余额未必为 0：回 503 让客户端重试，不能谎报「配额用完」
+            safe_log(f"[Quota] Job {job_id}: reservation contention, ask client to retry")
+            return jsonify({'error': 'Quota is busy. Please retry in a moment.'}), 503
         if not reserved:
             return jsonify({
                 'error': 'You have used all your free tasks. Please contact support for more.',

@@ -8,8 +8,10 @@
 """
 
 import io
+import json
 import threading
 import time
+import types
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -18,12 +20,20 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _clean_quota_reservations(app_module):
-    """预占登记表是模块级内存状态，用例间必须清空。"""
+    """预占登记表是模块级内存状态 + 落盘台账，用例间必须都清空。"""
     with app_module._QUOTA_LOCK:
         app_module._quota_reservations.clear()
+    app_module._QUOTA_LEDGER_FILE.unlink(missing_ok=True)
     yield
     with app_module._QUOTA_LOCK:
         app_module._quota_reservations.clear()
+    app_module._QUOTA_LEDGER_FILE.unlink(missing_ok=True)
+
+
+def _ledger(app_module):
+    if not app_module._QUOTA_LEDGER_FILE.exists():
+        return {}
+    return json.loads(app_module._QUOTA_LEDGER_FILE.read_text(encoding="utf-8"))
 
 
 def _user_row(db_client, user_id):
@@ -209,11 +219,14 @@ def test_commit_counts_usage_once(app_module, db_client, dev_login):
 
     reserved, remaining = app_module._reserve_quota(job_id, user)
     assert reserved is True and remaining == 9
+    assert _ledger(app_module).get(job_id) == user["id"]
 
     assert app_module._commit_quota(job_id) is True
     row = _user_row(db_client, user["id"])
     assert row["remaining_tasks"] == 9
     assert row["total_tasks_used"] == 1
+    # 已结算即出账：重启恢复也不能再把它当成残留在途任务
+    assert _ledger(app_module) == {}
 
     # 已结算：再 commit / 再 refund 都不再改动余额
     assert app_module._commit_quota(job_id) is False
@@ -221,6 +234,56 @@ def test_commit_counts_usage_once(app_module, db_client, dev_login):
     row = _user_row(db_client, user["id"])
     assert row["remaining_tasks"] == 9
     assert row["total_tasks_used"] == 1
+
+
+def test_restart_refunds_leftover_reservations(app_module, db_client, dev_login):
+    """重启（内存表丢失）后必须能从台账把在途预占归还，否则「扣了不还」。"""
+    _token, user = dev_login()
+    job_id = f"quota-restart-{uuid.uuid4()}"
+
+    assert app_module._reserve_quota(job_id, user)[0] is True
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 9
+    # 内存表不是唯一线索：台账必须已落盘
+    assert _ledger(app_module).get(job_id) == user["id"]
+
+    # 模拟进程重启：内存表清空，只剩磁盘台账
+    with app_module._QUOTA_LOCK:
+        app_module._quota_reservations.clear()
+
+    assert app_module.restore_quota_reservations() == 1
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 10
+    # 归还即清账：二次恢复不能重复归还
+    assert app_module.restore_quota_reservations() == 0
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 10
+    assert _ledger(app_module) == {}
+
+
+def test_refund_failure_keeps_reservation_in_ledger(app_module, db_client, dev_login, monkeypatch):
+    """归还写库失败时预占必须回填空表并落盘，否则这条预占彻底丢失。"""
+    _token, user = dev_login()
+    job_id = f"quota-refund-retry-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+
+    state = {"fail": True}
+    real_release = app_module._release_quota
+
+    def flaky_release(client, user_id):
+        if state["fail"]:
+            raise RuntimeError("db down")
+        return real_release(client, user_id)
+
+    monkeypatch.setattr(app_module, "_release_quota", flaky_release)
+
+    assert app_module._refund_quota(job_id) is False
+    assert app_module._quota_reservations.get(job_id) == user["id"]
+    assert _ledger(app_module).get(job_id) == user["id"]
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 9
+
+    # 恢复后重试成功，余额与台账都归位
+    state["fail"] = False
+    assert app_module._refund_quota(job_id) is True
+    assert _user_row(db_client, user["id"])["remaining_tasks"] == 10
+    assert _ledger(app_module) == {}
 
 
 def test_failed_job_refunds_reservation(
@@ -351,10 +414,11 @@ class _Resp:
 class _FakeTable:
     """最小 PostgREST 替身：只有 WHERE 全部匹配才更新，并按 count 头返回影响行数。"""
 
-    def __init__(self, row, log, force_miss=False):
+    def __init__(self, row, log, force_miss=False, miss_consumes=False):
         self.row = row
         self.log = log
         self.force_miss = force_miss
+        self.miss_consumes = miss_consumes
         self._filters = []
         self._pending = None
 
@@ -377,19 +441,29 @@ class _FakeTable:
         if matched and not self.force_miss:
             self.row.update(self._pending)
             return _Resp([dict(self.row)], count=1)
+        if self.miss_consumes and self._pending:
+            # 模拟并发对手把最后几次余额抢走
+            for column in self._pending:
+                self.row[column] = 0
         return _Resp([], count=0)
 
 
 class _FakeSupabaseClient:
     """没有本地原子方法，走 `_cas_field_delta` 的条件更新分支。"""
 
-    def __init__(self, row, force_miss=False):
+    def __init__(self, row, force_miss=False, miss_consumes=False):
         self.row = row
         self.force_miss = force_miss
+        self.miss_consumes = miss_consumes
         self.updates = []
 
     def table(self, name):
-        return _FakeTable(self.row, self.updates, force_miss=self.force_miss)
+        return _FakeTable(
+            self.row,
+            self.updates,
+            force_miss=self.force_miss,
+            miss_consumes=self.miss_consumes,
+        )
 
 
 def test_cas_path_consumes_and_guards(app_module):
@@ -406,10 +480,56 @@ def test_cas_path_consumes_and_guards(app_module):
     assert row["total_tasks_used"] == 1
 
 
-def test_cas_path_reports_failure_when_conditional_update_misses(app_module):
-    """条件更新影响行数为 0（被并发抢先）时不能当作成功，重试耗尽即拒绝。"""
+def test_cas_contention_raises_instead_of_reporting_exhausted(app_module):
+    """重试耗尽但余额未必为 0：抛 QuotaContentionError（上传回 503，不谎报 403）。"""
     row = {"id": "u-2", "remaining_tasks": 5, "total_tasks_used": 0}
     client = _FakeSupabaseClient(row, force_miss=True)
 
-    assert app_module._consume_quota(client, "u-2") is None
+    with pytest.raises(app_module.QuotaContentionError):
+        app_module._consume_quota(client, "u-2")
     assert row["remaining_tasks"] == 5
+
+
+def test_cas_exhausted_after_balance_drains_returns_none(app_module):
+    """争抢期间余额被抢空：重试后的补读应判定「配额用完」而不是争抢失败。"""
+    row = {"id": "u-3", "remaining_tasks": 1, "total_tasks_used": 0}
+    client = _FakeSupabaseClient(row, force_miss=True, miss_consumes=True)
+
+    assert app_module._consume_quota(client, "u-3") is None
+    assert row["remaining_tasks"] == 0
+
+
+def test_atomic_quota_update_rolls_back_on_error():
+    """本地原子语句失败后必须回滚，不能把脏事务留给下一个请求。"""
+    from storage.database.local_db import LocalSupabaseClient
+
+    calls = []
+
+    class _BrokenSession:
+        def execute(self, statement):
+            raise RuntimeError("db error")
+
+        def rollback(self):
+            calls.append("rollback")
+
+    stub = types.SimpleNamespace(_session=_BrokenSession())
+
+    with pytest.raises(RuntimeError):
+        LocalSupabaseClient._atomic_quota_update(stub, None)
+    assert calls == ["rollback"]
+
+
+def test_upload_returns_503_on_quota_contention(client, app_module, dev_login, small_pdf, monkeypatch):
+    """预占争抢过密时回 503（可重试），不能回 403 让用户以为额度用完了。"""
+    token, _user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    def busy(job_id, user_info):
+        raise app_module.QuotaContentionError("busy")
+
+    monkeypatch.setattr(app_module, "_reserve_quota", busy)
+
+    resp = _upload(client, headers, small_pdf)
+
+    assert resp.status_code == 503
+    assert "busy" in resp.get_json()["error"].lower()

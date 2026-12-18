@@ -259,9 +259,17 @@ class LocalSupabaseClient:
         )
 
     def _atomic_quota_update(self, statement) -> Optional[int]:
-        """执行单条 UPDATE ... RETURNING 并提交，返回被更新行的新值。"""
-        row = self._session.execute(statement).first()
-        self._session.commit()
+        """执行单条 UPDATE ... RETURNING 并提交，返回被更新行的新值。
+
+        失败必须显式 rollback：会话是按请求复用的，留着脏事务会让后续语句
+        看到失败前的中途状态，甚至把上一笔失败的写入带进下一次提交。
+        """
+        try:
+            row = self._session.execute(statement).first()
+            self._session.commit()
+        except Exception:
+            self._session.rollback()
+            raise
         return row[0] if row is not None else None
 
     def __del__(self):
