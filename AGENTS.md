@@ -1,7 +1,7 @@
 # PDF2Skills - 项目说明
 
 ## 项目概览
-PDF/EPUB 转 Skills 的 Web 应用，支持文件上传、AI 处理生成知识技能单元、在线预览和下载。
+PDF 转 Skills 的 Web 应用，支持文件上传、AI 处理生成知识技能单元、在线预览和下载。上传入口仅接受 PDF；EPUB 会被明确拒绝（400），解析器未支持。
 
 ## 技术栈
 - **后端**: Python 3.12 + Flask
@@ -44,7 +44,7 @@ DEV_MODE=false python3 app.py
 | `/api/auth/logout` | POST | 退出登录 |
 | `/api/user/status` | GET | 获取用户状态 |
 | `/api/user/skills` | GET | 获取用户技能列表 |
-| `/api/upload` | POST | 上传 PDF/EPUB (需认证) |
+| `/api/upload` | POST | 上传 PDF (需认证；EPUB 返回 400) |
 | `/api/status/<job_id>` | GET | 查询任务进度 |
 | `/api/stop/<job_id>` | POST | 停止任务 |
 | `/api/delete/<job_id>` | POST | 删除任务 |

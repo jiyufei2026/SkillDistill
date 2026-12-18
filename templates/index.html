@@ -3872,13 +3872,13 @@
                             <!-- 文字区 -->
                             <div class="upload-text-group">
                                 <div class="upload-text">投卷入炉，百炼成<em>金</em></div>
-                                <div class="upload-hint">支持 PDF、EPUB，单个文件最大 100MB</div>
+                                <div class="upload-hint">支持 PDF，单个文件最大 100MB</div>
                             </div>
                             <!-- 开炉：金锭按钮 -->
                             <div class="upload-action-wrap" onclick="event.stopPropagation(); document.getElementById('fileInput').click()">
                                 <button class="upload-action">开炉</button>
                             </div>
-                            <input type="file" id="fileInput" class="file-input" accept=".pdf,.epub">
+                            <input type="file" id="fileInput" class="file-input" accept=".pdf">
                         </div>
                     </div>
                 </div>
@@ -5410,8 +5410,8 @@
             }
 
             const ext = file.name.split('.').pop().toLowerCase();
-            if (!['pdf', 'epub'].includes(ext)) {
-                showAlert(`⚠️ 错误：只支持 PDF 和 EPUB 文件\n当前文件类型：${ext}`, 'error');
+            if (ext !== 'pdf') {
+                showAlert(`⚠️ 错误：目前只支持 PDF 文件\n当前文件类型：${ext}`, 'error');
                 console.error('不支持的文件类型:', ext);
                 return Promise.reject('不支持的文件类型');
             }
