@@ -187,7 +187,7 @@ logging.getLogger().setLevel(logging.WARNING)
 # Configuration
 UPLOAD_FOLDER = Path('/tmp/pdf2skills_uploads')
 OUTPUT_FOLDER = Path('/tmp/pdf2skills_outputs')
-ALLOWED_EXTENSIONS = {'pdf', 'epub'}
+ALLOWED_EXTENSIONS = {'pdf'}
 MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
 
 # Ensure folders exist
@@ -926,8 +926,15 @@ def upload_pdf():
         if file.filename == '':
             return jsonify({'error': 'No file selected'}), 400
 
+        # EPUB 当前无法解析：在落盘/建 job/建线程之前直接拒绝，避免产出空包
+        ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
+        if ext == 'epub':
+            return jsonify({
+                'error': 'EPUB files are not supported yet. Only PDF files are allowed.'
+            }), 400
+
         if not allowed_file(file.filename):
-            return jsonify({'error': 'Only PDF and EPUB files are allowed'}), 400
+            return jsonify({'error': 'Only PDF files are allowed'}), 400
 
         # Generate unique job ID
         job_id = str(uuid.uuid4())
