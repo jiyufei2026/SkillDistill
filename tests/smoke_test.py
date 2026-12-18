@@ -33,13 +33,21 @@ def _random_phone() -> str:
 
 
 def _make_pdf_bytes() -> bytes:
-    """生成一个含少量文本的小 PDF，避免依赖外部样例文件。"""
+    """生成一个含真实章节结构的小 PDF，避免依赖外部样例文件。
+
+    只有标题 + 一行正文的 PDF 会被章节检测丢弃，最终 0 技能判失败；
+    冒烟用例要断言「转换成功」，样本必须能真正切出章节。
+    """
     buf = io.BytesIO()
     c = canvas.Canvas(buf)
-    for i in range(1, 4):
-        c.drawString(72, 720, f"Chapter {i}: Smoke Test Chapter")
-        c.drawString(72, 700, "This paragraph exists only to exercise the upload pipeline.")
-        c.showPage()
+    c.drawString(72, 760, "Chapter 1: Smoke Test Chapter")
+    y = 730
+    for i in range(1, 19):
+        c.drawString(
+            72, y, f"Paragraph {i}: This paragraph exists only to exercise the upload pipeline."
+        )
+        y -= 16
+    c.showPage()
     c.save()
     return buf.getvalue()
 

@@ -127,15 +127,23 @@ def dev_login(client, phone_factory):
 
 @pytest.fixture
 def small_pdf():
-    """生成一个含少量文本的最小 PDF，避免依赖外部样例文件。"""
+    """生成一个含真实章节结构的最小 PDF，避免依赖外部样例文件。
+
+    每个章节必须有足够多的正文行：只有标题 + 一行正文的 PDF 会被章节检测
+    当成无效章节丢弃，产出 0 章节——那属于「空结果」样本，不能代表正常流程。
+    """
     from reportlab.pdfgen import canvas
 
     buf = io.BytesIO()
     c = canvas.Canvas(buf)
-    for i in range(1, 4):
-        c.drawString(72, 720, f"Chapter {i}: Skeleton Test Chapter")
-        c.drawString(72, 700, "This paragraph only exists to exercise the upload pipeline.")
-        c.showPage()
+    c.drawString(72, 760, "Chapter 1: Skeleton Test Chapter")
+    y = 730
+    for i in range(1, 19):
+        c.drawString(
+            72, y, f"Paragraph {i}: This sentence exists to exercise the upload pipeline."
+        )
+        y -= 16
+    c.showPage()
     c.save()
     return buf.getvalue()
 

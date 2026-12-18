@@ -336,6 +336,9 @@ Authorization: Bearer <token>
 > 会归还预占，因此"成功才计费、失败不计费"不变。并发上传同一账号不会超发：余额为 `K` 时
 > 最多 `K` 个上传被放行，其余返回 403。预占会落台账（`data/quota_reservations.json`），
 > 进程重启时对残留的在途预占逐个归还，不会出现"扣了不还"。
+>
+> 结果为空也算失败：流水线最终生成 **0 个技能**时任务置 `failed`（见 3.2「0 技能」），
+> 不生成 ZIP、不写 `user_skills`、不上传对象存储，并按失败归还预占配额。
 
 **请求**
 
@@ -432,10 +435,11 @@ GET /api/status/<job_id>
 {
   "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
   "status": "failed",
-  "progress": 30,
-  "current_step": "Failed",
-  "filename": "test.pdf",
-  "error": "Processing failed. Please try again or contact support."
+  "progress": 80,
+  "current_step": "未生成任何技能",
+  "filename": "scanned.pdf",
+  "error": "未能从文档中提取到可用的文本或章节（可能是扫描版、无文本层，或章节结构无法识别），未生成任何技能。",
+  "reason": "no_content"
 }
 ```
 
@@ -445,7 +449,25 @@ GET /api/status/<job_id>
 | progress | number | 进度百分比 0-100 |
 | current_step | string | 当前步骤文字描述 |
 | download_url | string | 仅 completed 状态返回，下载路径 |
-| error | string | 仅 failed 状态返回，通用错误摘要（不包含 traceback 或内部路径；详细日志见服务端） |
+| error | string | 仅 failed 状态返回，面向用户的失败说明（中文可读文案，不含 traceback、堆栈或内部路径）；无具体归因时为通用摘要 `Processing failed. Please try again or contact support.` |
+| reason | string | 仅 failed 且能明确归因时返回，机器可读原因，见下表 |
+
+| reason | 含义 | 对应 `error` 文案 |
+|--------|------|------------------|
+| `no_content` | 一个章节都没切出来：扫描版/无文本层，或章节结构无法识别 | 未能从文档中提取到可用的文本或章节（可能是扫描版、无文本层，或章节结构无法识别），未生成任何技能。 |
+| `no_skills` | 能提取到文本，但生成阶段没有产出任何技能 | 文档可以提取到文本，但生成阶段没有产出任何技能，请确认文档内容后重试。 |
+
+**「0 技能」判定**
+
+判定点在流水线出结果之后、写库/打包/上传之前：最终技能数为 0 时任务直接进入 `failed`，
+因此这类任务**不会**产生任何"看起来成功"的痕迹：
+
+- 不生成 `skills_output.zip`，`download_url` 不返回；`/download/<job_id>` 返回 400；
+- 不上传对象存储，不写 `user_skills`（用户技能列表里也不会出现该任务）；
+- 按失败路径归还上传时预占的配额，`total_tasks_used` 不增加。
+
+不同原因的具体文案可能调整，但 `status` 与 `reason` 的语义保持稳定；客户端应按 `status`
+判断成败，`error` 仅用于展示。
 
 **错误响应**
 

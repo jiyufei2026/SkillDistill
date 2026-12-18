@@ -255,6 +255,22 @@ if JOB_CANCEL_TIMEOUT <= 0:
 # /api/status 对外只返回通用错误摘要；traceback 仅写入服务端日志
 PUBLIC_ERROR_MESSAGE = "Processing failed. Please try again or contact support."
 
+# 0 技能判失败：reason 供程序判断，说明文案面向用户，均不含堆栈/内部路径。
+# - no_content：一个章节都没切出来。可能是扫描版/无文本层，也可能是章节结构无法
+#   识别；现有结果只带章节数，无法可靠区分，文案同时覆盖两种情况，不猜单一原因。
+# - no_skills：切出了章节但生成阶段没有产出技能。
+EMPTY_SKILLS_REASON_NO_CONTENT = "no_content"
+EMPTY_SKILLS_REASON_NO_SKILLS = "no_skills"
+EMPTY_SKILLS_MESSAGES = {
+    EMPTY_SKILLS_REASON_NO_CONTENT: (
+        "未能从文档中提取到可用的文本或章节（可能是扫描版、无文本层，"
+        "或章节结构无法识别），未生成任何技能。"
+    ),
+    EMPTY_SKILLS_REASON_NO_SKILLS: (
+        "文档可以提取到文本，但生成阶段没有产出任何技能，请确认文档内容后重试。"
+    ),
+}
+
 
 # ============================================================================
 # 配额（审计 R7 / 阶段 5）：上传预占 -> 成功计次 -> 失败/停止/删除归还
@@ -900,6 +916,54 @@ def extract_text_from_pdf(pdf_path):
     
     return structured_content, 30
 
+def _empty_skills_failure(results):
+    """0 技能失败的原因分类：返回 (reason, user_message)。
+
+    只看流水线结果、不重新解析文档：结果里只有 extract 阶段的章节数，
+    无法可靠区分「没有文本层」与「有文本但切不出有效章节」，因此这类合并成
+    一条稳妥文案，避免把原因猜错。
+    """
+    stages = results.get('stages') or {}
+    chapters = (stages.get('extract') or {}).get('chapters') or 0
+    if chapters <= 0:
+        reason = EMPTY_SKILLS_REASON_NO_CONTENT
+    else:
+        reason = EMPTY_SKILLS_REASON_NO_SKILLS
+    return reason, EMPTY_SKILLS_MESSAGES[reason]
+
+
+def _fail_job_on_empty_skills(job_id, results, output_dir):
+    """0 技能：置 failed 并归还预占，不打包、不上传、不写 user_skills。
+
+    停止/删除已抢先时终态已冻结，set_status 返回 False：状态与配额都已由那条
+    路径处理，这里直接退出，不新造一套互斥逻辑。
+    """
+    reason, message = _empty_skills_failure(results)
+    if not job_store.set_status(
+        job_id,
+        'failed',
+        current_step='未生成任何技能',
+        failure_message=message,
+        failure_reason=reason,
+    ):
+        safe_log(f"[Process] Job {job_id}: empty result but job already terminal, skip")
+        return False
+
+    _refund_quota(job_id)
+
+    # 此时还没 save_results / 打包 / 上传，目录里最多是空壳，直接清掉，
+    # 避免残留目录被 /api/status 的孤儿恢复路径当成可恢复任务。
+    import shutil
+    try:
+        if Path(output_dir).exists():
+            shutil.rmtree(output_dir)
+    except Exception as cleanup_error:
+        safe_log(f"[Cleanup] Job {job_id}: failed to remove empty output dir: {cleanup_error}")
+
+    safe_log(f"[Process] Job {job_id} failed: reason={reason}, skills=0")
+    return True
+
+
 def process_pdf(job_id, pdf_path, language, user_id):
     """
     Process PDF and generate Skills using Standard Pipeline
@@ -978,12 +1042,18 @@ def process_pdf(job_id, pdf_path, language, user_id):
         # Run the pipeline (this will do all the work and update progress via callback)
         results = pipeline.run()
 
-        safe_log(f"[Process] Pipeline returned {len(results.get('skills', []))} skills")
-
         # Check if should stop after pipeline run
         if job_store.is_cancelled(job_id):
             job_store.set_status(job_id, 'stopped', current_step='已手动停止')
             safe_log(f"[Process] Job {job_id} stopped after pipeline run")
+            return
+
+        # 判定点：流水线已出结果，落库/打包/上传之前。0 技能一律判失败，
+        # 不产出空 zip、不上传对象存储、不写 user_skills，失败走统一退费。
+        total_skills = len(results.get('skills') or [])
+        safe_log(f"[Process] Pipeline returned {total_skills} skills")
+        if total_skills == 0:
+            _fail_job_on_empty_skills(job_id, results, output_dir)
             return
 
         # Update progress
@@ -1064,7 +1134,7 @@ def process_pdf(job_id, pdf_path, language, user_id):
                 'user_id': user_id,
                 'job_id': job_id,
                 'pdf_name': job.get('original_filename') or job.get('filename', 'unknown'),
-                'skills_count': results['stages']['generation']['skills'],
+                'skills_count': total_skills,
                 'skills_data': skills_data,
                 'status': 'completed',
                 'zip_storage_key': s3_keys.get('zip_key'),
@@ -1099,7 +1169,7 @@ def process_pdf(job_id, pdf_path, language, user_id):
             current_step='处理完成',
             output_file=str(zip_path),
             download_url=f'/download/{job_id}',
-            total_skills=results['stages']['generation']['skills'],
+            total_skills=total_skills,
         ):
             safe_log(f"[Process] Job {job_id} was stopped/deleted before completion")
             rollback_persistence()
@@ -1110,7 +1180,7 @@ def process_pdf(job_id, pdf_path, language, user_id):
         _commit_quota(job_id)
         safe_log(f"[Database] User tasks updated: {user_id}")
 
-        safe_log(f"[Process] Job {job_id} completed: {results['stages']['generation']['skills']} skills generated")
+        safe_log(f"[Process] Job {job_id} completed: {total_skills} skills generated")
 
     except Exception as e:
         import traceback
@@ -1375,8 +1445,12 @@ def get_status(job_id):
         response['download_url'] = job['download_url']
 
     if job['status'] == 'failed':
-        # 对外只给通用摘要，不泄露 traceback / 内部路径
-        response['error'] = PUBLIC_ERROR_MESSAGE
+        # 对外只给用户可读摘要，不泄露 traceback / 内部路径。
+        # 只有本模块显式给出的 failure_message 才透传；job['error'] 可能是内部
+        # 细节（测试也按这个约定注入），一律归一成通用摘要。
+        response['error'] = job.get('failure_message') or PUBLIC_ERROR_MESSAGE
+        if job.get('failure_reason'):
+            response['reason'] = job['failure_reason']
 
     return jsonify(response)
 
