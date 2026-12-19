@@ -4575,6 +4575,12 @@
                     errorHtml = `<div class="book-card-stopped-msg">已手动停止，未生成技能包；可重新上传同一本书。</div>`;
                 }
 
+                // 终态（停炉/失败）没有技能包，别渲染「0 个技能」——容易被读成生成失败
+                let skillsCountHtml = '';
+                if (book.status !== 'stopped' && book.status !== 'failed' && book.status !== 'error') {
+                    skillsCountHtml = `<span>${skillsCount} 个技能</span>`;
+                }
+
                 // Build hover actions（悬停图标；删除统一由底部操作条提供，这里不再渲染，避免两个删除按钮）
                 let actionsHtml = '';
                 const actionSvgStop = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>`;
@@ -4607,7 +4613,7 @@
                     ${processingHtml}
                     ${errorHtml}
                     <div class="book-card-actions">
-                        <span>${book.skills} 个技能</span>
+                        ${skillsCountHtml}
                         <div class="btns">
                             ${book.status === 'success' ? `<span class="btn btn-download" onclick="event.stopPropagation(); downloadSkill('${book.jobId}')">下载</span>` : ''}
                             <span class="book-card-delete" onclick="event.stopPropagation(); deleteBook(${index})">删除</span>
@@ -4734,7 +4740,7 @@
             if (!book) return;
 
             showConfirmModal(
-                `确定要停止《${book.title}》的处理吗？\n\n停止后可以随时重新开始。`,
+                `确定要停止《${book.title}》的处理吗？\n\n停止后需要重新上传同一本书。`,
                 '确认停止',
                 async () => {
                     try {
@@ -4766,10 +4772,11 @@
                                 delete statusCheckIntervals[jobId];
                             }
 
+                            // 停炉是中性动作，不是「铸成」：显式传标题，避免走默认标题
                             if (response.status === 404) {
-                                showAlert('任务已停止（服务器可能已重启）', 'success');
+                                showAlert('任务已停止（服务器可能已重启）', 'success', '已停炉');
                             } else {
-                                showAlert('任务已停止', 'success');
+                                showAlert('任务已停止', 'success', '已停炉');
                             }
                         } else {
                             showAlert(`停止失败: ${result.error}`, 'error');
@@ -5710,6 +5717,20 @@
                                 showAlert(`❌ 处理失败\n\n错误信息：${status.error || '未知错误'}`, 'error');
                                 closeProgressModal();
                             }, 2000);
+                        } else if (status.status === 'stopped') {
+                            // 别的标签页停的炉：这里也必须收终态，否则弹窗会一直转
+                            console.log('🛑 任务已被停止');
+                            clearInterval(intervalId);
+                            delete statusCheckIntervals[jobId];
+
+                            myBooks[currentBookIndex].status = 'stopped';
+                            myBooks[currentBookIndex].currentStep = '已手动停止';
+                            delete myBooks[currentBookIndex].error;
+                            saveData();
+                            renderBooks();
+
+                            updateProgressModal(status.progress || 0, '已停炉');
+                            setTimeout(closeProgressModal, 1200);
                         }
                         // Processing - no need to update books grid, just update progress modal
                     } else {
@@ -5820,6 +5841,15 @@
                             delete statusCheckIntervals[jobId];
                             myBooks[bookIndex].status = 'failed';
                             myBooks[bookIndex].error = status.error || '未知错误';
+                            saveData();
+                            renderBooks();
+                        } else if (status.status === 'stopped') {
+                            // 别的标签页停的炉：本地也刷成已停炉，不再显示「冶炼中」
+                            clearInterval(intervalId);
+                            delete statusCheckIntervals[jobId];
+                            myBooks[bookIndex].status = 'stopped';
+                            myBooks[bookIndex].currentStep = '已手动停止';
+                            delete myBooks[bookIndex].error;
                             saveData();
                             renderBooks();
                         } else {
@@ -5967,6 +5997,16 @@
 
                             // Show error message
                             showAlert(`❌ 处理失败\n\n错误信息：${status.error || '未知错误'}`, 'error');
+                        } else if (status.status === 'stopped') {
+                            // 别的标签页停的炉：本地也刷成已停炉，不再显示「冶炼中」
+                            clearInterval(intervalId);
+                            delete statusCheckIntervals[jobId];
+
+                            myBooks[currentBookIndex].status = 'stopped';
+                            myBooks[currentBookIndex].currentStep = '已手动停止';
+                            delete myBooks[currentBookIndex].error;
+                            saveData();
+                            renderBooks();
                         } else {
                             // Processing - update UI with progress (partial update, no full re-render)
                             updateBookCardProgress(jobId, status.progress, status.current_step);
