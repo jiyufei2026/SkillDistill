@@ -4333,6 +4333,17 @@
             return div.innerHTML;
         }
 
+        // 后端 /api/user/skills 对在途任务会返回 queued/pending 原始状态：
+        // 统一归一成卡片认识的 success/processing/stopped/error，否则卡片不出状态标签、
+        // 也不会命中 loadUserSkills 里 processing 的轮询分支。
+        // 映射与 loadData() 保持一致（那边由 tests/test_stopped_visibility.py 钉住）。
+        function normalizeBookStatus(raw) {
+            if (raw === 'completed') return 'success';
+            if (raw === 'stopped') return 'stopped';
+            if (raw === 'processing' || raw === 'queued' || raw === 'pending') return 'processing';
+            return 'error';
+        }
+
         // Load data from localStorage and backend API
         async function loadData() {
             const savedExamples = localStorage.getItem('skillExamples');
@@ -6754,7 +6765,14 @@
                 currentUser = null;
                 localStorage.removeItem('authToken');
                 localStorage.removeItem('currentUser');
-                
+
+                // 换号登录：清空上一个账号的书单，否则登录新账号后 loadUserSkills
+                // 只是往旧数组里合并，上一个账号的卡片会残留到新账号列表里
+                myBooks = [];
+                localStorage.removeItem('myBooks');
+                clearAllStatusChecks();
+                renderBooks();
+
                 // Update UI
                 updateHeaderForGuest();
                 showAlert('已退出登录', 'success');
@@ -6810,7 +6828,7 @@
                                 title: dbSkill.original_filename || dbSkill.pdf_name.replace('（沥金任务）', ''),
                                 pdfName: dbSkill.original_filename || dbSkill.pdf_name || '',
                                 time: formatSkillTime(dbSkill.created_at),
-                                status: dbSkill.status,
+                                status: normalizeBookStatus(dbSkill.status),
                                 progress: dbSkill.progress || 0,
                                 currentStep: dbSkill.current_step || '',
                                 skills: dbSkill.skills_count || 0,
@@ -6823,7 +6841,7 @@
                                 myBooks[existingIndex].skillData = parsedSkillData;
                             }
                             // Also update status, skills count, and title from DB
-                            myBooks[existingIndex].status = dbSkill.status;
+                            myBooks[existingIndex].status = normalizeBookStatus(dbSkill.status);
                             myBooks[existingIndex].skills = dbSkill.skills_count || 0;
                             myBooks[existingIndex].skillsCount = dbSkill.skills_count;
                             // Update title if current title is just "pdf" or "epub"
