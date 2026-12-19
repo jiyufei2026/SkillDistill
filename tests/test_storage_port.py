@@ -307,16 +307,92 @@ def test_delete_failure_is_recorded(
 
 
 def test_delete_object_failure_leaves_row_not_downloadable(
-    client, app_module, dev_login, db_client, monkeypatch
+    client, app_module, dev_login, db_client, caplog, monkeypatch
 ):
     """对象删除失败：保留的 DB 行必须落到不可下载终态，/download 不再 200。
 
     评审复现：删除后内存记录已删、对象仍在、DB 行仍是 completed，
     `/download` 照样 200 并签发地址。修法是把保留行改成 stopped（现有终态），
     同时保留存储 key，剩余对象仍可据此重试清理。
+
+    `delete` 与 `delete_prefix` 两条删除路径都打桩，基线下对象真的还在，
+    复现口径与评审一致（只打前缀时按键删除仍会把对象清掉）。
     """
     token, user = dev_login()
     job_id = _job_id("termstate")
+    zip_key = f"skills/{user['id']}/{job_id}/output.zip"
+    metadata_key = f"skills/{user['id']}/{job_id}/metadata.json"
+    zip_path = _write_object(zip_key)
+    _write_object(metadata_key, b'{"skills": [{"name": "demo"}]}')
+    _create_job(app_module, job_id, user["id"])
+    db_client.table("user_skills").insert({
+        "user_id": user["id"],
+        "job_id": job_id,
+        "pdf_name": "book.pdf",
+        "skills_count": 1,
+        "skills_data": {"skills": []},
+        "status": "completed",
+        "zip_storage_key": zip_key,
+        "metadata_storage_key": metadata_key,
+    }).execute()
+
+    def boom_delete(self, keys):
+        raise RuntimeError(f"AccessDenied: {sorted(keys)[0]}")
+
+    def boom_prefix(self, prefix):
+        raise RuntimeError(f"AccessDenied: {prefix}/output.zip")
+
+    monkeypatch.setattr(LocalBackend, "delete", boom_delete)
+    monkeypatch.setattr(LocalBackend, "delete_prefix", boom_prefix)
+    try:
+        resp = client.delete(f"/api/delete/{job_id}", headers=_auth(token))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+
+        rows = db_client.table("user_skills").select("*").eq("job_id", job_id).execute().data
+        assert len(rows) == 1
+        assert rows[0]["status"] == "stopped", "对象没删净时行不能停在可下载的 completed"
+        # 行保留的意义是继续追剩余对象：key 不能随之清空
+        assert rows[0]["zip_storage_key"] == zip_key
+        assert rows[0]["metadata_storage_key"] == metadata_key
+        # enrich 不得借 metadata key 把清空过的 skills_data 回填进数据库
+        assert not rows[0]["skills_data"]
+
+        # 评审复现点：基线下这里是 200 + download_url；修复后必须 410 且不碰存储
+        with caplog.at_level(logging.INFO, logger="app"):
+            download = client.get(f"/download/{job_id}", headers=_auth(token))
+        assert download.status_code == 410, download.get_data(as_text=True)
+        assert "download_url" not in (download.get_json() or {})
+        assert "hit=" not in caplog.text, "410 之前不允许访问存储签发地址"
+
+        # 列表侧：stopped 行正常出现，但不回填内容、不回传三个 storage key
+        listing = client.get("/api/user/skills", headers=_auth(token)).get_json()
+        listed = [row for row in listing["skills"] if row["job_id"] == job_id]
+        assert len(listed) == 1
+        assert listed[0]["status"] == "stopped"
+        assert not listed[0].get("skills_data")
+        for key in ("zip_storage_key", "metadata_storage_key", "original_file_storage_key"):
+            assert key not in listed[0]
+
+        # 行已终态但对象没删净：明确告知，不谎报「全部清理完成」
+        body = resp.get_json()
+        assert body["objects_remaining"] >= 1
+        assert "storage objects could not be removed" in body["message"]
+    finally:
+        _cleanup_job(app_module, job_id)
+        db_client.table("user_skills").delete().eq("job_id", job_id).execute()
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+
+
+def test_delete_row_update_failure_returns_5xx(
+    client, app_module, dev_login, db_client, monkeypatch
+):
+    """行改成终态失败时不能回 200「删除成功」：5xx + 明确告知对象未清理（P2-2）。
+
+    这是「行没落到不可下载终态」的兜底口径：`/download` 此时仍会按 completed
+    放行，接口必须如实报错，而不是让「删除成功」与「还能下载」同时成立。
+    """
+    token, user = dev_login()
+    job_id = _job_id("rowfail")
     zip_key = f"skills/{user['id']}/{job_id}/output.zip"
     zip_path = _write_object(zip_key)
     _create_job(app_module, job_id, user["id"])
@@ -330,33 +406,50 @@ def test_delete_object_failure_leaves_row_not_downloadable(
         "zip_storage_key": zip_key,
     }).execute()
 
-    def boom(self, prefix):
+    def boom_prefix(self, prefix):
         raise RuntimeError(f"AccessDenied: {prefix}/output.zip")
 
-    monkeypatch.setattr(LocalBackend, "delete_prefix", boom)
+    monkeypatch.setattr(LocalBackend, "delete_prefix", boom_prefix)
+
+    real_client = app_module.get_supabase_client(use_service_role=True)
+
+    class _UpdateBoomTable:
+        """只让 update 抛错；select/delete 仍走真实本地库。"""
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def update(self, data):
+            raise RuntimeError("update failed")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _UpdateBoomClient:
+        def table(self, name):
+            return _UpdateBoomTable(real_client.table(name))
+
+    monkeypatch.setattr(
+        app_module, "get_supabase_client", lambda *args, **kwargs: _UpdateBoomClient()
+    )
     try:
         resp = client.delete(f"/api/delete/{job_id}", headers=_auth(token))
-        assert resp.status_code == 200, resp.get_data(as_text=True)
 
+        assert resp.status_code == 500, resp.get_data(as_text=True)
+        body = resp.get_json()
+        assert "Deletion incomplete" in body["error"]
+        assert body["objects_remaining"] >= 1
+        # 内存记录仍要清掉：删除后任务不能在轮询里复活
+        assert app_module.job_store.contains(job_id) is False
+        # 行留在 completed 是这次失败的后果，所以接口必须报错而不是报成功
         rows = db_client.table("user_skills").select("*").eq("job_id", job_id).execute().data
         assert len(rows) == 1
-        assert rows[0]["status"] == "stopped", "对象没删净时行不能停在可下载的 completed"
-        # 行保留的意义是继续追剩余对象：key 不能随之清空
-        assert rows[0]["zip_storage_key"] == zip_key
-
-        # 下载门：410，且不访问存储（不再为已删除任务签发地址）
-        def _unexpected(*args, **kwargs):
-            raise AssertionError("不可下载的终态不应访问存储")
-
-        monkeypatch.setattr(app_module, "storage_object_exists", _unexpected)
-        monkeypatch.setattr(app_module, "generate_download_url", _unexpected)
-        download = client.get(f"/download/{job_id}", headers=_auth(token))
-        assert download.status_code == 410, download.get_data(as_text=True)
-        assert "download_url" not in (download.get_json() or {})
+        assert rows[0]["status"] == "completed"
     finally:
         _cleanup_job(app_module, job_id)
         db_client.table("user_skills").delete().eq("job_id", job_id).execute()
         shutil.rmtree(zip_path.parent, ignore_errors=True)
+
 
 
 def _abs_path_error(owner, prefix):
