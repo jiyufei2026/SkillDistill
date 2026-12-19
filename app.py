@@ -578,6 +578,21 @@ def _rollback_user_skill(client, job_id, user_id, db_saved):
     except Exception as e:
         safe_log(f"[Rollback] Job {job_id}: failed to release quota: {e}")
 
+
+def _rollback_after_cancel(client, job_id, user_id, db_saved, job):
+    """取消/停止后的收尾补偿。
+
+    stopped 行归 stopped 所有：删行会让任务凭空消失，留迟到的 completed 又会指向
+    已清理的产物；因此统一改写成「stopped + 字段清零」。其余按原补偿：删行 + 归还。
+    """
+    if (job or {}).get('status') == 'stopped':
+        # 先归还、后发布终态（同 #29 口径）；归还幂等，重复调用不会多还
+        _refund_quota(job_id)
+        _persist_stopped_skill(job_id, job)
+        return
+    _rollback_user_skill(client, job_id, user_id, db_saved)
+
+
 # ============================================================================
 # 归属持久化（阶段 4 切片 1，见 docs/storage-consistency.md §4）
 # 归属优先级固定为：DB user_skills.user_id > metadata.json.user_id > 无归属（legacy）
@@ -762,7 +777,10 @@ def _delete_job_objects(job_id, owner_id, keys):
 
 
 def _fetch_skill_row(job_id, breaker=None):
-    """按 job_id 读取 user_skills 行的归属字段；DB 不可用或无行时返回 None。
+    """按 job_id 读取 user_skills 行的归属字段与状态；DB 不可用或无行时返回 None。
+
+    `status` 是恢复口径的一部分：stopped 行不能被任何恢复路径改写成 completed。
+    查询失败会置 `breaker['error']`，调用方据此 fail-closed，不按 completed 落地。
 
     `breaker` 是本次恢复过程共享的熔断标记：首次查询失败即置位，后续目录
     直接跳过查询，避免一次 DB 故障把启动耗时放大成 N 倍。
@@ -772,17 +790,23 @@ def _fetch_skill_row(job_id, breaker=None):
     try:
         client = get_supabase_client(use_service_role=True)
         response = client.table('user_skills').select(
-            'user_id, pdf_name'
-        ).eq('job_id', job_id).execute()
-        if response.data:
-            return response.data[0]
+            'user_id, pdf_name, status'
+        ).eq('job_id', job_id).order('id', desc=True).execute()
+        rows = response.data or []
+        # 不依赖 job_id 唯一约束（线上未验证）：多行时 stopped 优先，否则取最新
+        stopped = [row for row in rows if row.get('status') == 'stopped']
+        return (stopped or rows or [None])[0]
     except Exception as e:
         if breaker is not None:
             breaker['disabled'] = True
+            breaker['error'] = True
             safe_log(f"[Ownership] db_lookup_disabled job={job_id}: {e}")
         else:
             safe_log(f"[Ownership] db_lookup_failed job={job_id}: {e}")
     return None
+
+
+_DB_DOWN_UNTIL, _DB_DOWN_COOLDOWN = [0.0], 5.0  # DB 探测失败后的冷却窗口（秒）
 
 
 def _restore_db_row(job_id, db_rows, breaker):
@@ -905,6 +929,13 @@ def restore_jobs_from_disk(db_rows=None):
                         # 仅内存标记，不入库；无归属任务不对任何用户列出
                         fields['owner_state'] = 'unknown'
 
+                    if (db_row or {}).get('status') == 'stopped':
+                        # 停止落在收尾窗口：不得复活成可下载的 completed（口径同 /api/status）
+                        fields.update(status='stopped', progress=0,
+                                      current_step='已手动停止', total_skills=0)
+                        fields.pop('output_file', None)
+                        fields.pop('download_url', None)
+
                     # create 返回 False 表示任务已存在或已被删除（墓碑），不得复活
                     if not job_store.create(job_id, fields):
                         safe_log(f"  ✗ Skip restore for deleted/existing job: {job_id}")
@@ -933,7 +964,8 @@ def restore_jobs_from_database():
 
     Returns:
         {job_id: {'user_id', 'pdf_name'}} 瘦映射：只带磁盘恢复需要的两个字段，
-        避免把 select('*') 的整行（含 skills_data）长期挂在模块级变量上。
+        避免把 select('*') 的整行（含 skills_data）长期挂在模块级变量上；
+        DB 阶段失败返回 None，调用方据此跳过磁盘恢复（fail-closed）。
     """
     safe_log("\n" + "="*70)
     safe_log(" Restoring job statuses from database...")
@@ -944,22 +976,26 @@ def restore_jobs_from_database():
 
     try:
         client = get_supabase_client(use_service_role=True)
-        # Get all completed skills records
-        skills_response = client.table('user_skills').select('*').eq('status', 'completed').execute()
+        # 同时取 completed/stopped：磁盘恢复要按 status 决定终态（stopped 不得复活）
+        records = []
+        for status in ('completed', 'stopped'):
+            found = client.table('user_skills').select('*').eq('status', status).execute()
+            records.extend(found.data or [])
 
-        for record in (skills_response.data or []):
+        for record in records:
             job_id = record.get('job_id')
             if not job_id:
                 continue
 
-            # 只留归属与文件名两个字段：磁盘恢复只依赖这两个（见 _restore_db_row）
+            # 瘦映射多带一个 status：磁盘恢复据此判定 stopped（见 _restore_db_row）
             db_rows[job_id] = {
                 'user_id': record.get('user_id'),
                 'pdf_name': record.get('pdf_name'),
+                'status': record.get('status'),
             }
 
-            # Skip if already restored（DB 先于磁盘恢复，这里只需防重复创建）
-            if job_store.contains(job_id):
+            # DB 阶段只对 completed 建 job；stopped 只进映射，交给磁盘恢复按 stopped 落
+            if job_store.contains(job_id) or record.get('status') != 'completed':
                 continue
 
             # DB 行是归属权威；user_id 为空串或缺失一律按 legacy 处理，不猜测不回填
@@ -992,6 +1028,7 @@ def restore_jobs_from_database():
 
     except Exception as e:
         safe_log(f"  ✗ Error restoring jobs from database: {e}")
+        return None
 
     safe_log(f"\n  Restored {restored_count} job(s) from database")
     safe_log("="*70 + "\n")
@@ -1001,7 +1038,11 @@ def restore_jobs_from_database():
 # 磁盘恢复复用 DB 阶段的行映射，只补 DB 里没有的 job（create 对已存在 id 返回 False）。
 _db_rows_on_startup = restore_jobs_from_database()
 try:
-    restore_jobs_from_disk(_db_rows_on_startup)
+    if _db_rows_on_startup is None:
+        # DB 阶段失败：判定不了 stopped，跳过磁盘恢复（不能按 completed 复活）
+        safe_log("[Restore] DB unavailable at startup: skip disk restore")
+    else:
+        restore_jobs_from_disk(_db_rows_on_startup)
 finally:
     # 用完即释放，不让启动期映射常驻内存
     del _db_rows_on_startup
@@ -1270,7 +1311,9 @@ def process_pdf(job_id, pdf_path, language, user_id):
 
         def rollback_persistence():
             """删除/停止与收尾竞争时，补偿已写入的 DB 行、配额与对象。"""
-            _rollback_user_skill(client, job_id, user_id, db_saved)
+            _rollback_after_cancel(
+                client, job_id, user_id, db_saved, job_store.get(job_id) or {}
+            )
             if s3_keys:
                 try:
                     delete_job_files(list(s3_keys.values()))
@@ -1553,25 +1596,41 @@ def get_status(job_id):
                     with open(metadata_file, 'r', encoding='utf-8') as f:
                         metadata = json.load(f)
 
-                    # 孤儿恢复与磁盘恢复用同一套归属解析（切片 1）。
-                    # metadata 已有安全归属时直接采用，不再查 DB：该路由无鉴权、
-                    # 高频轮询，没必要为一个已可判定的 owner 付一次 DB 往返。
-                    db_row = None
-                    owner_id = _owner_from_metadata(metadata)
-                    if not owner_id:
-                        db_row = _fetch_skill_row(job_id)
-                        owner_id = _owner_from_db_row(db_row)
+                    # 必须读一次 DB 行：磁盘残留看起来是「完成」，DB 行才是权威
+                    # （停止发生在 metadata 已写、ZIP 未收尾时两者会矛盾）。
+                    if time.monotonic() < _DB_DOWN_UNTIL[0]:
+                        return jsonify({'error': 'Storage unavailable'}), 503
+                    db_probe = {}
+                    db_row = _fetch_skill_row(job_id, db_probe)
+                    if db_probe.get('error'):
+                        # fail-closed：DB 不可用判定不了 stopped，不能按 completed 落地
+                        #（一旦 create 进内存，同一进程内不再纠正）
+                        _DB_DOWN_UNTIL[0] = time.monotonic() + _DB_DOWN_COOLDOWN
+                        safe_log(f"[Status] db_unavailable fail_closed job={job_id}")
+                        return jsonify({'error': 'Storage unavailable'}), 503
+                    owner_id = _owner_from_db_row(db_row) or _owner_from_metadata(metadata)
+                    stopped_row = (db_row or {}).get('status') == 'stopped'
                     fields = {
-                        'status': 'completed',
                         'filename': _restore_filename(job_id, metadata, db_row),
                         'uploaded_at': metadata.get('generated_at', ''),
-                        'progress': 100,
-                        'current_step': '处理完成',
-                        'output_file': str(output_dir / 'skills_output.zip'),
-                        'download_url': f'/download/{job_id}',
-                        'total_skills': metadata.get('total_skills', 0),
                         'user_id': owner_id,
                     }
+                    if stopped_row:
+                        fields.update({
+                            'status': 'stopped',
+                            'progress': 0,
+                            'current_step': '已手动停止',
+                            'total_skills': 0,
+                        })
+                    else:
+                        fields.update({
+                            'status': 'completed',
+                            'progress': 100,
+                            'current_step': '处理完成',
+                            'output_file': str(output_dir / 'skills_output.zip'),
+                            'download_url': f'/download/{job_id}',
+                            'total_skills': metadata.get('total_skills', 0),
+                        })
                     if not owner_id:
                         fields['owner_state'] = 'unknown'
 
@@ -1591,16 +1650,18 @@ def get_status(job_id):
 
                     safe_log(f"[Status] ✓ Restored job: {job_id}")
 
-                    # Return the restored status
-                    return jsonify({
+                    # Return the restored status（stopped 不给下载链接）
+                    response = {
                         'job_id': job_id,
-                        'status': 'completed',
-                        'progress': 100,
-                        'current_step': '处理完成',
+                        'status': job['status'],
+                        'progress': job['progress'],
+                        'current_step': job['current_step'],
                         'filename': job['filename'],
-                        'download_url': job['download_url'],
-                        'total_skills': job['total_skills']
-                    })
+                        'total_skills': job.get('total_skills', 0),
+                    }
+                    if job['status'] == 'completed':
+                        response['download_url'] = job['download_url']
+                    return jsonify(response)
                 except Exception as e:
                     safe_log(f"[Status] Failed to restore job {job_id}: {e}")
             else:
@@ -1648,6 +1709,7 @@ def _persist_stopped_skill(job_id, job):
 
     - 只有能解析出安全 owner 时才落库；legacy（无 user_id）不猜归属；
     - 不计次：停炉在调用方已归还预占，这里不碰任何配额字段；
+    - 已存在的行改写成 stopped 并清零 skills_count / skills_data / 存储 key；
     - 失败不阻断停止接口（内存状态仍是权威），只记日志。
     """
     user_id = (job or {}).get('user_id')
@@ -1663,8 +1725,16 @@ def _persist_stopped_skill(job_id, job):
         client = get_supabase_client(use_service_role=True)
         existing = client.table('user_skills').select('job_id').eq('job_id', job_id).execute()
         if existing.data:
-            # 极端竞态下工作线程可能已写入行：把状态改回 stopped，保留其它字段
-            client.table('user_skills').update({'status': 'stopped'}).eq('job_id', job_id).execute()
+            # 极端竞态下工作线程可能已写入 completed 行：状态改回 stopped，
+            # 同时清零产物字段（key 指向的对象会被 rollback 清掉，必须一起摘掉）
+            client.table('user_skills').update({
+                'status': 'stopped',
+                'skills_count': 0,
+                'skills_data': None,
+                'zip_storage_key': None,
+                'metadata_storage_key': None,
+                'original_file_storage_key': None,
+            }).eq('job_id', job_id).execute()
         else:
             client.table('user_skills').insert({
                 'user_id': user_id,
@@ -1733,10 +1803,12 @@ def stop_job(job_id):
     _refund_quota(job_id)
 
     # 通知工作线程并等待其退出；超时也不阻塞接口返回
-    job_store.wait_for_exit(job_id, JOB_CANCEL_TIMEOUT)
+    worker_exited = job_store.wait_for_exit(job_id, JOB_CANCEL_TIMEOUT)
+    if not worker_exited:
+        safe_log(f"[Stop] Job {job_id} worker still running after {JOB_CANCEL_TIMEOUT}s")
 
     # 停炉落库：刷新/重启后 /api/user/skills 仍能看到这条任务（此前直接消失）。
-    # 等线程退出后再写，避免与收尾阶段的 rollback_persistence 删行互相踩。
+    # 超时也照落：收尾阶段的 rollback 会按 stopped 再写一次同一终态，不依赖线程退出。
     _persist_stopped_skill(job_id, job_store.get(job_id) or job)
 
     safe_log(f"[Stop] ✓ Job {job_id} stopped by user")
