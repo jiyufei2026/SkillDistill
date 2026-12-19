@@ -1932,6 +1932,23 @@ def delete_job(job_id):
     # 失败清单已写入 storage_gc_failures.jsonl，供人工排查；重试目前是人工动作。
     if db_reachable and row is not None:
         if object_failures:
+            # 保留的行不能停在 completed：/download 只按 user_skills.status 放行，
+            # 完成态会让已删除任务继续签发下载地址（评审复现：200 + URL）。
+            # 落到既有终态 stopped —— 下载门对它是 410 且不访问存储，两条恢复链
+            # 也不会把它复活成 completed；存储 key 故意保留，剩余对象仍需按行里的
+            # key 重试清理，失败清单是排查来源。
+            try:
+                client.table('user_skills').update({
+                    'status': 'stopped',
+                    'skills_count': 0,
+                    'skills_data': None,
+                }).eq('job_id', job_id).execute()
+                safe_log(f"[Delete] user_skills row marked stopped job={job_id}")
+            except Exception as e:
+                safe_log(
+                    f"[Delete] Failed to mark row stopped (non-fatal): "
+                    f"job={job_id} error={type(e).__name__}"
+                )
             safe_log(
                 f"[Delete] Keep user_skills row for retry: job={job_id} "
                 f"failures={object_failures}"

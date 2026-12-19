@@ -306,6 +306,59 @@ def test_delete_failure_is_recorded(
         shutil.rmtree(zip_path.parent, ignore_errors=True)
 
 
+def test_delete_object_failure_leaves_row_not_downloadable(
+    client, app_module, dev_login, db_client, monkeypatch
+):
+    """对象删除失败：保留的 DB 行必须落到不可下载终态，/download 不再 200。
+
+    评审复现：删除后内存记录已删、对象仍在、DB 行仍是 completed，
+    `/download` 照样 200 并签发地址。修法是把保留行改成 stopped（现有终态），
+    同时保留存储 key，剩余对象仍可据此重试清理。
+    """
+    token, user = dev_login()
+    job_id = _job_id("termstate")
+    zip_key = f"skills/{user['id']}/{job_id}/output.zip"
+    zip_path = _write_object(zip_key)
+    _create_job(app_module, job_id, user["id"])
+    db_client.table("user_skills").insert({
+        "user_id": user["id"],
+        "job_id": job_id,
+        "pdf_name": "book.pdf",
+        "skills_count": 1,
+        "skills_data": {"skills": []},
+        "status": "completed",
+        "zip_storage_key": zip_key,
+    }).execute()
+
+    def boom(self, prefix):
+        raise RuntimeError(f"AccessDenied: {prefix}/output.zip")
+
+    monkeypatch.setattr(LocalBackend, "delete_prefix", boom)
+    try:
+        resp = client.delete(f"/api/delete/{job_id}", headers=_auth(token))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+
+        rows = db_client.table("user_skills").select("*").eq("job_id", job_id).execute().data
+        assert len(rows) == 1
+        assert rows[0]["status"] == "stopped", "对象没删净时行不能停在可下载的 completed"
+        # 行保留的意义是继续追剩余对象：key 不能随之清空
+        assert rows[0]["zip_storage_key"] == zip_key
+
+        # 下载门：410，且不访问存储（不再为已删除任务签发地址）
+        def _unexpected(*args, **kwargs):
+            raise AssertionError("不可下载的终态不应访问存储")
+
+        monkeypatch.setattr(app_module, "storage_object_exists", _unexpected)
+        monkeypatch.setattr(app_module, "generate_download_url", _unexpected)
+        download = client.get(f"/download/{job_id}", headers=_auth(token))
+        assert download.status_code == 410, download.get_data(as_text=True)
+        assert "download_url" not in (download.get_json() or {})
+    finally:
+        _cleanup_job(app_module, job_id)
+        db_client.table("user_skills").delete().eq("job_id", job_id).execute()
+        shutil.rmtree(zip_path.parent, ignore_errors=True)
+
+
 def _abs_path_error(owner, prefix):
     """本地权限/IO 失败的典型形态：OSError 自带绝对路径，user 段不在 [1]。"""
     return PermissionError(
