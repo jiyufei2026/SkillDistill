@@ -4262,6 +4262,9 @@
         // 首屏数据加载的 Promise：切到「藏金」前先等它，避免读到还没填好的空 myBooks
         let dataReadyPromise = null;
 
+        // 首屏数据兜底超时（毫秒）：/api/user/skills 永不 settle 时，切页不能一直卡住
+        const DATA_READY_TIMEOUT_MS = 4000;
+
         // Create gold particles
         function createGoldParticles() {
             const container = document.querySelector('.hero-section');
@@ -4431,25 +4434,25 @@
                 return;
             }
 
-            // Update progress bar
-            const progressBar = card.querySelector('.book-progress-bar');
+            // Update progress bar（金锭卡片的在炼样式）
+            const progressBar = card.querySelector('.progress-bar-fill');
             if (progressBar) {
                 progressBar.style.width = `${progress}%`;
                 console.log(`✓ Updated progress bar to ${progress}%`);
             }
 
             // Update current step text
-            const currentStepEl = card.querySelector('.book-current-step');
+            const currentStepEl = card.querySelector('.book-card-processing-step');
             if (currentStepEl) {
                 currentStepEl.textContent = currentStep || '处理中...';
                 console.log(`✓ Updated current step to: ${currentStep}`);
             }
 
             // Update status percentage text
-            const statusText = card.querySelector('.book-status span');
-            if (statusText && statusText.textContent.includes('%')) {
-                statusText.textContent = `处理中 (${progress}%)`;
-                console.log(`✓ Updated status text to: 处理中 (${progress}%)`);
+            const statusText = card.querySelector('.book-card-processing-label');
+            if (statusText) {
+                statusText.textContent = `冶炼中 ${progress}%`;
+                console.log(`✓ Updated status text to: 冶炼中 ${progress}%`);
             }
         }
 
@@ -6431,8 +6434,15 @@
         document.addEventListener('DOMContentLoaded', function() {
             console.log('[Init] DOMContentLoaded fired');
             createGoldParticles();
-            // 记下首屏数据加载的 Promise：switchPage 切「藏金」前会等它，保证数据先落地
-            dataReadyPromise = loadData().catch(err => console.error('[Init] loadData failed:', err));
+            // 记下首屏数据加载的 Promise：switchPage 切「藏金」前会等它，保证数据先落地。
+            // 用 Promise.race 加超时兜底：接口永不应答时也要放行，让切页的后续步骤照常执行。
+            dataReadyPromise = Promise.race([
+                loadData().catch(err => console.error('[Init] loadData failed:', err)),
+                new Promise(resolve => setTimeout(() => {
+                    console.warn(`[Init] loadData timeout after ${DATA_READY_TIMEOUT_MS}ms, continue with current data`);
+                    resolve();
+                }, DATA_READY_TIMEOUT_MS))
+            ]);
             setupDragAndDrop();
             loadFeaturedSkills();
 
@@ -6656,6 +6666,11 @@
                     closeAuthModal();
                     showAlert('鉴身通过，入炉即始', 'success', '鉴身通过');
                     loadFeaturedSkills();
+
+                    // 登录前首屏 loadData 拿的是空列表：登录后必须重拉技能，
+                    // 并让首屏「冶炼中」的记录续上轮询，否则进度要刷新页面才动
+                    await loadUserSkills();
+                    checkProcessingBooks();
                 } else {
                     // Handle different error codes
                     let errorMessage = result.error || '验证失败，请重试';
@@ -6779,6 +6794,8 @@
                                 pdfName: dbSkill.original_filename || dbSkill.pdf_name || '',
                                 time: new Date(dbSkill.created_at).toISOString().split('T')[0].replace(/-/g, '/') + ' ' + new Date(dbSkill.created_at).toTimeString().split(' ')[0].substring(0, 5),
                                 status: dbSkill.status,
+                                progress: dbSkill.progress || 0,
+                                currentStep: dbSkill.current_step || '',
                                 skills: dbSkill.skills_count || 0,
                                 skillsCount: dbSkill.skills_count,
                                 skillData: parsedSkillData
@@ -6804,6 +6821,14 @@
                     // Save and render
                     saveData();
                     renderBooks();
+
+                    // 首屏刚登录进来的「冶炼中」记录要立刻续上轮询（复用卡片进度轮询），
+                    // 否则卡片显示冶炼中、进度却永远停在原处
+                    myBooks.forEach(book => {
+                        if (book.status === 'processing' && book.jobId) {
+                            startStatusPolling(book.jobId);
+                        }
+                    });
                 }
             } catch (error) {
                 console.error('[MySkills] Load user skills error:', error);

@@ -11,6 +11,7 @@
 """
 
 from pathlib import Path
+import re
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INDEX_HTML = (REPO_ROOT / "templates" / "index.html").read_text(encoding="utf-8")
@@ -46,6 +47,75 @@ def test_switch_page_waits_for_initial_load_data():
     assert body.index("await dataReadyPromise") < body.index("checkProcessingBooks()"), (
         "必须先等数据落地再检查处理中任务"
     )
-    assert "dataReadyPromise = loadData()" in INDEX_HTML, (
+    assert "dataReadyPromise = loadData()" in INDEX_HTML or "dataReadyPromise = Promise.race([" in INDEX_HTML, (
         "DOMContentLoaded 里要把 loadData 的 Promise 记到 dataReadyPromise"
+    )
+
+
+def _js_block(name, end_marker):
+    """切出 name 函数体，直到 end_marker（用于结束标记不是下一个顶层 function 的函数）。"""
+    start = INDEX_HTML.index(f"function {name}(")
+    end = INDEX_HTML.find(end_marker, start)
+    assert end != -1, f"找不到 {name} 的结束标记：{end_marker}"
+    return INDEX_HTML[start:end]
+
+
+def _js_block_from(start_marker, end_marker):
+    """从任意标记切一段源码（用于匿名回调，比如 DOMContentLoaded）。"""
+    start = INDEX_HTML.index(start_marker)
+    end = INDEX_HTML.find(end_marker, start)
+    assert end != -1, f"找不到结束标记：{end_marker}"
+    return INDEX_HTML[start:end]
+
+
+def test_verify_code_reloads_user_skills_after_login():
+    """登录成功后必须重拉技能并按首屏数据续轮询，否则会话内刚登录进「藏金」进度不动。"""
+    body = _js_block("verifyCode", "// Modify loadUserSkills")
+    assert "authToken = result.token" in body, "登录成功分支应仍写入 token"
+    assert "await loadUserSkills()" in body, (
+        "verifyCode 成功后必须 await loadUserSkills()，重新拉取该用户的技能列表"
+    )
+    assert body.index("authToken = result.token") < body.index("await loadUserSkills()"), (
+        "必须先拿到 token 再拉技能列表，否则请求会 401"
+    )
+    assert "checkProcessingBooks()" in body, (
+        "登录后要为已存在的处理中记录启动轮询（复用 checkStatusForBook）"
+    )
+    assert body.index("await loadUserSkills()") < body.index("checkProcessingBooks()"), (
+        "先拉回技能列表，再检查处理中任务"
+    )
+
+
+def test_load_user_skills_starts_polling_for_processing_books():
+    """loadUserSkills 合并完 DB 记录后，必须为 processing 记录启动轮询。"""
+    body = _js_function("loadUserSkills")
+    assert "renderBooks()" in body, "loadUserSkills 仍要渲染卡片"
+    assert "book.status === 'processing' && book.jobId" in body, (
+        "loadUserSkills 要筛出 processing 记录启动轮询"
+    )
+    assert "startStatusPolling(book.jobId)" in body, (
+        "首屏 processing 记录必须复用 startStatusPolling（即 checkStatusForBook）启动轮询"
+    )
+    assert body.index("renderBooks()") < body.index("startStatusPolling(book.jobId)"), (
+        "先渲染再启动轮询，避免轮询回调找不到卡片"
+    )
+    assert "setInterval(" not in body, "不要新增第二/第三套轮询，统一走 startStatusPolling"
+
+
+def test_data_ready_promise_has_timeout_fallback():
+    """dataReadyPromise 必须有 3–5 秒超时兜底，接口不 settle 时切页不能永远等下去。"""
+    assert "dataReadyPromise = Promise.race([" in INDEX_HTML, (
+        "dataReadyPromise 必须用 Promise.race 加超时兜底"
+    )
+    match = re.search(r"DATA_READY_TIMEOUT_MS\s*=\s*(\d+)", INDEX_HTML)
+    assert match, "缺少 DATA_READY_TIMEOUT_MS 常量"
+    timeout_ms = int(match.group(1))
+    assert 3000 <= timeout_ms <= 5000, f"超时兜底应在 3–5 秒，当前 {timeout_ms}ms"
+
+    body = _js_block_from("document.addEventListener('DOMContentLoaded'", "</script>")
+    assert "Promise.race([" in body, "DOMContentLoaded 里要用 Promise.race 组装 dataReadyPromise"
+    assert "loadData()" in body, "竞速里必须包含真正的首屏数据加载"
+    assert "setTimeout(" in body, "竞速里必须包含超时兜底的定时器"
+    assert body.index("Promise.race([") < body.index("loadData()") < body.index("setTimeout("), (
+        "Promise.race 的数组里要先放 loadData()，再放超时兜底的 setTimeout"
     )
