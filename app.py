@@ -1034,15 +1034,25 @@ def restore_jobs_from_database():
     safe_log("="*70 + "\n")
     return db_rows
 
+def _restore_on_startup(db_rows):
+    """启动期恢复编排：DB 阶段失败（返回 None）时跳过磁盘恢复。
+
+    DB 不可用就判定不了 stopped，磁盘恢复只能按 completed 落库，会把上一进程里
+    已停止的任务复活成可下载的任务，因此必须 fail-closed。返回是否执行了磁盘恢复。
+    """
+    if db_rows is None:
+        # DB 阶段失败：判定不了 stopped，跳过磁盘恢复（不能按 completed 复活）
+        safe_log("[Restore] DB unavailable at startup: skip disk restore")
+        return False
+    restore_jobs_from_disk(db_rows)
+    return True
+
+
 # Restore jobs on startup: DB 记录更全（含归属与对象 key），先 DB 后磁盘；
 # 磁盘恢复复用 DB 阶段的行映射，只补 DB 里没有的 job（create 对已存在 id 返回 False）。
 _db_rows_on_startup = restore_jobs_from_database()
 try:
-    if _db_rows_on_startup is None:
-        # DB 阶段失败：判定不了 stopped，跳过磁盘恢复（不能按 completed 复活）
-        safe_log("[Restore] DB unavailable at startup: skip disk restore")
-    else:
-        restore_jobs_from_disk(_db_rows_on_startup)
+    _restore_on_startup(_db_rows_on_startup)
 finally:
     # 用完即释放，不让启动期映射常驻内存
     del _db_rows_on_startup
