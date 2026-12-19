@@ -41,6 +41,11 @@ jobs:
       - name: 安装测试依赖
         run: pip install -r requirements-dev.txt
 
+      - name: 检查内联 JS 语法
+        # 前端契约测试只做文本断言，语法错误能骗过文本断言却让整段脚本不执行。
+        # node 由 ubuntu-latest 自带；脚本在缺 node 时直接失败，不会静默放行。
+        run: python3 scripts/check_js_syntax.py
+
       - name: 运行 pytest
         run: pytest
 
