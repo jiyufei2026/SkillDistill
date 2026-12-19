@@ -245,7 +245,12 @@ class Skill:
 
 # ---- 文本层质量指标（审计 R15 / 阶段 6 后半）----
 # 旧实现只认 `(cid:n)` 一种形态，判据是「每 10 字符的 CID token 数 > 0.3」，
-# 与注释里写的 30% 占比并不是一回事（分母多除了 10，实际约等于 3%）。
+# 与注释里写的 30% 占比并不是一回事（分母多除了 10）。
+# 换算成下面统一的「字符占比」口径：旧判据等价于 cid token 数 > 3% 字符数，
+# 每个 `(cid:NNNN)` 占 9~12 个字符，因此旧的等效 CID 字符占比约 27%~36%。
+# 新阈值 0.05 明显更灵敏，这是**有意的行为变更**（不是修注释的顺带产物）：
+# 命中后只做「清洗 + 重新量指标」，清洗后可读就继续标题检测，不再整本放弃结构，
+# 所以更灵敏的代价只是多一次清洗，不会再像初版那样丢掉真实章节标题。
 # 真实 PDF 的乱码至少有四种形态，单一正则覆盖不到：
 #   1. 子集字体缺 ToUnicode → pdfminer 输出 `(cid:NNNN)`；
 #   2. 字体/编码表损坏 → 替换字符 U+FFFD；
@@ -256,11 +261,11 @@ class Skill:
 CID_PATTERN = re.compile(r'\(cid:\d+\)')
 REPLACEMENT_CHAR = '\ufffd'
 
-# 乱码判定阈值：任意一条命中即视为「文本层不可信」
+# 乱码判定阈值
 GARBLED_CID_RATIO = 0.05              # (cid:n) token 占用的字符占比 ≥5%
 GARBLED_REPLACEMENT_RATIO = 0.02      # U+FFFD 占比 ≥2%
 GARBLED_PRINTABLE_RATIO = 0.85        # 可打印字符占比 <85%
-GARBLED_SINGLE_CHAR_LINE_RATIO = 0.5  # 单字符行占非空行 ≥50%
+GARBLED_SINGLE_CHAR_LINE_RATIO = 0.5  # 单字符行占非空行 ≥50%（仅作佐证，见下）
 # 行级指标需要足够样本，避免两三行碎片被误判
 GARBLED_LINE_SAMPLE_MIN = 5
 # 有效字符低于此数视为「几乎没有文本层」（扫描件最常见）
@@ -334,7 +339,12 @@ def measure_text_quality(text: str) -> TextQuality:
 
 
 def detect_garbled_rules(quality: TextQuality) -> List[str]:
-    """返回命中的乱码规则（含阈值与实测值）；空列表表示文本层可信。"""
+    """返回命中的乱码规则（含阈值与实测值）；空列表表示文本层可信。
+
+    已知限制：旋转/竖排排版同样会「一字一行」，单字符行占比只作为其他信号的
+    佐证（``rules`` 非空时才追加），单独命中不算乱码。代价是纯竖排书不再被判成
+    乱码（否则整本放弃），而是走标题检测，识别不出结构时归到 unstructured_text。
+    """
     rules = []
     if quality.chars == 0:
         return rules
@@ -350,7 +360,8 @@ def detect_garbled_rules(quality: TextQuality) -> List[str]:
             f"printable_ratio={quality.printable_ratio:.2f}<{GARBLED_PRINTABLE_RATIO}"
         )
     if (
-        quality.lines >= GARBLED_LINE_SAMPLE_MIN
+        rules
+        and quality.lines >= GARBLED_LINE_SAMPLE_MIN
         and quality.single_char_line_ratio >= GARBLED_SINGLE_CHAR_LINE_RATIO
     ):
         rules.append(
@@ -407,10 +418,8 @@ class ExtractionReport:
 class PDFExtractor:
     """Extract text from PDF and structure into chapters.
 
-    Supports two extraction modes:
-    1. Text mode (default): Uses pdfplumber to extract text directly
-    2. OCR mode (fallback): Uses PyMuPDF + Tesseract OCR when text extraction
-       produces garbled output (e.g. CID-encoded fonts)
+    只用 pdfplumber 的文本层：先量化文本层质量，命中乱码规则时清洗 CID token，
+    再按「清洗后是否还读得懂」决定继续标题检测还是直接按乱码失败。
 
     提取结果同时写进 ``self.report``（ExtractionReport）：文本层指标、
     命中的乱码规则、以及 0 章节时的机器可读归因（reason），供上层映射文案。
@@ -440,17 +449,23 @@ class PDFExtractor:
         return False
 
     def _classify_empty(self) -> str:
-        """0 章节时的归因：区分「没文本层 / 文本层乱码 / 章节结构不可识别」。
+        """0 章节时的归因：区分「没文本层」与「有文本但章节结构不可识别」。
 
-        顺序是刻意的：乱码优先于「无文本层」，因为乱码文档确实有文本层，
-        只是不可读，报「疑似扫描版」会把用户引到错误的处理方式（重扫 vs 换源）。
+        乱码造成的 0 章节在调用点就已写死 reason（见 extract），这里不重复判断。
         """
-        report = self.report
-        if report.garbled:
-            return EXTRACT_REASON_GARBLED
-        if report.quality.chars < MIN_TEXT_LAYER_CHARS:
+        if self.report.quality.chars < MIN_TEXT_LAYER_CHARS:
             return EXTRACT_REASON_NO_TEXT
         return EXTRACT_REASON_UNSTRUCTURED
+
+    def _cleaned_text_usable(self, quality: Optional[TextQuality]) -> bool:
+        """清洗后是否还值得做标题检测：字符够多，且基本可读。
+
+        「可读」只认 printable_ratio：竖排/表格造成的单字符行不算不可读，
+        否则旋转竖排书会被当成乱码整本放弃。
+        """
+        if quality is None or quality.chars < MIN_TEXT_LAYER_CHARS:
+            return False
+        return quality.printable_ratio >= GARBLED_PRINTABLE_RATIO
 
     def _finalize(self, chapters: List[Chapter]) -> List[Chapter]:
         """0 章节时写入 reason 并输出指标；有章节则保持 reason 为空。
@@ -460,7 +475,8 @@ class PDFExtractor:
         """
         if chapters or self.report.error:
             return chapters
-        self.report.reason = self._classify_empty()
+        if self.report.reason is None:
+            self.report.reason = self._classify_empty()
         safe_log(
             f"[PDFExtractor] 0 章节: reason={self.report.reason} "
             f"{self.report.describe()}"
@@ -536,8 +552,10 @@ class PDFExtractor:
         Strategy:
         1. First try pdfplumber text extraction
         2. Measure the text layer (printable/CID/replacement/single-char lines);
-           if any garbled rule fires, clean CID tokens and try OCR for the TOC
-        3. Detect chapter headings from extracted text
+           if any garbled rule fires, clean CID tokens and re-measure
+        3. If the cleaned text is still readable, keep going with the normal
+           heading detection (partial CID / U+FFFD books keep their real titles);
+           otherwise give up structure and report garbled_text
         4. Structure content into Chapter objects
 
         结果同时写入 ``self.report``；0 章节时 report.reason 给出归因
@@ -578,42 +596,31 @@ class PDFExtractor:
             if rules:
                 report.garbled = True
                 report.garbled_rules = rules
-                safe_log(f"[PDFExtractor] 判定乱码: {'; '.join(rules)}")
-                # Clean CID tokens from pdfplumber text (preserves readable portions)
+                safe_log(f"[PDFExtractor] 判定文本层异常: {'; '.join(rules)}")
+                # 规则命中只做两件事：清洗文本、记录清洗后的指标。
+                # 是否继续标题检测取决于「清洗后还读不读得懂」，不无条件放弃结构：
+                # 少量未知字形（部分 CID / 少量 U+FFFD）的书正文与标题仍然可靠，
+                # 直接页切分会把真实章节标题全部丢掉。
                 cleaned_pages = []
                 for page_num, text in pages_text:
                     cleaned = self._clean_cid_text(text)
                     if cleaned.strip():
                         cleaned_pages.append((page_num, cleaned))
 
-                # Try OCR on first few pages to get TOC titles
-                ocr_toc_titles = []
-                if self._ocr_available:
-                    ocr_pages = self._extract_with_ocr_sample(max_pages=15)
-                    if ocr_pages:
-                        report.ocr_sampled = True
-                        ocr_toc_titles = self._extract_toc_titles(ocr_pages)
-                        safe_log(f"[PDFExtractor] OCR found {len(ocr_toc_titles)} TOC entries")
-
-                # Use cleaned text for content, OCR titles for chapter detection
-                pages_text = cleaned_pages
                 report.cleaned_quality = measure_text_quality(
-                    '\n'.join(t for _, t in pages_text)
+                    '\n'.join(t for _, t in cleaned_pages)
                 )
                 safe_log(f"[PDFExtractor] 清洗后指标: {report.cleaned_quality.describe()}")
 
-                # Try chapter detection with OCR titles on cleaned text
-                if ocr_toc_titles:
-                    structured_content = self._structure_with_toc(pages_text, ocr_toc_titles)
-                    if len(structured_content) > 1:
-                        safe_log(f"[PDFExtractor] Used OCR TOC to create {len(structured_content)} chapters")
-                        return structured_content
+                if not self._cleaned_text_usable(report.cleaned_quality):
+                    # 清洗后仍不可读：此时切出来的「章节」只是垃圾分页，
+                    # 交给上层按 garbled_text 失败，而不是产出看起来正常的空壳技能。
+                    safe_log("[PDFExtractor] 清洗后不可读，放弃章节结构")
+                    report.reason = EXTRACT_REASON_GARBLED
+                    return self._finalize([])
 
-                # Fallback: split by page ranges
-                safe_log("[PDFExtractor] Using page-range splitting for garbled PDF")
-                structured_content = self._split_by_pages(pages_text)
-                safe_log(f"[PDFExtractor] Split into {len(structured_content)} sections")
-                return self._finalize(structured_content)
+                safe_log("[PDFExtractor] 清洗后仍可读，继续用清洗文本做标题检测")
+                pages_text = cleaned_pages
 
             # Step 3: Structure into chapters
             # Collect all TOC entries first to help chapter detection
