@@ -310,6 +310,88 @@ def test_commit_counts_usage_once(app_module, db_client, dev_login):
     assert row["total_tasks_used"] == 1
 
 
+@pytest.fixture
+def slow_release(app_module, monkeypatch):
+    """把归还写库放慢，把「终态已可见 / 归还未落库」的毫秒窗口放大到必然命中。
+
+    生产窗口只有一次 fsync + 条件更新的量级（CI 上偶发被轮询撞上）；用例里放慢
+    到 0.4s，只要归还排在终态发布之后，轮询到终态那一刻读到的余额必然是 9。
+    """
+    real_release = app_module._release_quota
+
+    def _slow(client, user_id):
+        time.sleep(0.4)
+        return real_release(client, user_id)
+
+    monkeypatch.setattr(app_module, "_release_quota", _slow)
+
+
+def _assert_settled_on_terminal(app_module, db_client, user, job_id, status):
+    """终态可见时配额必须已经结清：余额复原、未计次、预占出表且台账清空。"""
+    assert status["status"] == "failed", status
+    row = _user_row(db_client, user["id"])
+    assert row["remaining_tasks"] == 10, "终态已可见，但配额还没归还"
+    assert row["total_tasks_used"] == 0
+    assert job_id not in app_module._quota_reservations
+    assert _ledger(app_module) == {}
+
+
+def test_empty_skills_terminal_visible_only_after_refund(
+    client, app_module, dev_login, small_pdf, db_client, monkeypatch, slow_release
+):
+    """0 技能判失败：归还必须早于 failed 终态发布。
+
+    回归 CI run 50436095836 的偶发失败：任务已 failed、产物已清理，余额仍是 9。
+    """
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    class _EmptyPipeline:
+        def __init__(self, *args, **kwargs):
+            self.output_dir = None
+
+        def run(self):
+            return {"stages": {"extract": {"chapters": 1}}, "skills": []}
+
+    monkeypatch.setattr(app_module, "PDF2SkillsPipeline", _EmptyPipeline)
+
+    resp = _upload(client, headers, small_pdf, "race-empty.pdf")
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    job_id = body["job_id"]
+    assert body["remaining_tasks"] == 9
+
+    try:
+        status = _wait_terminal(client, job_id)
+        _assert_settled_on_terminal(app_module, db_client, user, job_id, status)
+    finally:
+        client.delete(f"/api/delete/{job_id}", headers=headers)
+
+
+def test_exception_failure_terminal_visible_only_after_refund(
+    client, app_module, dev_login, small_pdf, db_client, monkeypatch, slow_release
+):
+    """异常收尾同样先归还再发布 failed：任何失败入口都不能留下未结清的余额。"""
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    class _Exploding:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("pipeline exploded")
+
+    monkeypatch.setattr(app_module, "PDF2SkillsPipeline", _Exploding)
+
+    resp = _upload(client, headers, small_pdf, "race-error.pdf")
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    job_id = resp.get_json()["job_id"]
+
+    try:
+        status = _wait_terminal(client, job_id)
+        _assert_settled_on_terminal(app_module, db_client, user, job_id, status)
+    finally:
+        client.delete(f"/api/delete/{job_id}", headers=headers)
+
+
 def test_restart_refunds_leftover_reservations(app_module, db_client, dev_login):
     """重启（内存表丢失）后必须能从台账把在途预占归还，否则「扣了不还」。"""
     _token, user = dev_login()
@@ -410,6 +492,44 @@ def test_stop_refunds_reservation(client, app_module, dev_login, db_client):
         again = client.post(f"/api/stop/{job_id}", headers=headers)
         assert again.status_code == 400
         assert _user_row(db_client, user["id"])["remaining_tasks"] == 10
+    finally:
+        app_module.job_store.delete(job_id)
+
+
+def test_stop_settles_quota_before_waiting_for_worker(
+    client, app_module, dev_login, db_client, monkeypatch
+):
+    """停止：归还必须早于 wait_for_exit。
+
+    `request_stop` 一成功终态就冻结、`/api/status` 立刻可见 stopped；结算若排在
+    等线程退出之后，用户在整个等待窗口里看到的都是「已停炉、余额还是 9」。
+    这里直接卡在等待入口检查，不依赖 sleep 撞窗口。
+    """
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+    job_id = f"quota-stop-order-{uuid.uuid4()}"
+
+    assert app_module._reserve_quota(job_id, user)[0] is True
+    assert app_module.job_store.create(
+        job_id,
+        {"status": "processing", "filename": "stop-order.pdf", "user_id": user["id"]},
+    )
+
+    observed = {}
+    real_wait = app_module.job_store.wait_for_exit
+
+    def spy(target_job_id, timeout):
+        observed["remaining"] = _user_row(db_client, user["id"])["remaining_tasks"]
+        observed["reserved"] = target_job_id in app_module._quota_reservations
+        return real_wait(target_job_id, timeout)
+
+    monkeypatch.setattr(app_module.job_store, "wait_for_exit", spy)
+
+    try:
+        resp = client.post(f"/api/stop/{job_id}", headers=headers)
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert observed["remaining"] == 10, "stopped 已可见时余额必须已经归还"
+        assert observed["reserved"] is False
     finally:
         app_module.job_store.delete(job_id)
 

@@ -1087,12 +1087,19 @@ def _empty_skills_failure(results):
 
 
 def _fail_job_on_empty_skills(job_id, results, output_dir):
-    """0 技能：置 failed 并归还预占，不打包、不上传、不写 user_skills。
+    """0 技能：归还预占后置 failed，不打包、不上传、不写 user_skills。
+
+    归还必须早于终态发布：`/api/status` 一旦可见 failed，余额就得已经回到用户
+    账上，否则「任务已失败、配额还没还」的毫秒级窗口会被立刻读到（CI 偶发
+    remaining_tasks=9）。先归还再发布没有反向风险——归还幂等，停止/删除抢先
+    时它们归还的是同一笔预占，pop 只会成功一次。
 
     停止/删除已抢先时终态已冻结，set_status 返回 False：状态与配额都已由那条
     路径处理，这里直接退出，不新造一套互斥逻辑。
     """
     reason, message = _empty_skills_failure(results)
+    _refund_quota(job_id)
+
     if not job_store.set_status(
         job_id,
         'failed',
@@ -1102,8 +1109,6 @@ def _fail_job_on_empty_skills(job_id, results, output_dir):
     ):
         safe_log(f"[Process] Job {job_id}: empty result but job already terminal, skip")
         return False
-
-    _refund_quota(job_id)
 
     # 此时还没 save_results / 打包 / 上传，目录里最多是空壳，直接清掉，
     # 避免残留目录被 /api/status 的孤儿恢复路径当成可恢复任务。
@@ -1351,14 +1356,15 @@ def process_pdf(job_id, pdf_path, language, user_id):
         import shutil
         # 完整 traceback 只进服务端日志，对外仅保留通用错误摘要
         error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
+        # 失败不计费：归还上传时预占的配额。归还必须早于终态发布，理由同
+        # `_fail_job_on_empty_skills`：failed 一旦可见，余额就该已经还回去了。
+        _refund_quota(job_id)
         job_store.set_status(
             job_id,
             'failed',
             error=PUBLIC_ERROR_MESSAGE,
             current_step='处理出错',
         )
-        # 失败不计费：归还上传时预占的配额
-        _refund_quota(job_id)
         safe_log(f"Error in process_pdf: {error_detail}")
 
         # Clean up partial output files to save disk space
@@ -1720,11 +1726,14 @@ def stop_job(job_id):
         safe_log(f"[Stop] Job {job_id} cannot be stopped (status: {status})")
         return jsonify({'error': 'Job cannot be stopped (status: {})'.format(status)}), 400
 
+    # 停止不计费：归还上传时预占的配额（幂等，工作线程的收尾补偿不会重复归还）。
+    # 结算必须早于 wait_for_exit：request_stop 成功即终态冻结，工作线程此后再也
+    # 无法计次，此刻归还就是安全的；排在等待之后就留下「stopped 已可见、余额还
+    # 没还」的窗口（最长 JOB_CANCEL_TIMEOUT）。
+    _refund_quota(job_id)
+
     # 通知工作线程并等待其退出；超时也不阻塞接口返回
     job_store.wait_for_exit(job_id, JOB_CANCEL_TIMEOUT)
-
-    # 停止不计费：归还上传时预占的配额（幂等，工作线程的收尾补偿不会重复归还）
-    _refund_quota(job_id)
 
     # 停炉落库：刷新/重启后 /api/user/skills 仍能看到这条任务（此前直接消失）。
     # 等线程退出后再写，避免与收尾阶段的 rollback_persistence 删行互相踩。
