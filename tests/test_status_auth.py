@@ -24,7 +24,9 @@ import pytest
 S2B_REASON = "S2-B 待修：/api/status 当前未鉴权"
 
 # /api/status 未带 token / token 无效 / 他人任务，三条都等 S2-B 修完再摘 xfail
-xfail_status_auth = pytest.mark.xfail(strict=True, reason=S2B_REASON)
+xfail_status_auth = pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason=S2B_REASON
+)
 
 
 def _headers(token):
