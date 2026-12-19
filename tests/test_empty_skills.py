@@ -1,8 +1,8 @@
 """0 技能必须判失败（fix/fail-on-empty-skills）。
 
 结论级覆盖：
-- 无文本层 PDF：任务 failed + reason=no_text_layer，不产 zip / metadata，不写
-  user_skills，不上传对象存储，预占配额归还；
+- 无文本层 PDF：任务 failed + reason=no_text_layer，不产 zip / metadata，落一行
+  user_skills（status=failed，带 failure_reason），不上传对象存储，预占配额归还；
 - 有文本但生成阶段为 0：同上，reason=no_skills；
 - 正常 PDF：仍 completed，zip 与 user_skills 行为不变。
 """
@@ -70,6 +70,17 @@ def _skill_rows(db_client, job_id):
     return db_client.table("user_skills").select("*").eq("job_id", job_id).execute().data
 
 
+def _wait_skill_row(db_client, job_id, timeout=10):
+    """终态发布与落库之间有毫秒级窗口，轮询到行出现（或超时返回空）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rows = _skill_rows(db_client, job_id)
+        if rows:
+            return rows
+        time.sleep(0.02)
+    return []
+
+
 @pytest.fixture
 def upload_spy(app_module, monkeypatch):
     """记录 upload_job_outputs 是否被调用（0 技能时不应触发任何对象存储上传）。"""
@@ -107,11 +118,16 @@ def test_no_text_pdf_fails_without_artifacts(
         ]
         assert "download_url" not in status
 
-        # 不打包、不落库、不上传对象存储
+        # 不打包、不上传对象存储；但必须落一行 failed（阶段 3 P0），列表可见
         output_dir = app_module.OUTPUT_FOLDER / job_id
         assert not (output_dir / "skills_output.zip").exists()
         assert not (output_dir / "metadata.json").exists()
-        assert _skill_rows(db_client, job_id) == []
+        rows = _wait_skill_row(db_client, job_id)
+        assert len(rows) == 1, "失败任务必须落一行 user_skills"
+        assert rows[0]["status"] == "failed"
+        assert rows[0]["skills_data"]["failure_reason"] == (
+            app_module.EMPTY_SKILLS_REASON_NO_TEXT
+        )
         assert upload_spy == []
 
         # 下载入口拒绝已失败任务
@@ -173,7 +189,12 @@ def test_text_pdf_with_zero_skills_fails(
         ]
 
         assert not (app_module.OUTPUT_FOLDER / job_id / "skills_output.zip").exists()
-        assert _skill_rows(db_client, job_id) == []
+        rows = _wait_skill_row(db_client, job_id)
+        assert len(rows) == 1, "失败任务必须落一行 user_skills"
+        assert rows[0]["status"] == "failed"
+        assert rows[0]["skills_data"]["failure_reason"] == (
+            app_module.EMPTY_SKILLS_REASON_NO_SKILLS
+        )
         assert upload_spy == []
 
         row = _user_row(db_client, user["id"])
