@@ -613,7 +613,23 @@ Authorization: Bearer <token>
 >
 > 本地存储模式下 `download_url` 是站内路径 `/api/local-download/<path>`，请求时**必须**带上同一 `Authorization` 头；S3 预签名 URL 则不要带。
 >
-> **解析顺序固定**（服务端按下述顺序逐层回退，每层命中都记日志 `[Download] hit=db|s3|local|none`）：状态门（未完成返回 400）→ DB 记录 `zip_storage_key` → 推导 key `skills/{user_id}/{job_id}/output.zip` → 本地热文件 → 404。对象存在性探测不可用（S3 后端无法 head/确认）时，先尝试热文件，最后才返回未经验证的签名地址（该情形记 `hit=db verified=0`）。DB 记录里的 `user_id` 或 `zip_storage_key` 的 user 前缀与本次鉴权归属不一致时，该 key 会被丢弃并改用调用者自己的前缀推导（管理员除外，按 DB 记录原样取，用于运维导出），日志记 `[Download] owner_mismatch`，其中的用户标识与存储 key 均已脱敏。
+> **解析顺序固定**（服务端按下述顺序执行，每层命中都记日志 `[Download] hit=db|s3|local|none`）：
+>
+> 1. **DB 查询**：按 `job_id` 读 `user_skills` 的 `status`、`zip_storage_key`、`pdf_name`、`user_id`。DB 行存在时 `status` 是终态权威；同一 `job_id` 出现多行时 `stopped` 优先。
+> 2. **状态门**：只有 `completed` 才允许继续访问存储，口径见下表。
+> 3. **DB 记录 `zip_storage_key`** → **推导 key `skills/{user_id}/{job_id}/output.zip`** → **本地热文件** → 404。对象存在性探测不可用（S3 后端无法 head/确认）时，先尝试热文件，最后才返回未经验证的签名地址（该情形记 `hit=db verified=0`）。DB 记录里的 `user_id` 或 `zip_storage_key` 的 user 前缀与本次鉴权归属不一致时，该 key 会被丢弃并改用调用者自己的前缀推导（管理员除外，按 DB 记录原样取，用于运维导出），日志记 `[Download] owner_mismatch`，其中的用户标识与存储 key 均已脱敏。
+>
+> 状态门口径：
+>
+> | 终态来源 | 结果 |
+> |----------|------|
+> | DB 行 `status=completed` | 放行，进入第 3 步 |
+> | DB 行或内存记录任一侧为 `stopped` | `410 {"error":"Job was stopped"}`，不访问任何存储 |
+> | DB 行 `status` 非 `completed`（如 `processing`） | `400 {"error":"Processing not completed"}`，内存里的 `completed` 不足以放行 |
+> | DB 无该 `job_id` 的记录 | 退回内存记录的状态：仅 `completed` 放行，其余按未完成 400 |
+> | DB 查询异常 | `503 {"error":"Storage state unavailable"}`，不降级到内存状态或热文件 |
+>
+> **503 的适用边界**：DB 查询发生在鉴权之后，503 只覆盖**已通过鉴权**的请求（内存记录自带归属，或当前用户是管理员）。数据库不可用时，归属只能靠 DB 解析的请求会更早被拦下：任务有可观测痕迹时 403、无痕迹时 404，都到不了 503。因此「DB 不可用一律 503」不成立。
 
 **响应 — 本地文件模式**
 
@@ -629,9 +645,11 @@ Content-Disposition: attachment; filename="test_skills.zip"
 | HTTP 状态码 | 场景 |
 |-------------|------|
 | 401 | 缺少 token / token 无效 |
-| 403 | 任务存在但不属于当前用户，且当前用户不是管理员 |
+| 403 | 任务存在但不属于当前用户（或归属无法解析），且当前用户不是管理员 |
 | 404 | 任务不存在（无 DB 记录且无任何产物）/ 输出文件不存在 |
-| 400 | 任务未完成 |
+| 400 | 状态门未通过：DB 行或内存记录非 `completed`（如 `processing`、`failed`），`stopped` 见 410 |
+| 410 | 任务已停止（DB 行或内存记录任一侧为 `stopped`），终态不再提供下载 |
+| 503 | 已通过鉴权的请求遇到 DB 查询异常，无法判定终态；不降级放行 |
 
 ---
 

@@ -2101,8 +2101,8 @@ def _authorize_local_path(filename):
     return None
 
 # ============================================================================
-# 下载链（阶段 4 切片 2，见 docs/storage-consistency.md §3）
-# 解析顺序固定：状态门 → DB 记录 → 推导 key → 热文件 → 404
+# 下载链（阶段 4 切片 2/4，见 docs/storage-consistency.md §3）
+# 解析顺序固定：DB 查询 → 状态门 → DB key → 推导 key → 热文件 → 404
 # 每次命中记一条 `[Download] hit=db|s3|local|none`，用于定位「404 缺哪一层」
 # hit=db 额外带 verified=0：表示仅凭记录签发，对象存在性未经验证
 # 状态门以 user_skills.status 为权威（阶段 4 切片 4）：只有 completed 才允许
@@ -2158,7 +2158,7 @@ def _try_storage_download(key):
 
 @app.route('/download/<job_id>')
 def download_result(job_id):
-    """下载产物：状态门 → DB 记录 → 推导 key → 热文件 → 404（顺序固定，异常不冒泡）。
+    """下载产物：DB 查询 → 状态门 → DB key → 推导 key → 热文件 → 404（顺序固定，异常不冒泡）。
 
     状态门以 user_skills.status 为权威：只有 completed 才访问存储；
     stopped 返回 410；DB 不可用返回 503，不降级到内存状态或热文件。
