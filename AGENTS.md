@@ -5,7 +5,7 @@ PDF 转 Skills 的 Web 应用，支持文件上传、AI 处理生成知识技能
 
 ## 技术栈
 - **后端**: Python 3.12 + Flask
-- **PDF 解析**: pdfplumber, PyPDF2, PyMuPDF (OCR fallback)
+- **PDF 解析**: pdfplumber, PyPDF2
 - **LLM 集成**: coze-coding-dev-sdk
 - **短信服务**: 阿里云 SMS (alibabacloud_dysmsapi20170525)
 - **数据库**: Supabase (Auth + Database)
@@ -51,7 +51,7 @@ DEV_MODE=false python3 app.py
 | `/download/<job_id>` | GET | 下载生成的 Skills ZIP |
 
 ## 关键逻辑
-- **PDF 提取**: 先用 pdfplumber 提取文本，检测到 CID 编码乱码时自动切换 OCR 采样 + 页面分割策略
+- **PDF 提取**: 先用 pdfplumber 提取文本并度量文本层质量，命中乱码规则（CID / U+FFFD / 可打印占比 / 单字符行）先清洗乱码 token 再重新度量；清洗后仍可读则继续标题检测，不可读才归因 `garbled_text` 返回 0 章节，不再自动切页、不再启用 OCR 采样
 - **Skill 生成**: 章节检测 → 语义密度分析 → LLM 生成结构化 Skill
 - **认证流程**: 开发模式用固定验证码，生产模式用阿里云短信
 - **验证码频控**: `/api/auth/send-code` 在发短信前经 `src/rate_limit.py` 单进程内存限流器校验（同号 60 秒冷却 + 单号/单 IP 小时上限，阈值由 `SEND_CODE_*` 环境变量配置），超限返回 429 与 `Retry-After`；计数进程重启即清零
@@ -71,5 +71,5 @@ DEV_MODE=false python3 app.py
 
 ## 常见问题
 - **BrokenPipeError**: 已通过 `safe_log()` 修复，不要在后台进程中使用 `print()`
-- **PDF 中文乱码**: 自动检测 CID 编码，切换到 OCR 采样模式
+- **PDF 中文乱码**: 自动检测 CID 编码，命中后先清洗乱码 token 再重新度量，清洗后可读继续标题检测、不可读才按 `garbled_text` 失败，OCR 采样不再参与
 - **阿里云短信流控**: 新账号默认每小时 5 条，可在控制台申请提升
