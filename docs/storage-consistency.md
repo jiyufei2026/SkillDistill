@@ -72,7 +72,7 @@
 
 ### 2.1 接口
 
-新增 `src/storage/port.py`（本阶段只设计，不实现）：
+`src/storage/port.py`（**已实现**，随阶段 4 切片 3 落地；下面接口与代码一致，包括 `DeleteReport.absent` 计数）：
 
 ```python
 class StoragePort(Protocol):
@@ -135,7 +135,7 @@ uploads/{user_id}/{job_id}/{filename}
 ### 2.4 本阶段不引入的
 
 - 不做 S3 key 布局迁移（历史对象保持可读）。
-- 不新增 `user_skills.storage_state` 列：Supabase 需要迁移脚本，`local_db.py:67` 的 `create_all` 不会给已存在的表加列，会破坏“一轮完成”的前提。改为日志 + 失败清单（§5.4），列留到后续阶段。
+- **不新增 `user_skills.storage_state` 列（该列未实现，属未来设计）**。当前口径是**下载时运行时推断**：`/download` 按 §3.1 的固定顺序逐层探测（DB `zip_storage_key` → 推导 key → 热文件），命中哪一层只写日志、不入库；`storage_state=local_only` 这类持久化标记现在既没有列也没有读写代码，不要在接口文档或运维口径里当成已有契约。将来实现需要 schema 迁移：Supabase 侧要 migration 脚本，`local_db.py:67` 的 `create_all` 不会给已存在的表加列，只改建表语句对存量库无效，会破坏“一轮完成”的前提。失败可观测性暂由日志 + 失败清单承担（§5.3）。
 - 不做双写（S3 + 本地同时写）：当前 `USE_LOCAL_STORAGE` 是二选一，双写会放大一致性问题。
 
 ---
@@ -268,9 +268,17 @@ uploads/{user_id}/{job_id}/{filename}
 
 1. 日志：`[Storage][delete] backend=local op=prefix prefix=<p> job=<id> failed=<err>`；汇总 `[Storage][delete] job=<id> deleted=<n> failed=<m>`。
 2. 失败清单：`LOCAL_DATA_DIR/storage_gc_failures.jsonl` 追加一行 `{"ts","backend","op","target","job_id","error"}`（本地模式）。写失败退化为纯日志，不影响接口返回。
-3. 接口语义不变：删除仍返回 200（只要任务记录已移除），失败清单供**人工排查**；`test_delete_removes_store_when_s3_cleanup_raises` 的约定保持。
+3. 失败不谎报“清理完成”：对象删不净时**保留 `user_skills` 行并置 `stopped`**（`skills_count`/`skills_data` 清零，存储 key 故意保留，供按 key 重试），对外表现因此是：
+   - `/download/<job_id>` 返回 **410**——状态门先于任何存储访问，`stopped` 不会再签发下载地址；
+   - `/api/user/skills` **仍能列出**该行（`status=stopped`），用户不会以为任务凭空消失；
+   - 删除接口在「对象没删净、行已落终态」时返回 200，但 `message` 改为「Job deleted, but some storage objects could not be removed」并带 `objects_remaining`，不再复用「Job deleted successfully」；**行改终态本身失败时返回 500**（内存与热文件已清、行却仍可下载，不能算成功）。
+   - 失败清单只供**人工排查**；`test_delete_removes_store_when_s3_cleanup_raises` 的「store 记录必移除」约定保持。
 
-**失败对象的重试目前是人工动作**：删除失败时故意保留 `user_skills` 行，而离线 GC 的候选是「`job_id` 既不在 `user_skills` 也不在 `job_store`」，这类 job 永远进不了候选，`scripts/storage_gc.py` 也不读取失败清单。清单只用于定位问题，自动重试留到后续阶段。
+> 口径来源：#36（`8579f77`）已把「保留行 + 置 stopped」合入主干，本节描述的就是主干现状。
+
+**已知残余（待后续 PR）**：行改终态这一步本身失败时接口返回 500，但 `user_skills` 行仍停在 `completed`、存储 key 也在，`/download` 仍可能返回 200 并签发地址；进程内删除墓碑（`job_store.mark_deleted`）只挡 `/api/status` 的孤儿恢复，挡不住下载门。彻底封闭需要墓碑持久化或「删除中」中间态，属后续 PR，本阶段不做。
+
+**失败对象的重试目前是人工动作**：删除失败时故意把 `user_skills` 行保留为 `stopped` 终态（行在、对象也在，`/api/user/skills` 一直可见，重试即用户再删一次），而离线 GC 的候选是「`job_id` 既不在 `user_skills` 也不在 `job_store`」，这类 job 永远进不了候选，`scripts/storage_gc.py` 也不读取失败清单。清单只用于定位问题，自动重试留到后续阶段。
 
 ### 5.4 离线 GC（切片 3）
 
@@ -449,6 +457,6 @@ uploads/{user_id}/{job_id}/{filename}
 - `app.py` 拆分与路由分层：阶段 8。
 - 前端 `download_url` 处理、鉴权头注入：阶段 7。
 - S3 ↔ 本地迁移工具、key 布局升级、历史对象搬迁。
-- `user_skills.storage_state` 列与 Supabase 迁移。
+- `user_skills.storage_state` 列与 Supabase 迁移（未实现，属未来设计；当前口径是运行时推断，见 §2.4）。
 - EPUB 解析、LLM 解析质量、`/api/featured-skills` 的 `select` 字段修复（S12 虽在存储域，但属“读修复”范畴，建议单独一个 `fix:` 小 PR，避免与结构改造混在一起）。
 - 全量 S3 GC（需先确认 SDK list/head 能力）。

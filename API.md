@@ -558,14 +558,31 @@ Authorization: Bearer <token>
 **删除语义（重要）**
 
 - 返回 200 且 `message=Job deleted successfully` 只代表**内存任务记录已移除**，
-  不代表对象存储与 `user_skills` 行一定清干净。对象删除失败时仍返回 200，但
-  `user_skills` 行会保留（`/api/user/skills` 里仍能看到该任务），供人工排查；
-  自动重试目前不存在。
+  不代表对象存储与 `user_skills` 行一定清干净。自动重试目前不存在。
+- **对象删除失败**时仍返回 200，但响应体改为：
+
+  ```json
+  {
+    "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+    "message": "Job deleted, but some storage objects could not be removed",
+    "objects_remaining": 2
+  }
+  ```
+
+  不再复用 `Job deleted successfully`。同时 `user_skills` 行**保留并置
+  `status=stopped`**（`skills_count` / `skills_data` 清零，存储 key 故意保留，
+  供按 key 重试）：
+  - `/api/user/skills` 仍能列出该任务（`status=stopped`），不会凭空消失；
+  - `GET /download/<job_id>` 对该任务返回 **410 `Job was stopped`**，状态门先于
+    任何存储访问，不会再签发下载地址。
 - 对象删除失败会追加到 `LOCAL_DATA_DIR/storage_gc_failures.jsonl`（默认在
   `data/` 下），每行一个 JSON：`{"ts","backend","op","target","job_id","error"}`，
   其中 `target`/`error` 里的 user 段已脱敏。
 - S3 后端在没有 list 能力时，「按前缀删除」只覆盖布局里的固定文件名
   （`output.zip` / `metadata.json` / `index.md`），无法清理其它未知对象。
+- **已知残余**：行改终态（更新 `status=stopped`）本身失败时接口返回 500，见下表；
+  此时 `user_skills` 行仍是 `completed`、存储 key 也在，`/download` 仍可能返回 200。
+  进程内删除墓碑只挡 `/api/status` 的孤儿恢复，挡不住下载门，彻底封闭待后续 PR。
 
 **错误响应**
 
@@ -573,6 +590,7 @@ Authorization: Bearer <token>
 |-------------|------|
 | 401 | 未登录或 token 无效 |
 | 404 | 任务不存在且无残留文件；或任务不属于当前用户且当前用户不是管理员（两种情况响应一致，不泄露任务是否存在） |
+| 500 | 对象删除失败且 `user_skills` 行未能改成 `stopped` 终态：内存记录与本地文件已清，但任务仍可能被下载，删除不能算成功（响应带 `objects_remaining`） |
 
 ---
 
