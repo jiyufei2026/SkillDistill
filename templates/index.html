@@ -4259,6 +4259,9 @@
         // My books data (loaded from backend API)
         let myBooks = [];
 
+        // 首屏数据加载的 Promise：切到「藏金」前先等它，避免读到还没填好的空 myBooks
+        let dataReadyPromise = null;
+
         // Create gold particles
         function createGoldParticles() {
             const container = document.querySelector('.hero-section');
@@ -4403,7 +4406,8 @@
         }
 
         // Global array to store all status check intervals
-        const statusCheckIntervals = {};
+        // clearAllStatusChecks() 会整体重置为 {}，必须用可变声明的 let
+        let statusCheckIntervals = {};
 
         // Save data to localStorage
         function saveData() {
@@ -4893,7 +4897,7 @@
         }
 
         // Page switching
-        function switchPage(page) {
+        async function switchPage(page) {
             document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
             document.getElementById(page + 'Page').classList.add('active');
 
@@ -4909,6 +4913,10 @@
 
             // Check processing books when switching to my skills page
             if (page === 'myskills') {
+                // 首屏数据可能还在路上，先等 loadData 落地，避免按空列表判定「没有处理中任务」
+                if (dataReadyPromise) {
+                    await dataReadyPromise;
+                }
                 checkProcessingBooks();
                 // Load user skills from database if authenticated
                 if (authToken && typeof loadUserSkills === 'function') {
@@ -5766,6 +5774,11 @@
             statusCheckIntervals[jobId] = intervalId;
         }
 
+        // 轮询入口：首屏恢复「处理中」任务时由此启动，复用卡片进度模式的轮询
+        function startStatusPolling(jobId) {
+            checkStatusForBook(jobId);
+        }
+
         // Check status for a specific book (without modal, for page refresh)
         function checkStatusForBook(jobId) {
             console.log(`🔔 checkStatusForBook called for jobId: ${jobId}`);
@@ -6418,7 +6431,8 @@
         document.addEventListener('DOMContentLoaded', function() {
             console.log('[Init] DOMContentLoaded fired');
             createGoldParticles();
-            loadData();
+            // 记下首屏数据加载的 Promise：switchPage 切「藏金」前会等它，保证数据先落地
+            dataReadyPromise = loadData().catch(err => console.error('[Init] loadData failed:', err));
             setupDragAndDrop();
             loadFeaturedSkills();
 
@@ -6726,96 +6740,6 @@
             }
         }
 
-        // Modify uploadFile to include authentication
-        async function uploadFile(file) {
-            // Check if user is logged in
-            if (!authToken || !currentUser) {
-                showAlert('请先登录', 'error');
-                openAuthModal();
-                return;
-            }
-
-            // Check if user has remaining tasks (admin: -1 = unlimited)
-            if (currentUser.remaining_tasks !== -1 && currentUser.remaining_tasks <= 0) {
-                showAlert('您的免费任务已用完，请联系客服', 'error');
-                return;
-            }
-
-            const xhr = new XMLHttpRequest();
-            const formData = new FormData();
-            formData.append('file', file);
-            formData.append('language', currentLanguage === 'zh' ? 'zh' : 'en');
-
-            // Upload progress
-            xhr.upload.onprogress = (event) => {
-                if (event.lengthComputable) {
-                    const progress = Math.round((event.loaded / event.total) * 100);
-                    showUploadProgress(progress);
-                }
-            };
-
-            xhr.onload = function() {
-                try {
-                    let response;
-                    try {
-                        response = JSON.parse(xhr.responseText);
-                    } catch (e) {
-                        console.error('[Upload] Failed to parse response:', xhr.responseText);
-                        response = { error: '服务器响应格式错误' };
-                    }
-
-                    hideUploadProgress();
-                    
-                    if (xhr.status === 200) {
-                        if (response.error) {
-                            console.error('[Upload] Server returned error:', response.error);
-                            showAlert(response.error, 'error');
-                        } else {
-                            console.log('[Upload] Upload successful:', response);
-                            // Update remaining tasks
-                            if (response.remaining_tasks !== undefined) {
-                                currentUser.remaining_tasks = response.remaining_tasks;
-                                localStorage.setItem('currentUser', JSON.stringify(currentUser));
-                                updateHeaderForUser(currentUser);
-                            }
-
-                            // Start status polling
-                            startStatusPolling(response.job_id, file.name);
-                        }
-                    } else {
-                        console.error('[Upload] Upload failed with status:', xhr.status, response);
-                        showAlert(response.error || `上传失败 (状态码: ${xhr.status})`, 'error');
-                    }
-                } catch (error) {
-                    console.error('[Upload] Error handling response:', error);
-                    hideUploadProgress();
-                    showAlert('上传失败，请重试', 'error');
-                }
-            };
-
-            xhr.onerror = function() {
-                console.error('[Upload] Network error during upload');
-                hideUploadProgress();
-                showAlert('上传失败，请检查网络连接', 'error');
-            };
-
-            xhr.ontimeout = function() {
-                console.error('[Upload] Upload timeout');
-                hideUploadProgress();
-                showAlert('上传超时，请重试', 'error');
-            };
-
-            xhr.open('POST', '/api/upload');
-            xhr.timeout = 60000; // 60 seconds timeout
-            xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
-            try {
-                xhr.send(formData);
-            } catch (error) {
-                console.error('[Upload] Error sending request:', error);
-                hideUploadProgress();
-                showAlert('上传失败，请重试', 'error');
-            }
-        }
 
         // Modify loadUserSkills to load from database
         async function loadUserSkills() {
