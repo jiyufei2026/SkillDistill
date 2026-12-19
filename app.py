@@ -265,15 +265,32 @@ if JOB_CANCEL_TIMEOUT <= 0:
 PUBLIC_ERROR_MESSAGE = "Processing failed. Please try again or contact support."
 
 # 0 技能判失败：reason 供程序判断，说明文案面向用户，均不含堆栈/内部路径。
-# - no_content：一个章节都没切出来。可能是扫描版/无文本层，也可能是章节结构无法
-#   识别；现有结果只带章节数，无法可靠区分，文案同时覆盖两种情况，不猜单一原因。
+# - no_text_layer：文本层几乎为空（扫描版最常见的形态）。
+# - garbled_text：有文本层但乱码指标超阈值，清洗后没有可读内容。
+# - unstructured_text：有足量文本，但章节结构不可识别。
 # - no_skills：切出了章节但生成阶段没有产出技能。
+# - no_content：兜底。老结果或解析异常时 extract 阶段给不出归因，只按章节数分类。
 EMPTY_SKILLS_REASON_NO_CONTENT = "no_content"
+EMPTY_SKILLS_REASON_NO_TEXT = "no_text_layer"
+EMPTY_SKILLS_REASON_GARBLED = "garbled_text"
+EMPTY_SKILLS_REASON_UNSTRUCTURED = "unstructured_text"
 EMPTY_SKILLS_REASON_NO_SKILLS = "no_skills"
 EMPTY_SKILLS_MESSAGES = {
     EMPTY_SKILLS_REASON_NO_CONTENT: (
         "未能从文档中提取到可用的文本或章节（可能是扫描版、无文本层，"
         "或章节结构无法识别），未生成任何技能。"
+    ),
+    EMPTY_SKILLS_REASON_NO_TEXT: (
+        "文档几乎没有可提取的文本（疑似扫描版或没有文本层），未生成任何技能。"
+        "请上传带文字层的 PDF，或先对扫描件做 OCR。"
+    ),
+    EMPTY_SKILLS_REASON_GARBLED: (
+        "文档的文本层编码异常（字体缺少 Unicode 映射），提取到的内容以乱码为主，"
+        "未生成任何技能。建议换一份带完整文字层的 PDF，或先做 OCR。"
+    ),
+    EMPTY_SKILLS_REASON_UNSTRUCTURED: (
+        "文档可以提取到文本，但未能识别出章节结构（例如文本层只剩目录或零散标题），"
+        "未生成任何技能。"
     ),
     EMPTY_SKILLS_REASON_NO_SKILLS: (
         "文档可以提取到文本，但生成阶段没有产出任何技能，请确认文档内容后重试。"
@@ -1054,17 +1071,19 @@ def extract_text_from_pdf(pdf_path):
 def _empty_skills_failure(results):
     """0 技能失败的原因分类：返回 (reason, user_message)。
 
-    只看流水线结果、不重新解析文档：结果里只有 extract 阶段的章节数，
-    无法可靠区分「没有文本层」与「有文本但切不出有效章节」，因此这类合并成
-    一条稳妥文案，避免把原因猜错。
+    优先采用 extract 阶段给出的可解释归因（扫描件 / 乱码 / 章节结构不可识别）；
+    reason 不在白名单（老结果、解析异常）时，退回只按章节数分类的保守口径，
+    避免把未知原因猜错。
     """
-    stages = results.get('stages') or {}
-    chapters = (stages.get('extract') or {}).get('chapters') or 0
-    if chapters <= 0:
-        reason = EMPTY_SKILLS_REASON_NO_CONTENT
-    else:
-        reason = EMPTY_SKILLS_REASON_NO_SKILLS
-    return reason, EMPTY_SKILLS_MESSAGES[reason]
+    extract_stage = (results.get('stages') or {}).get('extract') or {}
+    reason = extract_stage.get('reason')
+    if reason in EMPTY_SKILLS_MESSAGES:
+        return reason, EMPTY_SKILLS_MESSAGES[reason]
+    chapters = extract_stage.get('chapters') or 0
+    fallback = (
+        EMPTY_SKILLS_REASON_NO_CONTENT if chapters <= 0 else EMPTY_SKILLS_REASON_NO_SKILLS
+    )
+    return fallback, EMPTY_SKILLS_MESSAGES[fallback]
 
 
 def _fail_job_on_empty_skills(job_id, results, output_dir):

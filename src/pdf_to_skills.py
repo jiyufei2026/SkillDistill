@@ -23,7 +23,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections import defaultdict
 
 import yaml
@@ -243,6 +243,167 @@ class Skill:
 # PDF Extractor
 # ============================================================================
 
+# ---- 文本层质量指标（审计 R15 / 阶段 6 后半）----
+# 旧实现只认 `(cid:n)` 一种形态，判据是「每 10 字符的 CID token 数 > 0.3」，
+# 与注释里写的 30% 占比并不是一回事（分母多除了 10，实际约等于 3%）。
+# 真实 PDF 的乱码至少有四种形态，单一正则覆盖不到：
+#   1. 子集字体缺 ToUnicode → pdfminer 输出 `(cid:NNNN)`；
+#   2. 字体/编码表损坏 → 替换字符 U+FFFD；
+#   3. 文本层是空壳或只剩控制字符 → 可打印字符比例低；
+#   4. 排版被拆碎、一字一行 → 单字符行占比高。
+# 因此改成 4 个可量化指标 + 显式阈值：命中哪条规则就把数值写进日志与结果，
+# 不再是只打「乱码」两个字。阈值都可用构造字符串直接命中，不依赖真实扫描件。
+CID_PATTERN = re.compile(r'\(cid:\d+\)')
+REPLACEMENT_CHAR = '\ufffd'
+
+# 乱码判定阈值：任意一条命中即视为「文本层不可信」
+GARBLED_CID_RATIO = 0.05              # (cid:n) token 占用的字符占比 ≥5%
+GARBLED_REPLACEMENT_RATIO = 0.02      # U+FFFD 占比 ≥2%
+GARBLED_PRINTABLE_RATIO = 0.85        # 可打印字符占比 <85%
+GARBLED_SINGLE_CHAR_LINE_RATIO = 0.5  # 单字符行占非空行 ≥50%
+# 行级指标需要足够样本，避免两三行碎片被误判
+GARBLED_LINE_SAMPLE_MIN = 5
+# 有效字符低于此数视为「几乎没有文本层」（扫描件最常见）
+MIN_TEXT_LAYER_CHARS = 20
+
+# extract 阶段 0 章节时的机器可读归因（app.py 的 reason 白名单只认这几个）
+EXTRACT_REASON_NO_TEXT = 'no_text_layer'
+EXTRACT_REASON_GARBLED = 'garbled_text'
+EXTRACT_REASON_UNSTRUCTURED = 'unstructured_text'
+
+
+@dataclass(frozen=True)
+class TextQuality:
+    """文本层质量指标；所有比例以「去空白后的字符数」为分母。"""
+
+    chars: int
+    printable_ratio: float
+    replacement_ratio: float
+    cid_ratio: float
+    single_char_line_ratio: float
+    lines: int
+
+    def describe(self) -> str:
+        """一行式指标串，日志与结果复用同一份口径。"""
+        return (
+            f"chars={self.chars} lines={self.lines} "
+            f"printable={self.printable_ratio:.2f} "
+            f"replacement={self.replacement_ratio:.2f} "
+            f"cid={self.cid_ratio:.2f} "
+            f"single_char_line={self.single_char_line_ratio:.2f}"
+        )
+
+    def as_dict(self) -> Dict:
+        return {
+            'chars': self.chars,
+            'lines': self.lines,
+            'printable_ratio': round(self.printable_ratio, 4),
+            'replacement_ratio': round(self.replacement_ratio, 4),
+            'cid_ratio': round(self.cid_ratio, 4),
+            'single_char_line_ratio': round(self.single_char_line_ratio, 4),
+        }
+
+
+def measure_text_quality(text: str) -> TextQuality:
+    """统计文本层质量指标（纯函数，测试可直接构造字符串命中阈值）。"""
+    raw = text or ''
+    meaningful = re.sub(r'\s+', '', raw)
+    chars = len(meaningful)
+    if chars == 0:
+        return TextQuality(0, 0.0, 0.0, 0.0, 0.0, 0)
+
+    cid_chars = sum(len(token) for token in CID_PATTERN.findall(raw))
+    replacement = meaningful.count(REPLACEMENT_CHAR)
+    printable = sum(
+        1 for ch in meaningful
+        if ch != REPLACEMENT_CHAR and ch.isprintable()
+    )
+    non_empty_lines = [line.strip() for line in raw.split('\n') if line.strip()]
+    single_char_lines = sum(1 for line in non_empty_lines if len(line) == 1)
+
+    return TextQuality(
+        chars=chars,
+        printable_ratio=printable / chars,
+        replacement_ratio=replacement / chars,
+        cid_ratio=min(1.0, cid_chars / chars),
+        single_char_line_ratio=(
+            single_char_lines / len(non_empty_lines) if non_empty_lines else 0.0
+        ),
+        lines=len(non_empty_lines),
+    )
+
+
+def detect_garbled_rules(quality: TextQuality) -> List[str]:
+    """返回命中的乱码规则（含阈值与实测值）；空列表表示文本层可信。"""
+    rules = []
+    if quality.chars == 0:
+        return rules
+    if quality.cid_ratio >= GARBLED_CID_RATIO:
+        rules.append(f"cid_ratio={quality.cid_ratio:.2f}>={GARBLED_CID_RATIO}")
+    if quality.replacement_ratio >= GARBLED_REPLACEMENT_RATIO:
+        rules.append(
+            f"replacement_ratio={quality.replacement_ratio:.2f}"
+            f">={GARBLED_REPLACEMENT_RATIO}"
+        )
+    if quality.printable_ratio < GARBLED_PRINTABLE_RATIO:
+        rules.append(
+            f"printable_ratio={quality.printable_ratio:.2f}<{GARBLED_PRINTABLE_RATIO}"
+        )
+    if (
+        quality.lines >= GARBLED_LINE_SAMPLE_MIN
+        and quality.single_char_line_ratio >= GARBLED_SINGLE_CHAR_LINE_RATIO
+    ):
+        rules.append(
+            f"single_char_line_ratio={quality.single_char_line_ratio:.2f}"
+            f">={GARBLED_SINGLE_CHAR_LINE_RATIO}"
+        )
+    return rules
+
+
+@dataclass
+class ExtractionReport:
+    """一次提取的诊断结果：指标 + 乱码判定 + 0 章节时的归因。"""
+
+    pages_total: int = 0
+    pages_with_text: int = 0
+    quality: TextQuality = field(default_factory=lambda: measure_text_quality(''))
+    cleaned_quality: Optional[TextQuality] = None
+    ocr_sampled: bool = False
+    garbled: bool = False
+    garbled_rules: List[str] = field(default_factory=list)
+    reason: Optional[str] = None
+    error: Optional[str] = None
+
+    def describe(self) -> str:
+        text = (
+            f"pages_with_text={self.pages_with_text}/{self.pages_total} "
+            f"{self.quality.describe()}"
+        )
+        if self.cleaned_quality is not None:
+            text += f" cleaned[{self.cleaned_quality.describe()}]"
+        return text
+
+    def as_dict(self) -> Dict:
+        """进 results['stages']['extract'] 的字段；reason 只在 0 章节时出现。"""
+        data = {
+            'pages_total': self.pages_total,
+            'pages_with_text': self.pages_with_text,
+            'quality': self.quality.as_dict(),
+            'garbled': self.garbled,
+        }
+        if self.cleaned_quality is not None:
+            data['cleaned_quality'] = self.cleaned_quality.as_dict()
+        if self.garbled_rules:
+            data['garbled_rules'] = list(self.garbled_rules)
+        if self.ocr_sampled:
+            data['ocr_sampled'] = True
+        if self.reason:
+            data['reason'] = self.reason
+        if self.error:
+            data['error'] = self.error
+        return data
+
+
 class PDFExtractor:
     """Extract text from PDF and structure into chapters.
 
@@ -250,14 +411,15 @@ class PDFExtractor:
     1. Text mode (default): Uses pdfplumber to extract text directly
     2. OCR mode (fallback): Uses PyMuPDF + Tesseract OCR when text extraction
        produces garbled output (e.g. CID-encoded fonts)
-    """
 
-    # CID encoding pattern indicating garbled text
-    CID_PATTERN = re.compile(r'\(cid:\d+\)')
+    提取结果同时写进 ``self.report``（ExtractionReport）：文本层指标、
+    命中的乱码规则、以及 0 章节时的机器可读归因（reason），供上层映射文案。
+    """
 
     def __init__(self, pdf_path: Path):
         self.pdf_path = Path(pdf_path)
         self._ocr_available = self._check_ocr_available()
+        self.report = ExtractionReport()
 
     def _check_ocr_available(self) -> bool:
         """Check if OCR dependencies are available."""
@@ -277,19 +439,33 @@ class PDFExtractor:
         safe_log("[PDFExtractor] OCR mode not available, text-only extraction")
         return False
 
-    def _is_text_garbled(self, text: str) -> bool:
-        """Check if extracted text has too many CID-encoded characters."""
-        if not text:
-            return False
-        cid_count = len(self.CID_PATTERN.findall(text))
-        total_chars = len(text)
-        if total_chars == 0:
-            return False
-        cid_ratio = cid_count / (total_chars / 10)  # CID tokens per 10 chars
-        is_garbled = cid_ratio > 0.3  # More than 30% CID density
-        if is_garbled:
-            safe_log(f"[PDFExtractor] Text appears garbled (CID ratio: {cid_ratio:.2f})")
-        return is_garbled
+    def _classify_empty(self) -> str:
+        """0 章节时的归因：区分「没文本层 / 文本层乱码 / 章节结构不可识别」。
+
+        顺序是刻意的：乱码优先于「无文本层」，因为乱码文档确实有文本层，
+        只是不可读，报「疑似扫描版」会把用户引到错误的处理方式（重扫 vs 换源）。
+        """
+        report = self.report
+        if report.garbled:
+            return EXTRACT_REASON_GARBLED
+        if report.quality.chars < MIN_TEXT_LAYER_CHARS:
+            return EXTRACT_REASON_NO_TEXT
+        return EXTRACT_REASON_UNSTRUCTURED
+
+    def _finalize(self, chapters: List[Chapter]) -> List[Chapter]:
+        """0 章节时写入 reason 并输出指标；有章节则保持 reason 为空。
+
+        解析过程本身抛异常时（report.error 已置位）不做归因：把「文件打不开」
+        说成「疑似扫描版」会误导用户，这类留给上层按通用失败处理。
+        """
+        if chapters or self.report.error:
+            return chapters
+        self.report.reason = self._classify_empty()
+        safe_log(
+            f"[PDFExtractor] 0 章节: reason={self.report.reason} "
+            f"{self.report.describe()}"
+        )
+        return chapters
 
     def _clean_cid_text(self, text: str) -> str:
         """
@@ -300,7 +476,7 @@ class PDFExtractor:
         tokens while preserving any readable text.
         """
         # Remove (cid:NNNN) tokens
-        cleaned = self.CID_PATTERN.sub('', text)
+        cleaned = CID_PATTERN.sub('', text)
         # Clean up multiple spaces
         cleaned = re.sub(r'  +', ' ', cleaned)
         # Clean up empty lines
@@ -359,9 +535,13 @@ class PDFExtractor:
 
         Strategy:
         1. First try pdfplumber text extraction
-        2. If text is garbled (CID-encoded), fall back to OCR
+        2. Measure the text layer (printable/CID/replacement/single-char lines);
+           if any garbled rule fires, clean CID tokens and try OCR for the TOC
         3. Detect chapter headings from extracted text
         4. Structure content into Chapter objects
+
+        结果同时写入 ``self.report``；0 章节时 report.reason 给出归因
+        （no_text_layer / garbled_text / unstructured_text），供上层映射文案。
 
         Returns:
             List of Chapter objects
@@ -369,54 +549,71 @@ class PDFExtractor:
         structured_content = []
         current_chapter = None
         consecutive_short_lines = 0
+        self.report = ExtractionReport()
 
         try:
             # Step 1: Try pdfplumber first
             pages_text = []
-            is_ocr = False
+            total_pages = 0
 
             with pdfplumber.open(self.pdf_path) as pdf:
+                total_pages = len(pdf.pages)
                 for page_num, page in enumerate(pdf.pages, 1):
                     text = page.extract_text()
                     if text:
                         pages_text.append((page_num, text))
 
-            # Step 2: Check if text is garbled
+            # Step 2: Measure the text layer before trusting it
             all_text = '\n'.join(t for _, t in pages_text)
-            is_garbled = self._is_text_garbled(all_text)
+            quality = measure_text_quality(all_text)
+            report = ExtractionReport(
+                pages_total=total_pages,
+                pages_with_text=len(pages_text),
+                quality=quality,
+            )
+            self.report = report
+            safe_log(f"[PDFExtractor] 文本层指标: {report.describe()}")
 
-            if is_garbled:
-                safe_log("[PDFExtractor] Text is garbled, using cleanup + page splitting strategy")
+            rules = detect_garbled_rules(quality)
+            if rules:
+                report.garbled = True
+                report.garbled_rules = rules
+                safe_log(f"[PDFExtractor] 判定乱码: {'; '.join(rules)}")
                 # Clean CID tokens from pdfplumber text (preserves readable portions)
                 cleaned_pages = []
                 for page_num, text in pages_text:
                     cleaned = self._clean_cid_text(text)
                     if cleaned.strip():
                         cleaned_pages.append((page_num, cleaned))
-                
+
                 # Try OCR on first few pages to get TOC titles
                 ocr_toc_titles = []
                 if self._ocr_available:
                     ocr_pages = self._extract_with_ocr_sample(max_pages=15)
                     if ocr_pages:
+                        report.ocr_sampled = True
                         ocr_toc_titles = self._extract_toc_titles(ocr_pages)
                         safe_log(f"[PDFExtractor] OCR found {len(ocr_toc_titles)} TOC entries")
-                
+
                 # Use cleaned text for content, OCR titles for chapter detection
                 pages_text = cleaned_pages
-                
+                report.cleaned_quality = measure_text_quality(
+                    '\n'.join(t for _, t in pages_text)
+                )
+                safe_log(f"[PDFExtractor] 清洗后指标: {report.cleaned_quality.describe()}")
+
                 # Try chapter detection with OCR titles on cleaned text
                 if ocr_toc_titles:
                     structured_content = self._structure_with_toc(pages_text, ocr_toc_titles)
                     if len(structured_content) > 1:
                         safe_log(f"[PDFExtractor] Used OCR TOC to create {len(structured_content)} chapters")
                         return structured_content
-                
+
                 # Fallback: split by page ranges
                 safe_log("[PDFExtractor] Using page-range splitting for garbled PDF")
                 structured_content = self._split_by_pages(pages_text)
                 safe_log(f"[PDFExtractor] Split into {len(structured_content)} sections")
-                return structured_content
+                return self._finalize(structured_content)
 
             # Step 3: Structure into chapters
             # Collect all TOC entries first to help chapter detection
@@ -494,9 +691,10 @@ class PDFExtractor:
             safe_log(f"[PDFExtractor] Error: {e}")
             import traceback
             traceback.print_exc()
+            self.report.error = str(e)
 
         safe_log(f"[PDFExtractor] Extracted {len(structured_content)} chapters")
-        return structured_content
+        return self._finalize(structured_content)
 
     def _extract_toc_titles(self, pages_text: List[Tuple[int, str]]) -> List[str]:
         """
@@ -1699,7 +1897,11 @@ class PDF2SkillsPipeline:
             return results
         extractor = PDFExtractor(self.pdf_path)
         chapters = extractor.extract()
-        results['stages']['extract'] = {'chapters': len(chapters)}
+        # 指标与归因（reason）进结果，供上层在 0 技能时给出可解释文案
+        results['stages']['extract'] = {
+            'chapters': len(chapters),
+            **extractor.report.as_dict(),
+        }
 
         # Stage 2: Analyze semantic density (optimized)
         safe_log("\n[Stage 2/4] Analyzing semantic density...")

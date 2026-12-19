@@ -1,7 +1,7 @@
 """0 技能必须判失败（fix/fail-on-empty-skills）。
 
 结论级覆盖：
-- 无文本层 PDF：任务 failed + reason=no_content，不产 zip / metadata，不写
+- 无文本层 PDF：任务 failed + reason=no_text_layer，不产 zip / metadata，不写
   user_skills，不上传对象存储，预占配额归还；
 - 有文本但生成阶段为 0：同上，reason=no_skills；
 - 正常 PDF：仍 completed，zip 与 user_skills 行为不变。
@@ -87,7 +87,7 @@ def upload_spy(app_module, monkeypatch):
 def test_no_text_pdf_fails_without_artifacts(
     client, app_module, dev_login, db_client, upload_spy
 ):
-    """无文本层 PDF：failed + no_content，且不留 zip/记录/扣费。"""
+    """无文本层 PDF：failed + no_text_layer，且不留 zip/记录/扣费。"""
     token, user = dev_login()
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -101,9 +101,9 @@ def test_no_text_pdf_fails_without_artifacts(
         status = _wait_terminal(client, job_id)
 
         assert status["status"] == "failed", status
-        assert status["reason"] == app_module.EMPTY_SKILLS_REASON_NO_CONTENT
+        assert status["reason"] == app_module.EMPTY_SKILLS_REASON_NO_TEXT
         assert status["error"] == app_module.EMPTY_SKILLS_MESSAGES[
-            app_module.EMPTY_SKILLS_REASON_NO_CONTENT
+            app_module.EMPTY_SKILLS_REASON_NO_TEXT
         ]
         assert "download_url" not in status
 
@@ -182,6 +182,28 @@ def test_text_pdf_with_zero_skills_fails(
         assert job_id not in app_module._quota_reservations
     finally:
         client.delete(f"/api/delete/{job_id}", headers=headers)
+
+
+def test_empty_skills_reason_mapping(app_module):
+    """extract 阶段的归因进白名单才透传；未知原因退回保守口径。"""
+    classify = app_module._empty_skills_failure
+
+    for reason in (
+        app_module.EMPTY_SKILLS_REASON_NO_TEXT,
+        app_module.EMPTY_SKILLS_REASON_GARBLED,
+        app_module.EMPTY_SKILLS_REASON_UNSTRUCTURED,
+    ):
+        got_reason, message = classify(
+            {"stages": {"extract": {"chapters": 0, "reason": reason}}}
+        )
+        assert got_reason == reason
+        assert message == app_module.EMPTY_SKILLS_MESSAGES[reason]
+
+    # 未知/缺失 reason：老结果或解析异常，按章节数兜底
+    got_reason, _ = classify({"stages": {"extract": {"chapters": 0, "reason": "bogus"}}})
+    assert got_reason == app_module.EMPTY_SKILLS_REASON_NO_CONTENT
+    got_reason, _ = classify({"stages": {"extract": {"chapters": 4}}})
+    assert got_reason == app_module.EMPTY_SKILLS_REASON_NO_SKILLS
 
 
 def test_normal_pdf_still_completes(client, dev_login, small_pdf, db_client):
