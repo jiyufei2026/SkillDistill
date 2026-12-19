@@ -1614,6 +1614,48 @@ def get_status(job_id):
 
     return jsonify(response)
 
+
+def _persist_stopped_skill(job_id, job):
+    """把 stopped 终态写进 user_skills，刷新/重启后仍可见。
+
+    此前 stopped 只存在于内存：进程一没，`/api/user/skills` 就再也列不出来，
+    用户会以为任务凭空消失。这里落一行 status='stopped'，与 completed 行同表。
+
+    - 只有能解析出安全 owner 时才落库；legacy（无 user_id）不猜归属；
+    - 不计次：停炉在调用方已归还预占，这里不碰任何配额字段；
+    - 失败不阻断停止接口（内存状态仍是权威），只记日志。
+    """
+    user_id = (job or {}).get('user_id')
+    if not _is_safe_key_segment(user_id):
+        safe_log(f"[Stop] skip persist stopped job={job_id} reason=unsafe_owner")
+        return False
+    pdf_name = (
+        (job or {}).get('original_filename')
+        or os.path.basename((job or {}).get('filename') or '')
+        or 'unknown.pdf'
+    )
+    try:
+        client = get_supabase_client(use_service_role=True)
+        existing = client.table('user_skills').select('job_id').eq('job_id', job_id).execute()
+        if existing.data:
+            # 极端竞态下工作线程可能已写入行：把状态改回 stopped，保留其它字段
+            client.table('user_skills').update({'status': 'stopped'}).eq('job_id', job_id).execute()
+        else:
+            client.table('user_skills').insert({
+                'user_id': user_id,
+                'job_id': job_id,
+                'pdf_name': pdf_name,
+                'skills_count': 0,
+                'skills_data': None,
+                'status': 'stopped',
+            }).execute()
+        safe_log(f"[Stop] Persisted stopped job={job_id} owner={_mask_uid(user_id)}")
+        return True
+    except Exception as e:
+        safe_log(f"[Stop] Failed to persist stopped job={job_id}: {type(e).__name__}")
+        return False
+
+
 @app.route('/api/stop/<job_id>', methods=['POST'])
 def stop_job(job_id):
     """
@@ -1664,6 +1706,10 @@ def stop_job(job_id):
 
     # 停止不计费：归还上传时预占的配额（幂等，工作线程的收尾补偿不会重复归还）
     _refund_quota(job_id)
+
+    # 停炉落库：刷新/重启后 /api/user/skills 仍能看到这条任务（此前直接消失）。
+    # 等线程退出后再写，避免与收尾阶段的 rollback_persistence 删行互相踩。
+    _persist_stopped_skill(job_id, job_store.get(job_id) or job)
 
     safe_log(f"[Stop] ✓ Job {job_id} stopped by user")
 
@@ -2937,12 +2983,14 @@ def get_user_skills():
                 except (json.JSONDecodeError, IndexError, KeyError):
                     pass
 
-        # Also include processing/pending jobs from memory that are not yet in database
+        # Also include in-flight and user-stopped jobs from memory that are not yet
+        # in database. stopped 是终态：内存里可能还没落库（落库失败/legacy 任务），
+        # 但用户刚停过的任务不能立刻从列表里消失。
         completed_job_ids = {s['job_id'] for s in skills_list}
         for job_id, job_data in job_store.list_jobs().items():
             if (job_data.get('user_id') == user_id and 
                 job_id not in completed_job_ids and
-                job_data.get('status') in ('processing', 'pending', 'queued')):
+                job_data.get('status') in ('processing', 'pending', 'queued', 'stopped')):
                 skills_list.append({
                     'job_id': job_id,
                     'pdf_name': job_data.get('original_filename', os.path.basename(job_data.get('filename', ''))),
