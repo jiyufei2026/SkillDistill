@@ -9,6 +9,7 @@
 """
 
 import json
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,6 +26,7 @@ from llm.json_output import parse_json_block, strip_code_fences  # noqa: E402
 from pdf_to_skills import (  # noqa: E402
     BookSkillBuilder,
     Chapter,
+    KnowledgeFuser,
     PDF2SkillsPipeline,
     SemanticDensityAnalyzer,
     Skill,
@@ -572,3 +574,152 @@ class TestDegradationConsistency:
         BookSkillBuilder(client, "Book").build([_make_skill()], [])
 
         assert client.calls[-1]["model"] == "unit-test-model"
+
+
+# ---------------------------------------------------------------------------
+# 密度结果逐条校验：一条坏数据不能丢弃整批，更不能把流水线带崩
+# ---------------------------------------------------------------------------
+
+def _valid_result(index, score=88, concepts=("定价",), scenarios=("给新品定价时",)):
+    return {
+        "index": index,
+        "density_score": score,
+        "key_concepts": list(concepts),
+        "trigger_scenarios": list(scenarios),
+    }
+
+
+class TestDensityResultRobustness:
+    """B5：模型偶尔给出非对象条目 / 非法下标 / 非数值分数。
+
+    旧实现逐条 ``result.get`` 并原样写 density_score：非对象 → AttributeError
+    整批丢弃；index 是字符串 → TypeError；分数是 "高" → 原样进 sum()/sorted()，
+    Stage 2 的 avg_density 与 Stage 3 的 fuse 直接抛 TypeError，任务在花完
+    LLM 成本之后崩掉。
+    """
+
+    def test_non_dict_entry_keeps_valid_scores(self):
+        payload = json.dumps({"results": [_valid_result(0), "oops"]})
+        analyzer = SemanticDensityAnalyzer(_FakeClient(payload), batch_size=5)
+        chapters = [_chapter("Chapter 1: A"), _chapter("Chapter 2: B")]
+
+        analyzer.analyze(chapters)
+
+        assert [c.density_score for c in chapters] == [88, 50]
+        assert "density_result_invalid" in analyzer.degradations
+        assert not any(r.startswith("density_exception") for r in analyzer.degradations)
+
+    def test_string_index_is_rejected_not_raised(self):
+        payload = json.dumps({"results": [_valid_result("0")]})
+        analyzer = SemanticDensityAnalyzer(_FakeClient(payload), batch_size=5)
+        chapters = [_chapter("Chapter 1: A")]
+
+        analyzer.analyze(chapters)
+
+        assert chapters[0].density_score == 50
+        assert "density_result_invalid" in analyzer.degradations
+        assert not any(r.startswith("density_exception") for r in analyzer.degradations)
+
+    def test_negative_index_does_not_write_last_chapter(self):
+        payload = json.dumps({"results": [_valid_result(-1, score=91)]})
+        analyzer = SemanticDensityAnalyzer(_FakeClient(payload), batch_size=5)
+        chapters = [_chapter("Chapter 1: A"), _chapter("Chapter 2: B")]
+
+        analyzer.analyze(chapters)
+
+        assert [c.density_score for c in chapters] == [50, 50], "负下标不能落到最后一章"
+        assert "density_result_invalid" in analyzer.degradations
+
+    def test_non_numeric_score_falls_back_and_keeps_pipeline_alive(self):
+        payload = json.dumps(
+            {"results": [{"index": 0, "density_score": "高"}, _valid_result(1, score=150)]}
+        )
+        analyzer = SemanticDensityAnalyzer(_FakeClient(payload), batch_size=5)
+        chapters = [_chapter("Chapter 1: A"), _chapter("Chapter 2: B")]
+
+        analyzer.analyze(chapters)
+
+        assert [c.density_score for c in chapters] == [50, 100], "越界分数夹到 0-100"
+        assert "density_result_invalid" in analyzer.degradations
+        # 关键回归：下游求和与排序不能再抛 TypeError
+        assert sum(c.density_score for c in chapters) == 150
+        assert len(KnowledgeFuser().fuse(chapters)) >= 1
+
+    def test_string_concepts_are_not_split_into_chars(self):
+        payload = json.dumps(
+            {
+                "results": [
+                    {
+                        "index": 0,
+                        "density_score": 88,
+                        "key_concepts": "定价",
+                        "trigger_scenarios": "给新品定价时",
+                    }
+                ]
+            }
+        )
+        analyzer = SemanticDensityAnalyzer(_FakeClient(payload), batch_size=5)
+        chapters = [_chapter("Chapter 1: A")]
+
+        analyzer.analyze(chapters)
+
+        assert chapters[0].key_concepts == ["定价"]
+        assert chapters[0].trigger_scenarios == ["给新品定价时"]
+
+
+# ---------------------------------------------------------------------------
+# 技能字段归一：字符串型数组字段、skill_id 落盘安全
+# ---------------------------------------------------------------------------
+
+class TestSkillFieldsNormalized:
+    def test_string_use_when_is_wrapped_not_split(self):
+        payload = json.dumps(
+            {
+                "skill_id": "pricing",
+                "name": "定价",
+                "description": "当定价时使用",
+                "use_when": "给新产品定价时",
+                "common_pitfalls": "只对比成本",
+            }
+        )
+        skill = StandardSkillGenerator(_FakeClient(payload)).generate([_chapter()])
+
+        assert skill.use_when == ["给新产品定价时"]
+        assert skill.common_pitfalls == ["只对比成本"]
+        # 逐字符拆开的典型症状：markdown 里出现「- 给」「- 新」这样的条目
+        markdown = skill.to_markdown()
+        assert "- 给新产品定价时\n" in markdown
+        assert "- 给\n" not in markdown
+
+    def test_skill_id_with_slash_is_sanitized(self):
+        payload = json.dumps(
+            {"skill_id": "Pricing/Anchors v2", "name": "定价", "description": "d"}
+        )
+        skill = StandardSkillGenerator(_FakeClient(payload)).generate([_chapter()])
+
+        assert skill.skill_id == "pricing-anchors-v2"
+
+    def test_non_ascii_skill_id_falls_back_to_generated_slug(self):
+        payload = json.dumps({"skill_id": "定价策略", "name": "定价", "description": "d"})
+        skill = StandardSkillGenerator(_FakeClient(payload)).generate([_chapter()])
+
+        assert re.fullmatch(r"skill-[0-9a-f]{8}", skill.skill_id), skill.skill_id
+
+    def test_sanitized_skill_id_saves_without_nested_path(self, tmp_path):
+        payload = json.dumps(
+            {"skill_id": "Pricing/Anchors v2", "name": "定价", "description": "d"}
+        )
+        skill = StandardSkillGenerator(_FakeClient(payload)).generate([_chapter()])
+
+        pipeline = object.__new__(PDF2SkillsPipeline)
+        pipeline.output_dir = tmp_path
+        pipeline.pdf_path = Path("book.pdf")
+        pipeline.language = "zh"
+        pipeline.book_title = "Book"
+        pipeline.llm_client = _FakeClient(
+            json.dumps({"slug": "s", "description": "d", "category": "c"})
+        )
+        # 旧行为：skill_id 带斜杠 → chapters/01-定价/策略.md → FileNotFoundError
+        pipeline.save_results({"skills": [skill], "degradations": [], "stages": {}})
+
+        assert (tmp_path / "chapters" / f"01-{skill.skill_id}.md").exists()
