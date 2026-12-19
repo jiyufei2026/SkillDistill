@@ -86,6 +86,51 @@ def _response_text(response) -> str:
     return str(content)
 
 
+def _as_text_list(value) -> List[str]:
+    """把「该给数组却给了字符串」的 LLM 字段收成字符串列表。
+
+    直接迭代字符串会按字符拆开，正文里只剩一字一条的垃圾。
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    text = str(value).strip()
+    return [text] if text else []
+
+
+def _coerce_density_score(value) -> Optional[float]:
+    """密度分只接受 0-100 的数值并夹到区间内。
+
+    模型给 "高" / None / 150 时不能原样进下游：字符串会让
+    ``sum(c.density_score)`` 与 ``sorted(key=density_score)`` 抛 TypeError，
+    一个字段就把整条流水线打挂。
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return None
+    if score != score:  # NaN
+        return None
+    score = max(0.0, min(100.0, score))
+    return int(score) if score.is_integer() else score
+
+
+def _safe_skill_id(value) -> Optional[str]:
+    """把 LLM 给的 skill_id 收成安全 slug（小写、连字符、只留 [a-z0-9-]）。
+
+    中文或 ``定价/策略`` 这类值会让 chapters/ 多出一层目录，落盘时
+    FileNotFoundError，整个任务在最后一步崩掉。
+    """
+    text = re.sub(r'[^a-z0-9]+', '-', str(value or '').lower()).strip('-')
+    return text or None
+
+
 # ============================================================================
 # Data Structures
 # ============================================================================
@@ -129,6 +174,20 @@ class Skill:
     source_chapters: List[str]
     degraded: bool = False               # LLM 输出不可用、回退模板时为 True
     degradation_reason: Optional[str] = None  # 可检索的降级原因
+
+    def __post_init__(self):
+        """收口 LLM 输出的两类形状问题。
+
+        - 数组字段被给成字符串：直接迭代会按字符拆开，正文里只剩一字一条；
+        - skill_id 不是安全 slug：中文或 ``定价/策略`` 会让 chapters/ 多出一层
+          目录，落盘时 FileNotFoundError，整个任务在最后一步崩掉。
+        """
+        self.skill_id = _safe_skill_id(self.skill_id) or f'skill-{uuid.uuid4().hex[:8]}'
+        for name in (
+            'use_when', 'frameworks', 'decision_rules', 'mental_models',
+            'common_pitfalls', 'examples', 'source_chapters',
+        ):
+            setattr(self, name, _as_text_list(getattr(self, name)))
 
     def frontmatter(self) -> str:
         """序列化 YAML frontmatter。
@@ -271,6 +330,14 @@ GARBLED_LINE_SAMPLE_MIN = 5
 # 有效字符低于此数视为「几乎没有文本层」（扫描件最常见）
 MIN_TEXT_LAYER_CHARS = 20
 
+# 连续短行达到此数后不再把该行当标题（目录、断行、表格碎片会成片出现）。
+# 只压制「标题识别」，正文照常收集：原实现整行 continue，会把短行正文静默丢掉，
+# 一本正文以短句为主的书会因此变成 0 章节并归因 unstructured_text。
+SHORT_LINE_RUN_MAX = 5
+# 标题后正文不超过此数的章节视为「只有标题的残卷」，不进结构，
+# 但必须计数留痕（report.dropped_short_chapters），不能像原来那样静默 pass。
+MIN_CHAPTER_KEEP_LINES = 10
+
 # extract 阶段 0 章节时的机器可读归因（app.py 的 reason 白名单只认这几个）
 EXTRACT_REASON_NO_TEXT = 'no_text_layer'
 EXTRACT_REASON_GARBLED = 'garbled_text'
@@ -383,6 +450,8 @@ class ExtractionReport:
     garbled_rules: List[str] = field(default_factory=list)
     reason: Optional[str] = None
     error: Optional[str] = None
+    # 有标题但正文不足 MIN_CHAPTER_KEEP_LINES 而被丢弃的章节数（可见的低质证据）
+    dropped_short_chapters: int = 0
 
     def describe(self) -> str:
         text = (
@@ -407,6 +476,8 @@ class ExtractionReport:
             data['garbled_rules'] = list(self.garbled_rules)
         if self.reason:
             data['reason'] = self.reason
+        if self.dropped_short_chapters:
+            data['dropped_short_chapters'] = self.dropped_short_chapters
         if self.error:
             data['error'] = self.error
         return data
@@ -499,6 +570,7 @@ class PDFExtractor:
         structured_content = []
         current_chapter = None
         consecutive_short_lines = 0
+        dropped_short_chapters = 0
         self.report = ExtractionReport()
 
         try:
@@ -573,12 +645,12 @@ class PDFExtractor:
                     else:
                         consecutive_short_lines = 0
 
-                    # Skip if we've seen too many short lines (likely just paragraph breaks)
-                    if consecutive_short_lines > 5:
-                        continue
-
-                    # Detect chapter headings
-                    is_heading = self._is_chapter_heading(line)
+                    # 连续短行区（目录/断行/表格碎片）只压制标题识别，
+                    # 正文行照常往下收集——整行 continue 会把正文也丢掉。
+                    is_heading = (
+                        consecutive_short_lines <= SHORT_LINE_RUN_MAX
+                        and self._is_chapter_heading(line)
+                    )
 
                     # Also check if this line matches a TOC title
                     if not is_heading and toc_titles:
@@ -592,10 +664,11 @@ class PDFExtractor:
                                 break
 
                     if is_heading:
-                        if current_chapter and len(current_chapter.content) > 10:
+                        if current_chapter and len(current_chapter.content) > MIN_CHAPTER_KEEP_LINES:
                             structured_content.append(current_chapter)
-                        elif current_chapter and len(current_chapter.content) <= 10:
-                            pass
+                        elif current_chapter and current_chapter.content:
+                            # 有标题、正文过短：不进结构，但必须留痕
+                            dropped_short_chapters += 1
 
                         current_chapter = Chapter(
                             title=line,
@@ -615,8 +688,10 @@ class PDFExtractor:
                         structured_content[0].content.append(line)
 
             # Add last chapter if it has content
-            if current_chapter and len(current_chapter.content) > 10:
+            if current_chapter and len(current_chapter.content) > MIN_CHAPTER_KEEP_LINES:
                 structured_content.append(current_chapter)
+            elif current_chapter and current_chapter.content:
+                dropped_short_chapters += 1
 
             # Post-process: merge very small chapters
             structured_content = self._merge_small_chapters(structured_content)
@@ -632,6 +707,12 @@ class PDFExtractor:
             traceback.print_exc()
             self.report.error = str(e)
 
+        self.report.dropped_short_chapters = dropped_short_chapters
+        if dropped_short_chapters:
+            safe_log(
+                f"[PDFExtractor] 丢弃 {dropped_short_chapters} 个正文不足 "
+                f"{MIN_CHAPTER_KEEP_LINES} 行的章节（已记入 report）"
+            )
         safe_log(f"[PDFExtractor] Extracted {len(structured_content)} chapters")
         return self._finalize(structured_content)
 
@@ -697,7 +778,15 @@ class PDFExtractor:
         return chapters
 
     def _merge_small_chapters(self, chapters: List[Chapter]) -> List[Chapter]:
-        """Merge very small chapters into their neighbors."""
+        """Merge very small chapters into their neighbors.
+
+        只保留「正文不足 20 行并入前一章」这一条规则。旧实现还有一条
+        「< 50 行且下一章相关」的分支，但代码从未做过相关性判断，等于把相邻
+        两章无条件合并：6 章 × 25 行的书会变成 3 章，标题被拼成
+        "Chapter 1 ... + Chapter 2 ..."，真实章节结构直接对半砍掉。
+        跨章节的主题归并属于 KnowledgeFuser 的职责（按 concepts/scenarios
+        相似度分组），提取层不再重复做。
+        """
         if len(chapters) <= 1:
             return chapters
 
@@ -718,14 +807,6 @@ class PDFExtractor:
                 merged[-1].content.extend(current.content)
                 merged[-1].title = f"{merged[-1].title} + {current.title}"
                 i += 1
-            # If chapter is small (< 50 lines) and next one is related, merge them
-            elif len(current.content) < 50 and i + 1 < len(chapters):
-                # Merge with next chapter
-                next_chapter = chapters[i + 1]
-                current.content.extend(next_chapter.content)
-                current.title = f"{current.title} + {next_chapter.title}"
-                merged.append(current)
-                i += 2
             else:
                 merged.append(current)
                 i += 1
@@ -973,16 +1054,35 @@ Guidelines:
                     # 回复被截断后补全：拿到的分数是半截数据，必须留痕
                     self._mark_degraded('density_json_truncated_repaired')
                 covered = set()
+                invalid = 0
                 for result in results:
-                    idx = result.get('index', 0)
-                    if idx < len(batch):
+                    # 单条坏数据不能连累整批：非对象、index 不是合法下标、分数非数值
+                    # 都只作废这一条，其它章节照常落分。
+                    if not isinstance(result, dict):
+                        invalid += 1
+                        continue
+                    idx = result.get('index')
+                    if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < len(batch):
+                        invalid += 1
+                        continue
+                    score = _coerce_density_score(result.get('density_score'))
+                    if score is None:
+                        invalid += 1
+                        batch[idx].density_score = 50
+                        batch[idx].key_concepts = ['unknown']
+                        batch[idx].trigger_scenarios = ['general use']
                         covered.add(idx)
-                        batch[idx].density_score = result.get('density_score', 50)
-                        batch[idx].key_concepts = result.get('key_concepts', [])
-                        batch[idx].trigger_scenarios = result.get('trigger_scenarios', [])
+                        continue
 
-                        safe_log(f"  [{idx+1}] {batch[idx].title[:30]}... - Density: {batch[idx].density_score}, "
-                              f"Concepts: {len(batch[idx].key_concepts)}, Scenarios: {len(batch[idx].trigger_scenarios)}")
+                    covered.add(idx)
+                    batch[idx].density_score = score
+                    batch[idx].key_concepts = _as_text_list(result.get('key_concepts'))
+                    batch[idx].trigger_scenarios = _as_text_list(result.get('trigger_scenarios'))
+
+                    safe_log(f"  [{idx+1}] {batch[idx].title[:30]}... - Density: {batch[idx].density_score}, "
+                          f"Concepts: {len(batch[idx].key_concepts)}, Scenarios: {len(batch[idx].trigger_scenarios)}")
+                if invalid:
+                    self._mark_degraded('density_result_invalid')
                 missing = [i for i in range(len(batch)) if i not in covered]
                 if missing:
                     # 有章节没拿到结果：落到默认分，且必须留痕（否则 0 分静默下沉）
@@ -1295,7 +1395,7 @@ Now convert the provided content into a standard Skill format. Output ONLY the J
             if parsed.ok:
                 result_data = parsed.data
                 skill = Skill(
-                    skill_id=result_data.get('skill_id', f'skill-{uuid.uuid4().hex[:8]}'),
+                    skill_id=result_data.get('skill_id', ''),
                     name=result_data.get('name', combined_title),
                     description=result_data.get('description', 'A skill for this topic'),
                     use_when=result_data.get('use_when', []),
