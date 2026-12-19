@@ -69,7 +69,7 @@ def _js_block_from(start_marker, end_marker):
 
 
 def test_verify_code_reloads_user_skills_after_login():
-    """登录成功后必须重拉技能并按首屏数据续轮询，否则会话内刚登录进「藏金」进度不动。"""
+    """登录成功后必须重拉技能，由 loadUserSkills 内部续轮询，不额外调 checkProcessingBooks。"""
     body = _js_block("verifyCode", "// Modify loadUserSkills")
     assert "authToken = result.token" in body, "登录成功分支应仍写入 token"
     assert "await loadUserSkills()" in body, (
@@ -78,11 +78,8 @@ def test_verify_code_reloads_user_skills_after_login():
     assert body.index("authToken = result.token") < body.index("await loadUserSkills()"), (
         "必须先拿到 token 再拉技能列表，否则请求会 401"
     )
-    assert "checkProcessingBooks()" in body, (
-        "登录后要为已存在的处理中记录启动轮询（复用 checkStatusForBook）"
-    )
-    assert body.index("await loadUserSkills()") < body.index("checkProcessingBooks()"), (
-        "先拉回技能列表，再检查处理中任务"
+    assert "checkProcessingBooks()" not in body, (
+        "登录后不要再调 checkProcessingBooks()：loadUserSkills 已为 processing 起轮询，重复调用会白扫一遍"
     )
 
 
@@ -102,6 +99,33 @@ def test_load_user_skills_starts_polling_for_processing_books():
     assert "setInterval(" not in body, "不要新增第二/第三套轮询，统一走 startStatusPolling"
 
 
+def test_load_user_skills_tolerates_empty_created_at():
+    """在途任务的 created_at 可能是空串，不能让它抛 RangeError 中断整轮合并（否则登录后 0 卡）。"""
+    body = _js_function("loadUserSkills")
+    assert "new Date(dbSkill.created_at).toISOString()" not in body, (
+        "不要直接对 created_at 调 toISOString()：空串会抛 RangeError"
+    )
+    assert "time: formatSkillTime(dbSkill.created_at)" in body, (
+        "时间字段必须走 formatSkillTime，空值/非法值降级为空串"
+    )
+
+    helper = _js_block_from("function formatSkillTime(", "async function loadUserSkills(")
+    assert "if (!value) return '';" in helper, "空值直接返回空串"
+    assert "Number.isNaN(date.getTime())" in helper, "非法时间（Invalid Date）也要返回空串，不能抛错"
+
+
+def test_progress_selectors_match_rendered_card():
+    """轮询更新用的三个选择器必须与卡片模板一致，否则轮询跑起来卡片也不动。"""
+    progress_body = _js_function("updateBookCardProgress")
+    for selector in (
+        "progress-bar-fill",
+        "book-card-processing-label",
+        "book-card-processing-step",
+    ):
+        assert f".{selector}" in progress_body, f"updateBookCardProgress 必须更新 .{selector}"
+        assert f'class="{selector}"' in INDEX_HTML, f"卡片模板必须渲染 .{selector}"
+
+
 def test_data_ready_promise_has_timeout_fallback():
     """dataReadyPromise 必须有 3–5 秒超时兜底，接口不 settle 时切页不能永远等下去。"""
     assert "dataReadyPromise = Promise.race([" in INDEX_HTML, (
@@ -118,4 +142,7 @@ def test_data_ready_promise_has_timeout_fallback():
     assert "setTimeout(" in body, "竞速里必须包含超时兜底的定时器"
     assert body.index("Promise.race([") < body.index("loadData()") < body.index("setTimeout("), (
         "Promise.race 的数组里要先放 loadData()，再放超时兜底的 setTimeout"
+    )
+    assert "clearTimeout(dataReadyTimer)" in body, (
+        "loadData 先完成时必须 clearTimeout，否则正常加载也会打超时 warn"
     )

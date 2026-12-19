@@ -6436,12 +6436,18 @@
             createGoldParticles();
             // 记下首屏数据加载的 Promise：switchPage 切「藏金」前会等它，保证数据先落地。
             // 用 Promise.race 加超时兜底：接口永不应答时也要放行，让切页的后续步骤照常执行。
+            // loadData 先完成时清掉定时器：否则正常加载也会在 4 秒后打一条超时 warn。
+            let dataReadyTimer = null;
             dataReadyPromise = Promise.race([
-                loadData().catch(err => console.error('[Init] loadData failed:', err)),
-                new Promise(resolve => setTimeout(() => {
-                    console.warn(`[Init] loadData timeout after ${DATA_READY_TIMEOUT_MS}ms, continue with current data`);
-                    resolve();
-                }, DATA_READY_TIMEOUT_MS))
+                loadData()
+                    .catch(err => console.error('[Init] loadData failed:', err))
+                    .finally(() => clearTimeout(dataReadyTimer)),
+                new Promise(resolve => {
+                    dataReadyTimer = setTimeout(() => {
+                        console.warn(`[Init] loadData timeout after ${DATA_READY_TIMEOUT_MS}ms, continue with current data`);
+                        resolve();
+                    }, DATA_READY_TIMEOUT_MS);
+                })
             ]);
             setupDragAndDrop();
             loadFeaturedSkills();
@@ -6667,10 +6673,10 @@
                     showAlert('鉴身通过，入炉即始', 'success', '鉴身通过');
                     loadFeaturedSkills();
 
-                    // 登录前首屏 loadData 拿的是空列表：登录后必须重拉技能，
-                    // 并让首屏「冶炼中」的记录续上轮询，否则进度要刷新页面才动
+                    // 登录前首屏 loadData 拿的是空列表：登录后必须重拉技能。
+                    // 轮询由 loadUserSkills 内部为 processing 记录启动，这里不再额外做一遍
+                    // 处理中任务扫描（否则日志会多一次「Found N processing books」）。
                     await loadUserSkills();
-                    checkProcessingBooks();
                 } else {
                     // Handle different error codes
                     let errorMessage = result.error || '验证失败，请重试';
@@ -6757,6 +6763,17 @@
 
 
         // Modify loadUserSkills to load from database
+
+        // 在途任务（status=processing）后端返回的 created_at 可能是空字符串：
+        // new Date('').toISOString() 会抛 RangeError，一旦抛出整轮合并就中断，
+        // 表现为登录后 0 张卡。空值/非法时间统一返回空串，逐条处理不中断。
+        function formatSkillTime(value) {
+            if (!value) return '';
+            const date = new Date(value);
+            if (Number.isNaN(date.getTime())) return '';
+            return date.toISOString().split('T')[0].replace(/-/g, '/') + ' ' + date.toTimeString().split(' ')[0].substring(0, 5);
+        }
+
         async function loadUserSkills() {
             if (!authToken) {
                 console.log('[MySkills] User not logged in, skipping database load');
@@ -6792,7 +6809,7 @@
                                 jobId: dbSkill.job_id,
                                 title: dbSkill.original_filename || dbSkill.pdf_name.replace('（沥金任务）', ''),
                                 pdfName: dbSkill.original_filename || dbSkill.pdf_name || '',
-                                time: new Date(dbSkill.created_at).toISOString().split('T')[0].replace(/-/g, '/') + ' ' + new Date(dbSkill.created_at).toTimeString().split(' ')[0].substring(0, 5),
+                                time: formatSkillTime(dbSkill.created_at),
                                 status: dbSkill.status,
                                 progress: dbSkill.progress || 0,
                                 currentStep: dbSkill.current_step || '',
