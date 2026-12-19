@@ -5,7 +5,7 @@ PDF 转 Skills 的 Web 应用，支持文件上传、AI 处理生成知识技能
 
 ## 技术栈
 - **后端**: Python 3.12 + Flask
-- **PDF 解析**: pdfplumber, PyPDF2, PyMuPDF (OCR fallback)
+- **PDF 解析**: pdfplumber, PyPDF2
 - **LLM 集成**: coze-coding-dev-sdk
 - **短信服务**: 阿里云 SMS (alibabacloud_dysmsapi20170525)
 - **数据库**: Supabase (Auth + Database)
