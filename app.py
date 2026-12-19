@@ -1930,8 +1930,29 @@ def delete_job(job_id):
 
     # 对象全部删净才删 DB 行：有失败时保留记录，避免「DB 删了、对象还在」，
     # 失败清单已写入 storage_gc_failures.jsonl，供人工排查；重试目前是人工动作。
+    row_status_failed = False
     if db_reachable and row is not None:
         if object_failures:
+            # 保留的行不能停在 completed：/download 只按 user_skills.status 放行，
+            # 完成态会让已删除任务继续签发下载地址（评审复现：200 + URL）。
+            # 落到既有终态 stopped —— 下载门对它是 410 且不访问存储，两条恢复链
+            # 也不会把它复活成 completed；存储 key 故意保留，剩余对象仍需按行里的
+            # key 重试清理，失败清单是排查来源。
+            try:
+                client.table('user_skills').update({
+                    'status': 'stopped',
+                    'skills_count': 0,
+                    'skills_data': None,
+                }).eq('job_id', job_id).execute()
+                safe_log(f"[Delete] user_skills row marked stopped job={job_id}")
+            except Exception as e:
+                # 行没改成终态：/download 仍会按 completed 放行，这里不能报删除成功，
+                # 否则「返回删除成功」与「还能下载」同时成立（评审 P2-2）。
+                row_status_failed = True
+                safe_log(
+                    f"[Delete] Failed to mark row stopped: "
+                    f"job={job_id} error={type(e).__name__}"
+                )
             safe_log(
                 f"[Delete] Keep user_skills row for retry: job={job_id} "
                 f"failures={object_failures}"
@@ -1948,8 +1969,32 @@ def delete_job(job_id):
     job_store.delete(job_id)
     safe_log(f"[Delete] Job {job_id} removed from store")
 
-    # If job was not found and no files were deleted, return error
+    if row_status_failed:
+        # 内存记录与本地文件已清，但 DB 行仍可下载、对象也还在：整体删除不能算成功。
+        safe_log(
+            f"[Delete] ✗ Deletion incomplete job={job_id} "
+            f"reason=row_not_terminal failures={object_failures}"
+        )
+        return jsonify({
+            'error': 'Deletion incomplete: storage objects remain and the task record '
+                     'could not be marked non-downloadable',
+            'job_id': job_id,
+            'objects_remaining': object_failures,
+        }), 500
+
+    if object_failures:
+        # 行已落到不可下载终态，但对象没删净：明确告知，不谎报「全部清理完成」。
+        safe_log(
+            f"[Delete] ⚠ Job {job_id} deleted with {object_failures} storage object(s) remaining"
+        )
+        return jsonify({
+            'job_id': job_id,
+            'message': 'Job deleted, but some storage objects could not be removed',
+            'objects_remaining': object_failures,
+        })
+
     if not job_found and not files_deleted:
+        # If job was not found and no files were deleted, return error
         safe_log(f"[Delete] ✗ Job {job_id} not found and no files to delete")
         return jsonify({'error': 'Job not found'}), 404
 
@@ -3089,12 +3134,20 @@ def get_user_skills():
         
         # Get completed skills from database
         client = get_supabase_client(use_service_role=True)
-        skills_response = client.table('user_skills').select('*').eq('user_id', user_id).order('created_at', desc=True).execute()
+        # 显式列：storage key 只供服务端 enrich 使用，不对前端回传（响应另有白名单）。
+        skills_response = client.table('user_skills').select(
+            'id, job_id, pdf_name, skills_count, skills_data, status, '
+            'metadata_storage_key, created_at'
+        ).eq('user_id', user_id).order('created_at', desc=True).execute()
         
         # Enrich skills data: if skills_data is null but S3 metadata key exists, try to load from S3
         skills_list = skills_response.data or []
         for skill in skills_list:
-            if not skill.get('skills_data') and skill.get('metadata_storage_key'):
+            # 只有 completed 行才回填：删除/停止留下的终态行刻意清空过 skills_data，
+            # 不能靠保留的 metadata key 把内容复活（评审 P2-1）。
+            if (skill.get('status') == 'completed'
+                    and not skill.get('skills_data')
+                    and skill.get('metadata_storage_key')):
                 try:
                     s3_metadata = read_metadata_from_s3(skill['metadata_storage_key'])
                     if s3_metadata:
@@ -3140,6 +3193,17 @@ def get_user_skills():
                     'created_at': job_data.get('created_at', ''),
                 })
         
+        # 对外字段白名单：三个 storage key（zip / metadata / original_file）不外泄，
+        # 也避免 select('*') 把以后新增的内部列被动带出去。
+        public_fields = (
+            'id', 'job_id', 'pdf_name', 'skills_count', 'skills_data',
+            'status', 'progress', 'current_step', 'created_at',
+        )
+        skills_list = [
+            {key: row[key] for key in public_fields if key in row}
+            for row in skills_list
+        ]
+
         return jsonify({
             'success': True,
             'skills': skills_list

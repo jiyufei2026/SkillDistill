@@ -1,13 +1,16 @@
-"""首屏初始化契约（三处存量前端 bug 的回归钉子）。
+"""首屏初始化契约（存量前端 bug 的回归钉子）。
 
-仓库没有 JS 运行环境，只能对 `templates/index.html` 做文本断言，钉住三处：
+仓库没有 JS 运行环境，只能对 `templates/index.html` 做文本断言，钉住以下几处：
 
 - `startStatusPolling` 必须先有定义再被调用：首屏恢复「处理中」任务全靠它，
   未定义时 `loadData` 里抛 ReferenceError，被 catch 吞掉后轮询永不启动；
 - `statusCheckIntervals` 必须用可变声明的 `let`：`clearAllStatusChecks()` 会整体
   重新赋值成 `{}`，声明成 `const` 时每次离开「藏金」页都抛 TypeError；
 - `switchPage` 切到「藏金」前必须等首屏 `loadData()` 落地，否则会拿着空列表判定
-  「没有处理中任务」。
+  「没有处理中任务」；
+- 后端返回的 `queued`/`pending` 必须归一成 `processing`：不归一既不出状态标签，
+  也不命中首屏轮询分支；
+- `logout` 必须清空 `myBooks` 与本地缓存：换号登录时旧账号的书单不能残留。
 """
 
 from pathlib import Path
@@ -145,4 +148,38 @@ def test_data_ready_promise_has_timeout_fallback():
     )
     assert "clearTimeout(dataReadyTimer)" in body, (
         "loadData 先完成时必须 clearTimeout，否则正常加载也会打超时 warn"
+    )
+
+
+def test_load_user_skills_normalizes_inflight_statuses():
+    """queued/pending 必须归一成 processing，否则首屏不起轮询、卡片也不出状态标签。"""
+    body = _js_function("loadUserSkills")
+    assert "status: normalizeBookStatus(dbSkill.status)" in body, (
+        "新增记录的状态必须经 normalizeBookStatus 归一"
+    )
+    assert "status = normalizeBookStatus(dbSkill.status)" in body, (
+        "已存在记录的状态回写也要归一，否则 queued 会覆盖成 processing 之外的值"
+    )
+    assert "dbSkill.status," not in body and "status: dbSkill.status" not in body, (
+        "不能把后端原始状态直接塞进 myBooks"
+    )
+
+    helper = _js_block("normalizeBookStatus", "async function loadData(")
+    for raw in ("'queued'", "'pending'", "'processing'"):
+        assert raw in helper, f"normalizeBookStatus 必须覆盖 {raw}"
+    assert "return 'processing'" in helper, "queued/pending 一律归一成 processing"
+    assert "return 'stopped'" in helper, "stopped 是终态，不能被折叠成 error"
+
+
+def test_logout_clears_previous_account_books():
+    """换号登录前必须清空 myBooks：否则 loadUserSkills 只是往旧数组里合并，旧账号卡片残留。"""
+    body = _js_function("logout")
+    assert "myBooks = []" in body, "logout 必须清空内存里的书单"
+    assert "localStorage.removeItem('myBooks')" in body, (
+        "本地缓存的 myBooks 也要清掉，否则未登录状态下会把旧账号书单读回来"
+    )
+    assert "clearAllStatusChecks()" in body, "旧账号的轮询定时器要一起停掉"
+    assert "renderBooks()" in body, "清空后立即重渲染，避免界面还挂着上一个账号的卡片"
+    assert body.index("myBooks = []") < body.index("renderBooks()"), (
+        "先清空再渲染"
     )
