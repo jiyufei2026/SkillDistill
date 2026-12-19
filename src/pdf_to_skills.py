@@ -379,7 +379,6 @@ class ExtractionReport:
     pages_with_text: int = 0
     quality: TextQuality = field(default_factory=lambda: measure_text_quality(''))
     cleaned_quality: Optional[TextQuality] = None
-    ocr_sampled: bool = False
     garbled: bool = False
     garbled_rules: List[str] = field(default_factory=list)
     reason: Optional[str] = None
@@ -406,8 +405,6 @@ class ExtractionReport:
             data['cleaned_quality'] = self.cleaned_quality.as_dict()
         if self.garbled_rules:
             data['garbled_rules'] = list(self.garbled_rules)
-        if self.ocr_sampled:
-            data['ocr_sampled'] = True
         if self.reason:
             data['reason'] = self.reason
         if self.error:
@@ -427,26 +424,7 @@ class PDFExtractor:
 
     def __init__(self, pdf_path: Path):
         self.pdf_path = Path(pdf_path)
-        self._ocr_available = self._check_ocr_available()
         self.report = ExtractionReport()
-
-    def _check_ocr_available(self) -> bool:
-        """Check if OCR dependencies are available."""
-        try:
-            import fitz  # PyMuPDF
-            import pytesseract
-            from PIL import Image
-            # Check tesseract binary
-            import subprocess
-            result = subprocess.run(['tesseract', '--version'],
-                                    capture_output=True, timeout=5)
-            if result.returncode == 0:
-                safe_log("[PDFExtractor] OCR mode available (PyMuPDF + Tesseract)")
-                return True
-        except Exception:
-            pass
-        safe_log("[PDFExtractor] OCR mode not available, text-only extraction")
-        return False
 
     def _classify_empty(self) -> str:
         """0 章节时的归因：区分「没文本层」与「有文本但章节结构不可识别」。
@@ -498,52 +476,6 @@ class PDFExtractor:
         # Clean up empty lines
         cleaned = re.sub(r'\n\s*\n\s*\n', '\n\n', cleaned)
         return cleaned.strip()
-
-    def _extract_with_ocr_sample(self, max_pages: int = 30) -> List[Tuple[int, str]]:
-        """
-        Extract text using OCR on a SAMPLE of pages (for TOC and key pages).
-        
-        OCR is too slow for full document processing. Instead, we OCR only
-        the first few pages to extract the Table of Contents, then use
-        page-range splitting for the rest.
-        
-        Args:
-            max_pages: Maximum number of pages to OCR (default 30)
-            
-        Returns:
-            List of (page_num, text) tuples
-        """
-        try:
-            import fitz
-            from PIL import Image
-            import pytesseract
-            import io
-
-            doc = fitz.open(str(self.pdf_path))
-            total_pages = len(doc)
-            pages_to_ocr = min(max_pages, total_pages)
-            pages_text = []
-
-            safe_log(f"[PDFExtractor] OCR sampling first {pages_to_ocr} of {total_pages} pages")
-
-            for page_num in range(pages_to_ocr):
-                page = doc[page_num]
-                pix = page.get_pixmap(dpi=150)
-                img = Image.open(io.BytesIO(pix.tobytes('png')))
-                text = pytesseract.image_to_string(img, lang='chi_sim+eng')
-                if text.strip():
-                    pages_text.append((page_num + 1, text))
-
-                if (page_num + 1) % 10 == 0:
-                    safe_log(f"[PDFExtractor] OCR processed {page_num + 1}/{pages_to_ocr} pages")
-
-            doc.close()
-            safe_log(f"[PDFExtractor] OCR sampling complete: {len(pages_text)} pages")
-            return pages_text
-
-        except Exception as e:
-            safe_log(f"[PDFExtractor] OCR sampling failed: {e}")
-            return []
 
     def extract(self) -> List[Chapter]:
         """
@@ -730,75 +662,6 @@ class PDFExtractor:
                         toc_titles.append(title)
 
         return toc_titles
-
-    def _structure_with_toc(self, pages_text: List[Tuple[int, str]], toc_titles: List[str]) -> List[Chapter]:
-        """
-        Structure PDF content using TOC titles found via OCR.
-        
-        Since the main text is garbled, we use the TOC titles from OCR
-        to determine page boundaries for each chapter.
-        """
-        if not toc_titles:
-            return []
-
-        # For each TOC title, try to find its position in the PDF
-        # by searching for partial text matches in cleaned pages
-        chapter_pages = []  # List of (title, start_page)
-        
-        for title in toc_titles:
-            # Search for this title in the pages
-            # Since text is garbled, we look for readable portions
-            found_page = None
-            # Extract readable parts from the title (non-CID portions)
-            readable_parts = [p.strip() for p in re.split(r'[\s]+', title) if len(p.strip()) > 2]
-            
-            for page_num, text in pages_text:
-                for part in readable_parts:
-                    if part in text:
-                        found_page = page_num
-                        break
-                if found_page:
-                    break
-            
-            if found_page:
-                chapter_pages.append((title, found_page))
-        
-        # If we couldn't find specific pages, distribute evenly
-        if not chapter_pages and toc_titles:
-            safe_log("[PDFExtractor] Could not locate TOC titles in pages, distributing evenly")
-            total_pages = len(pages_text)
-            pages_per_chapter = total_pages // len(toc_titles)
-            for i, title in enumerate(toc_titles):
-                start_page_idx = i * pages_per_chapter
-                if start_page_idx < len(pages_text):
-                    chapter_pages.append((title, pages_text[start_page_idx][0]))
-        
-        # Build chapters from page ranges
-        chapters = []
-        for i, (title, start_page) in enumerate(chapter_pages):
-            # Determine end page
-            if i + 1 < len(chapter_pages):
-                end_page = chapter_pages[i + 1][1] - 1
-            else:
-                end_page = pages_text[-1][0] if pages_text else start_page
-            
-            # Collect content from pages in range
-            content = []
-            for page_num, text in pages_text:
-                if start_page <= page_num <= end_page:
-                    for line in text.split('\n'):
-                        line = line.strip()
-                        if line and len(line) > 2:  # Skip very short lines
-                            content.append(line)
-            
-            if content:
-                chapters.append(Chapter(
-                    title=title,
-                    content=content,
-                    page=start_page
-                ))
-        
-        return chapters
 
     def _split_by_pages(self, pages_text: List[Tuple[int, str]]) -> List[Chapter]:
         """
