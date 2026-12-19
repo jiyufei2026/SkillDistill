@@ -2105,12 +2105,28 @@ def _authorize_local_path(filename):
 # 解析顺序固定：状态门 → DB 记录 → 推导 key → 热文件 → 404
 # 每次命中记一条 `[Download] hit=db|s3|local|none`，用于定位「404 缺哪一层」
 # hit=db 额外带 verified=0：表示仅凭记录签发，对象存在性未经验证
+# 状态门以 user_skills.status 为权威（阶段 4 切片 4）：只有 completed 才允许
+# 访问存储；stopped 是终态，返回 410；DB 查不到状态直接 503，不回退内存/热文件
 # ============================================================================
 
 def _download_filename(name):
     """下载文件名：`<书名去后缀>_skills.zip`，无可用名字时退回 skills_output.zip。"""
     stem = Path(name).stem if name else ''
     return f"{stem}_skills.zip" if stem else 'skills_output.zip'
+
+
+def _download_effective_status(row, job):
+    """下载终态：stopped 优先，其次 DB status，最后才是内存 job status。
+
+    DB 行存在时它才是终态权威（内存可能是重启前或停止竞态里的旧值）；stopped
+    只要出现在任一侧就判 stopped，避免 `_persist_stopped_skill` 写库失败时把
+    已停止任务的产物放出去。
+    """
+    db_status = (row or {}).get('status')
+    job_status = (job or {}).get('status')
+    if 'stopped' in (db_status, job_status):
+        return 'stopped'
+    return db_status or job_status or 'unknown'
 
 
 def _derived_zip_key(owner_id, job_id):
@@ -2142,7 +2158,11 @@ def _try_storage_download(key):
 
 @app.route('/download/<job_id>')
 def download_result(job_id):
-    """下载产物：状态门 → DB 记录 → 推导 key → 热文件 → 404（顺序固定，异常不冒泡）。"""
+    """下载产物：状态门 → DB 记录 → 推导 key → 热文件 → 404（顺序固定，异常不冒泡）。
+
+    状态门以 user_skills.status 为权威：只有 completed 才访问存储；
+    stopped 返回 410；DB 不可用返回 503，不降级到内存状态或热文件。
+    """
     denied = _authorize_job_result(job_id)
     if denied:
         return denied
@@ -2155,32 +2175,41 @@ def download_result(job_id):
 
     job = job_store.get(job_id)
 
-    # ① 状态门先于任何存储访问：未完成的任务不暴露半成品下载地址
-    if job is not None and job.get('status') != 'completed':
-        safe_log(f"[Download] not_completed job={job_id} status={job.get('status')}")
+    # ① DB 记录：status 与 zip_storage_key 都以数据库为权威
+    reasons = []
+    pending_url = None       # exists 未知时保留的候选地址
+    pending_key = None
+    pending_filename = 'skills_output.zip'
+
+    row = None
+    try:
+        client = get_supabase_client(use_service_role=True)
+        response = client.table('user_skills').select(
+            'zip_storage_key, pdf_name, user_id, status'
+        ).eq('job_id', job_id).order('id', desc=True).execute()
+        rows = response.data or []
+        # 不依赖 job_id 唯一约束（线上未验证）：多行时 stopped 优先，否则取最新
+        stopped_rows = [item for item in rows if item.get('status') == 'stopped']
+        row = (stopped_rows or rows or [None])[0]
+    except Exception as e:
+        # 状态不可判定时不允许任何降级：内存 completed 或热文件存在都可能属于
+        # 已被停止/未落库的任务，放行等于把半成品或终态产物发出去
+        safe_log(f"[Download] db_unavailable job={job_id} error={type(e).__name__}")
+        return jsonify({'error': 'Storage state unavailable'}), 503
+
+    # ② 状态门先于任何存储访问：只有 completed 才允许走 DB key / 推导 key / 热文件
+    status = _download_effective_status(row, job)
+    if status == 'stopped':
+        safe_log(f"[Download] status=stopped job={job_id}")
+        return jsonify({'error': 'Job was stopped'}), 410
+    if status != 'completed':
+        safe_log(f"[Download] not_completed job={job_id} status={status}")
         return jsonify({'error': 'Processing not completed'}), 400
 
     # 与鉴权同口径的归属（job_store 优先，缺失才查 DB）：非管理员后续 key 推导只用它
     authed_owner = _resolve_job_owner(job_id)
     # 管理员用于运维导出：不做归属错位纠正，按 DB 记录原样取
     admin_viewer = is_admin(_request_user()[0])
-
-    reasons = []
-    pending_url = None       # exists 未知时保留的候选地址
-    pending_key = None
-    pending_filename = 'skills_output.zip'
-
-    # ② DB 记录：zip_storage_key 是权威 key，但归属必须与本次鉴权一致
-    row = None
-    try:
-        client = get_supabase_client(use_service_role=True)
-        response = client.table('user_skills').select(
-            'zip_storage_key, pdf_name, user_id'
-        ).eq('job_id', job_id).execute()
-        if response.data:
-            row = response.data[0]
-    except Exception as e:
-        safe_log(f"[Download] db_error job={job_id} error={type(e).__name__}")
 
     db_key = (row or {}).get('zip_storage_key')
 
