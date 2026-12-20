@@ -4,9 +4,8 @@
 （与文件内 8 个用例一一对应）：
 
 - `pollJob` 的 mode 只认白名单：拼错按默认模式跑并留痕，不能靠 `||` 静默降级；
-- 轮询实现不重复：每个实现（统一实现 pollJob + 待迁移的遗留实现）只允许持有
-  一份循环体，定义 / `/api/status` 请求点 / 定时器登记点的数量必须相等，复制一份
-  实现出来另起一套会立刻让等式不成立；
+- 轮询实现只有 `pollJob` 一份：定义 / `/api/status` 请求点 / 定时器登记点的数量
+  必须都是 1，再复制一套轮询出来会立刻让等式不成立；
 - 每个轮询实现的 stopped 分支都走 `markJobStopped()`：清定时器、清定时器登记；
 - `markJobStopped()` 是 stopped 终态的唯一落点：落终态、写「已手动停止」、重渲染，
   且不弹成功/失败弹窗；
@@ -21,11 +20,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INDEX_HTML = (REPO_ROOT / "templates" / "index.html").read_text(encoding="utf-8")
 
-# 轮询实现清单。pollJob 是统一实现（首屏恢复已迁移到它的 silent 模式）；
-# 上传后那套遗留实现待迁移删除。迁移完成时把名字从这里删掉，下面的计数断言随之收敛到 1。
-LEGACY_POLLERS = (
-    "checkStatusForBookWithoutModal",
-)
+# 轮询实现清单。两套遗留实现（首屏恢复、上传后）都已迁进 pollJob，清单为空，
+# 下面的等式断言收敛为「只有一套轮询」。此清单只减不增：再往里加名字说明又分叉了。
+LEGACY_POLLERS = ()
 POLL_IMPLEMENTATIONS = ("pollJob",) + LEGACY_POLLERS
 
 
@@ -57,12 +54,16 @@ def test_poll_job_mode_is_whitelisted():
 
 
 def test_polling_loop_is_not_duplicated():
-    """每个轮询实现只能有一份循环体：复制实现会让请求点/登记点数量超出清单。
+    """轮询只剩 pollJob 一套：复制实现会让请求点/登记点数量超出 1。
 
-    成文约束（流程约束，测试无法自动拦截）：`LEGACY_POLLERS` 只减不增，每迁移
-    一套就删掉一条；后续两个迁移 PR 合入后清单清空，等式收敛为「只有一套轮询」。
-    评审迁移 PR 时以此为准：新增条目、或迁移后不删条目，都应被退回。
+    成文约束（流程约束，测试无法自动拦截）：`LEGACY_POLLERS` 只减不增。两套遗留
+    实现（首屏恢复、上传后）已全部迁完，清单清零、等式收敛为 1；此后任何 PR 若
+    把名字加回清单，或另起一套轮询，都应在评审时直接退回。
     """
+    assert POLL_IMPLEMENTATIONS == ("pollJob",), (
+        "轮询实现清单必须收敛为只有 pollJob，遗留实现不得回潮"
+    )
+
     for name in POLL_IMPLEMENTATIONS:
         assert INDEX_HTML.count(f"function {name}(") == 1, f"{name} 只能有一份定义"
 
