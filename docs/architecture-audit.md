@@ -248,18 +248,19 @@ GET /download/<job_id>                   app.py:862-919
 
 - 目标：一份上传、一份轮询、一份渲染。
 - 范围：抽出 `handleFileUpload()`/`pollJob()` 单例（早期草稿写作 `uploadBook()`，该名字全仓从未存在过，实际实现是 `templates/index.html` 里的 `handleFileUpload`）；LLM 内容渲染前统一转义或接 sanitizer；`fetch` 统一注入鉴权头。
-- 验证：手动回归下列清单（5 条主路径 + 在途守卫）并跑 XSS 样例（含 `<img onerror>` 的解析内容不执行）；2026-12-20 已全部勾上，见下条验收记录：
+- 验证：浏览器回归（Playwright 驱动的真实 Chrome）下列清单（5 条主路径 + 在途守卫），并跑 XSS 样例（含 `<img onerror>` 的解析内容不执行）；2026-12-20 已全部勾上，见下条验收记录：
   - [x] 登录
   - [x] 上传 PDF
   - [x] 轮询进度
   - [x] 预览技能
   - [x] 下载 ZIP
   - [x] 上传途中重复触发应被在途守卫拒绝
-- 回滚：按 commit 回退，不设页面开关。收敛目标就是「一份实现」，新旧函数并存与这个目标天然冲突——并存期一旦开开关，两份实现都留活口，回退时也无法证明线上只跑了一份。
-- 验收记录（2026-12-20，真实 Chrome）：
+- 回滚：按 commit 回退，不设页面开关。收敛目标就是「一份实现」，新旧函数并存与这个目标天然冲突——并存期一旦开开关，两份实现都留活口，回退时也无法证明线上只跑了一份。精度要求：阶段 7 是多个 PR 合进来的，回退须按本阶段的合并提交列表逐个 revert（`git revert <sha1> <sha2> …`），只退最后一个会留下半套实现。
+- 验收记录（2026-12-20，Playwright 驱动的真实 Chrome）：
   - 上述 5 条主路径 + 在途守卫全部通过；
-  - 内容渲染路径的 `<img onerror>` 不执行；
-  - 三个弹窗 helper（`showSuccessModal`/`showErrorModal`/`showConfirmModal`）的注入已由 #70 修复，并加了契约测试 `tests/test_frontend_xss_contract.py`；
+  - 环境说明：当次没有真实 LLM Key，走离线降级（dummy Key + 不可达 endpoint），产物 `degraded=true`；阶段 7 验的是前端链路（上传、轮询、渲染、下载），降级产物不影响本阶段结论；
+  - 弹窗注入时间线：当次回归实测**会执行**——三个 helper 各触发一次 `onerror`；#70 修复后已在 PR head 复测，0 次 `onerror`、0 个 `img` 元素、0 次 `/x` 请求；
+  - 内容渲染路径的 `<img onerror>` 不执行；三个 helper（`showSuccessModal`/`showErrorModal`/`showConfirmModal`）的 `textContent` 写法由契约测试 `tests/test_frontend_xss_contract.py` 守着；
   - 证据截图与日志不在仓库内，见当次任务产物。
 
 ### 阶段 8：`app.py` 拆分（最后，5–7 天）

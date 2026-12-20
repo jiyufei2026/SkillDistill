@@ -31,7 +31,7 @@ DEV_MODE=false python3 app.py
 - 执行 `git config --global fetch.prune true`。
 - 作用：fetch/pull 时自动清掉远端已删分支的本地引用，避免平台按本地 ref 把已删分支恢复。
 - 与既有规范的关系：仍需「先删本地、再删远端、最后 prune」，prune 只是兜底。
-- **补 refspec（新沙箱默认只抓默认分支）**：新沙箱/浅克隆的 `remote.origin.fetch` 往往只映射默认分支，`git fetch --prune` 覆盖不到其它分支，查源分支是否已删、比对远端分支都会看不全。先把 refspec 补全再抓：`git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`，然后 `git fetch`。
+- **补 refspec（新沙箱默认只抓默认分支）**：新沙箱/浅克隆的 `remote.origin.fetch` 往往只映射默认分支，`git fetch --prune` 覆盖不到其它分支，查源分支是否已删、比对远端分支都会看不全。先把 refspec 补全再抓：`git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`，然后 `git fetch`。`--replace-all` 不能省：直接 `git config key value` 有值不改，命令不幂等，重跑一次仍是旧的单分支映射。
 - **合并收尾后复查源分支（硬性）**：上面「先删本地 → 删远端 → prune」三步完成后等 180 秒，再复查一次远端。自动删源分支实测有滞后（最短 2 分钟，最长 21.6 小时），60 秒几乎必然落到手工补删，所以等 180 秒。
   - 复查命令 `git ls-remote --heads origin <源分支名>`；`<源分支名>` 是 PR 的源分支名（如 `docs/merge-head-branch-recheck`），不要传 SHA——传 SHA 会返回空且退出码 0，会被误读成「已删」。
   - 输出为空：视为远端已删。输出非空：先确认本地分支已删（`git branch --list <源分支名>` 无输出），再执行 `git push origin --delete <源分支名>`；本地还在就先删本地，否则会重演「删后按本地 ref 重建」。
@@ -89,7 +89,7 @@ DEV_MODE=false python3 app.py
    git rev-parse --short HEAD            # 记下基线提交，失败了要按它重生成
    ```
 2. **投递流水线**（两个入口共用同一套 job 主体，载荷字段同名；沙箱走 `repository_dispatch`）
-   - 沙箱入口：`repository_dispatch`，`event_type=deliver-patch`，只需要 `contents: write` 的令牌即可直接投递，不再需要 `actions: write`。载荷字段：`branch`、`base_ref`、`pr_title`、`pr_body`、`patch`、`commit_message`。
+   - 沙箱入口：`repository_dispatch`，`event_type=deliver-patch`，只需要 `contents: write` 的令牌即可直接投递，不再需要 `actions: write`。载荷字段：`branch`、`base_ref`、`pr_title`、`pr_body`、`patch` 必填，`commit_message` 可选（留空则用 PR 标题）。
      ```bash
      jq -n --arg branch docs/my-change --arg base_ref feature/local-storage \
        --arg pr_title "docs: 一句话说明" \
@@ -98,6 +98,7 @@ DEV_MODE=false python3 app.py
          client_payload:{branch:$branch, base_ref:$base_ref, pr_title:$pr_title,
                          pr_body:$pr_body, patch:$patch}}' \
        | gh api -X POST repos/jiyufei2026/SkillDistill/dispatches --input -
+     # commit_message 可选：要自定义就往 client_payload 里加 --arg commit_message "docs: …" 再补一个同名字段
      ```
    - 人工入口：`workflow_dispatch` 保留，人登录后在 Actions 页面点 Run workflow（或用带 `actions: write` 的令牌调 API）。
      ```bash
@@ -117,6 +118,7 @@ DEV_MODE=false python3 app.py
 - 工作流文件必须先落在默认分支 `feature/local-storage` 上才能被 dispatch；只在功能分支上时 API 返回 404。
 - 守卫是「只创建新分支」：分支名须匹配 `^(refactor|fix|test|docs|ci)/[a-z0-9._-]+$`；基线只允许 `feature/local-storage`；远端同名分支一律拒绝，不覆盖、不 force push。想改就换个分支名重提。
 - 补丁上限 60000 字节，超限直接失败、不截断；超了拆成多个补丁分多次触发。补丁应用失败时会打出基线提交号，按它重新生成即可。
+- **`client_payload` 有 64 KB 平台上限**：60000 字节补丁之上再加大段 PR 正文，余量极小，容易整条 dispatch 被平台拒掉或截断（截断后补丁尾部丢失，`git apply` 会失败）。正文写简短一些，或把补丁拆小。
 - **不能改 `.github/workflows/`**：App 只有 Contents 写、Pull requests 写，没有 Workflows 写权限，流水线会主动拦截这类补丁。改工作流仍需有凭据的人推。
 - 提交信息默认用 PR 标题，须以 `fix:` / `test:` / `docs:` / `ci:` / `refactor:` 开头。
 
