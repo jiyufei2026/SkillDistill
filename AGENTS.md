@@ -74,6 +74,31 @@ DEV_MODE=false python3 app.py
 - `.env` - 环境变量 (不提交到 Git)
 - 如需本地覆盖可自建 `.env`
 
+## 无凭据沙箱如何交付（补丁代推）
+没有 GitHub 凭据的沙箱不必等人代劳：把自己的改动导出成 `git diff` 文本，交给 `.github/workflows/push-patch.yml` 代推分支并开 PR。私钥与安装令牌全程只在 CI 里，不回显、不落盘。
+
+1. **导出补丁**：基于 `feature/local-storage` 当前 head 生成
+   ```bash
+   git diff > /tmp/change.patch          # 只含工作区改动；新建文件先 git add -N
+   git rev-parse --short HEAD            # 记下基线提交，失败了要按它重生成
+   ```
+2. **触发流水线**（只能手动触发，没有 push / PR 入口）
+   ```bash
+   gh workflow run push-patch.yml --ref feature/local-storage \
+     -f branch=fix/my-change \
+     -f base_ref=feature/local-storage \
+     -f pr_title="fix: 一句话说明" \
+     -f pr_body="$(cat /tmp/pr-body.md)" \
+     -f patch="$(cat /tmp/change.patch)"
+   ```
+3. **拿 PR 链接**：`gh run watch` 跟本次运行，运行摘要（Summary）里直接给 PR 地址；成功后直接用那个链接评审。
+
+约束与失败原因对照：
+- 分支名须匹配 `^(refactor|fix|test|docs|ci)/[a-z0-9._-]+$`；基线只允许 `feature/local-storage`；远端已存在的分支一律拒绝，不覆盖、不 force push。想改就换个分支名重提。
+- 补丁上限 60000 字节，超限直接失败、不截断；超了拆成多个补丁分多次触发。补丁应用失败时会打出基线提交号，按它重新生成即可。
+- **不能改 `.github/workflows/`**：App 只有 Contents 写、Pull requests 写，没有 Workflows 写权限，流水线会主动拦截这类补丁。改工作流仍需有凭据的人推。
+- 提交信息默认用 PR 标题，须以 `fix:` / `test:` / `docs:` / `ci:` / `refactor:` 开头。
+
 ## 常见问题
 - **BrokenPipeError**: 已通过 `safe_log()` 修复，不要在后台进程中使用 `print()`
 - **PDF 中文乱码**: 自动检测 CID 编码，命中后先清洗乱码 token 再重新度量，清洗后可读继续标题检测、不可读才按 `garbled_text` 失败，OCR 采样不再参与
