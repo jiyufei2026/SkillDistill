@@ -283,7 +283,7 @@ uploads/{user_id}/{job_id}/{filename}
 
 两条并列，同属删除墓碑缺口：进程内删除墓碑（`job_store.mark_deleted`）只挡 `/api/status` 的孤儿恢复，挡不住下载门。彻底封闭需要墓碑持久化或「删除中」中间态，属后续 PR，本阶段不做。
 
-**失败对象的重试目前是人工动作**：对象删除失败、且 DB 可达并有该行时，故意把 `user_skills` 行保留为 `stopped` 终态（行在、对象也在，`/api/user/skills` 一直可见，重试即用户再删一次），而离线 GC 的候选是「`job_id` 既不在 `user_skills` 也不在 `job_store`」，这类 job 永远进不了候选，`scripts/storage_gc.py` 也不读取失败清单。清单只用于定位问题，自动重试留到后续阶段。
+**失败对象的重试已实现（#43）**：对象删除失败、且 DB 可达并有该行时，故意把 `user_skills` 行保留为 `stopped` 终态（行在、对象也在，`/api/user/skills` 一直可见，用户再删一次也能重试），而离线 GC 的孤儿候选是「`job_id` 既不在 `user_skills` 也不在 `job_store`」，这类 job 永远进不了孤儿候选——因此重试走独立入口 `scripts/storage_gc.py --retry-failures`（消费失败清单，见 §5.4），不依赖孤儿扫描。
 
 ### 5.4 离线 GC（切片 3）
 
@@ -294,6 +294,15 @@ uploads/{user_id}/{job_id}/{filename}
 - **fail closed**：DB 查询抛错时直接退出并打印 `[GC] db_unavailable abort`，不做任何删除。
 - 不匹配布局的路径一律跳过并记 `unexpected_layout`。
 - S3 后端：先验证 `S3SyncStorage` 是否有 list/head；没有则本切片只做“按已知 key 清理”，全量 GC 留待后续。
+
+#### 失败清单重试（`--retry-failures`，#43）
+
+- 用法：`USE_LOCAL_STORAGE=true LOCAL_DATA_DIR=<dir> python3 scripts/storage_gc.py --retry-failures [--apply]`。默认只打印 `retry_candidate`，`--apply` 才真删；不查 DB，也不受 `--min-age-hours` 影响（清单里的对象是应用删除时确实删失败的，不存在「误判孤儿」），但依赖本地目录布局，故与孤儿扫描一样只支持本地后端。
+- 还原分三态：**成功**（找到真实 owner 目录）、**确定不存在**（`absent`）、**无法判断**（`stat`/列举失败，如权限不足）。只有「确定不存在」才算清理成功并移除条目；「无法判断」记 `[GC] resolve_unavailable`、计失败、保留条目——不可读目录不得被当成已清理，否则对象变成无痕孤儿。
+- **兜底边界**：`target` 不是 3/4 段布局路径时（批量按键删除失败记的是 `keys=N`，没有 key 名），退回「`skills`/`uploads` 两布局 × 所有同 `job_id` 的 owner 目录」逐个删前缀，**这条路径不做打码比对**，只依赖 `job_id` 是 uuid 与布局固定，属设计上的放宽，不要当成「按归属校验」。
+- 成功即移除条目；失败保留并 `retry_count += 1`、写 `last_retry_at`；`retry_count` 被写坏成非数字时按 0 处理并记 `[GC] retry_count_invalid`，不中断整轮；坏行（JSON 解析失败、缺 `job_id`）跳过并原样保留。
+- **并发约束**：清单是「读-改-写」（临时文件 + `os.replace`，清单清空后删文件），不要与应用的删除高峰并发运行，否则期间新追加的失败行可能被覆盖。
+- **重试成功后 `user_skills` 行仍是 `stopped`**：重试只清对象、不动 DB 行；该行继续以 `stopped` 出现在 `/api/user/skills`，`/download` 仍返回 410。彻底清行需要另一条 DB 清理动作，本脚本不做。
 
 ---
 

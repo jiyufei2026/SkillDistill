@@ -204,3 +204,48 @@ def test_retry_dry_run_then_idempotent_repeat(storage_gc, env, monkeypatch, caps
     assert storage_gc.main(["--retry-failures", "--apply"]) == storage_gc.EXIT_OK
     assert "retry_skipped" in capsys.readouterr().out
     assert failures.read_text(encoding="utf-8") == before
+
+
+def test_retry_keeps_entry_when_dir_unreadable(storage_gc, env, monkeypatch, capsys):
+    """目录不可读 ≠ 已清理：计失败、保留条目、打 resolve_unavailable（P1）。"""
+    root, failures = env
+    owner, job_id = "user_+8613800138060_aa", "job-noperm-1"
+    job_dir = _make_job_dir(root, "skills", owner, job_id)
+    _write(failures, [_entry(f"skills/{owner}/{job_id}", job_id)])
+    owner_dir = job_dir.parent
+    owner_dir.chmod(0o000)
+    storage = _FakeStorage()
+    monkeypatch.setattr(storage_gc, "get_storage", lambda: storage)
+    try:
+        code = storage_gc.main(["--retry-failures", "--apply"])
+        out = capsys.readouterr().out
+    finally:
+        owner_dir.chmod(0o755)
+
+    assert code == storage_gc.EXIT_FAILURES
+    assert "resolve_unavailable" in out
+    assert storage.prefix_calls == [] and storage.key_calls == []
+    kept = _read(failures)
+    assert len(kept) == 1 and kept[0]["job_id"] == job_id
+    assert kept[0]["retry_count"] == 1
+    assert job_dir.exists(), "读不到目录时不得删对象，也不得移除条目"
+
+
+def test_retry_count_non_numeric_is_tolerated(storage_gc, env, monkeypatch, capsys):
+    """清单里 retry_count 被写坏成非数字时按 0 处理，不 traceback 退出。"""
+    root, failures = env
+    owner, job_id = "user_+8613800138070_aa", "job-badcount-1"
+    bad_prefix = f"skills/{owner}/{job_id}"
+    _make_job_dir(root, "skills", owner, job_id)
+    entry = _entry(bad_prefix, job_id)
+    entry["retry_count"] = "oops"
+    _write(failures, [entry])
+    storage = _FakeStorage(fail_prefixes={bad_prefix})
+    monkeypatch.setattr(storage_gc, "get_storage", lambda: storage)
+
+    code = storage_gc.main(["--retry-failures", "--apply"])
+    out = capsys.readouterr().out
+
+    assert code == storage_gc.EXIT_FAILURES
+    assert "retry_count_invalid" in out and "retry_count=1" in out
+    assert _read(failures)[0]["retry_count"] == 1
