@@ -1,5 +1,10 @@
 name: PR Size
 
+# 依赖仓库预建的 `size/oversize` 标签。
+# 标签被删除、或本工作流搬到别的仓库而未建同名标签时，超限分支会在
+# `gh pr edit --add-label` 处失败：提醒不生效、该次检查变红。
+# 重建命令：gh label create size/oversize --color B60205
+
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -8,9 +13,14 @@ on:
 permissions:
   pull-requests: write
 
+# 同一 PR 只跑最新的那次，避免连续 synchronize 并发出重复评论
+concurrency:
+  group: pr-size-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   size:
-    name: 规模门禁提醒
+    name: 规模提醒
     # 来自 fork 的 PR 拿不到写权限，跳过以免留下红色检查
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -23,14 +33,32 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          read -r files adds dels <<< "$(gh api "repos/$REPO/pulls/$PR" --jq '[.changed_files, .additions, .deletions] | @tsv')"
+          raw=$(gh api "repos/$REPO/pulls/$PR" --jq '[.changed_files, .additions, .deletions] | @tsv')
+          files=$(printf '%s' "$raw" | cut -f1)
+          adds=$(printf '%s' "$raw" | cut -f2)
+          dels=$(printf '%s' "$raw" | cut -f3)
+          # 取数校验：三个字段必须都是非负整数，否则显式失败，绝不落入超限分支
+          for v in "$files" "$adds" "$dels"; do
+            if ! [[ "$v" =~ ^[0-9]+$ ]]; then
+              echo "::error::规模取数失败（API 原始返回：'$raw'），本次不做判定，不加标签、不留言"
+              exit 1
+            fi
+          done
           total=$((adds + dels))
           echo "changed_files=${files} additions=${adds} deletions=${dels} additions+deletions=${total}"
+          labels=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '.labels[].name')
           if [ "$files" -le 5 ] && [ "$total" -le 400 ]; then
-            echo "结果：合规（${files}/5 文件、${total}/400 行），不加标签、不留言"
+            echo "结果：合规（${files}/5 文件、${total}/400 行）"
+            # 合规时摘掉遗留标签：否则下次运行会在「已有标签」处提前退出，数字永远不再更新
+            if grep -qx 'size/oversize' <<< "$labels"; then
+              gh pr edit "$PR" --repo "$REPO" --remove-label size/oversize
+              echo "已摘掉遗留的 size/oversize 标签，未留言"
+            else
+              echo "不加标签、不留言"
+            fi
             exit 0
           fi
-          if gh pr view "$PR" --repo "$REPO" --json labels --jq '.labels[].name' | grep -qx 'size/oversize'; then
+          if grep -qx 'size/oversize' <<< "$labels"; then
             echo "结果：超限，但已带 size/oversize 标签，不重复评论"
             exit 0
           fi
