@@ -260,7 +260,7 @@ uploads/{user_id}/{job_id}/{filename}
 - 前缀删除**仅在 owner 与 job 都通过 key 段校验时执行**；否则退化为只按键删除，并记 `prefix_unresolved`（不猜 owner）。
 - DB 查询失败不再阻断前缀删除（修 S14）：owner 可从 `_resolve_job_owner` 或快照 `user_id` 得到。
 - 本地后端的前缀删除用 `rmtree`，同时清掉空目录（修 S13 的目录膨胀）。
-- 删除顺序：**先对象 → 写失败清单 → 再删 DB 行 → 最后 `job_store.delete`**。现状是先删 DB 行（`app.py:1008`）再删对象（`:1013`），对象删除失败时 key 已随行消失，孤儿无从追溯；新顺序在对象阶段失败时仍保留 DB 行与失败清单，便于人工排查（重试目前是人工动作）。`job_store.delete` 仍然最后执行，保留现有防复活语义（`:1021-1023`）。
+- 删除顺序：**先对象 → 写失败清单 → 再删 DB 行 → 最后 `job_store.delete`**。现状是先删 DB 行（`app.py:1008`）再删对象（`:1013`），对象删除失败时 key 已随行消失，孤儿无从追溯；新顺序在对象阶段失败时仍保留 DB 行与失败清单，便于排查（重试由 `scripts/storage_gc.py --retry-failures` 消费清单，见 §5.3）。`job_store.delete` 仍然最后执行，保留现有防复活语义（`:1021-1023`）。
 
 ### 5.3 失败如何记录
 
@@ -272,7 +272,7 @@ uploads/{user_id}/{job_id}/{filename}
    - `/download/<job_id>` 返回 **410**——状态门先于任何存储访问（口径见 API.md §4.1），`stopped` 不会再签发下载地址；
    - `/api/user/skills` **仍能列出**该行（`status=stopped`），用户不会以为任务凭空消失；
    - 删除接口在「对象没删净、行已落终态」时返回 200，但 `message` 改为「Job deleted, but some storage objects could not be removed」并带 `objects_remaining`（失败 key 数 + 失败前缀数，前缀只计 1），不再复用「Job deleted successfully」；**行改终态本身失败时返回 500**（内存记录已清、行却仍可下载，不能算成功）。
-   - 失败清单只供**人工排查**；`test_delete_removes_store_when_s3_cleanup_raises` 的「store 记录必移除」约定保持。
+   - 失败清单由 `scripts/storage_gc.py --retry-failures` 消费：成功即移除、失败保留并累加 `retry_count`、坏行跳过（清单 `target` 已打码，重试按 `job_id` + 布局还原真实 owner）；未运行脚本时清单仍可人工排查。`test_delete_removes_store_when_s3_cleanup_raises` 的「store 记录必移除」约定保持。
 
 > 口径来源：#36（`8579f77`）已把「保留行 + 置 stopped」合入主干，本节描述的就是主干现状。
 
