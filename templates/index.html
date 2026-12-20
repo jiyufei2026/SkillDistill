@@ -5552,9 +5552,6 @@
 
             console.log('准备上传，语言:', currentLanguage, 'Token:', authToken ? '存在' : '不存在');
 
-            // 校验全通过才进入在途态：从这里到 XHR 落终态都算同一次上传
-            uploadInFlight = true;
-
             // Show progress modal
             document.getElementById('progressModal').style.display = 'flex';
             updateProgressModal(0, '正在上传文件...');
@@ -5681,6 +5678,10 @@
 
                 console.log('✅ 上传请求已发送');
             });
+
+            // 请求已同步发出，此刻才进入在途态：置位点放在进度弹窗两条同步语句与 Promise 构造之后，
+            // 中途任何同步抛错都到不了这里，标志不会永久为真
+            uploadInFlight = true;
 
             // 成功、失败、超时都要释放在途标志，否则一次失败会永久锁死上传入口
             return uploadTask.finally(() => {
