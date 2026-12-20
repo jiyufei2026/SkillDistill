@@ -129,11 +129,11 @@ def _upload(client, headers, pdf_bytes, filename="quota.pdf"):
     )
 
 
-def _wait_terminal(client, job_id, timeout=60):
+def _wait_terminal(client, job_id, headers, timeout=60):
     deadline = time.time() + timeout
     status = None
     while time.time() < deadline:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         status = resp.get_json()
         if status["status"] in ("completed", "failed", "stopped"):
@@ -362,7 +362,7 @@ def test_empty_skills_terminal_visible_only_after_refund(
     assert body["remaining_tasks"] == 9
 
     try:
-        status = _wait_terminal(client, job_id)
+        status = _wait_terminal(client, job_id, headers)
         _assert_settled_on_terminal(app_module, db_client, user, job_id, status)
     finally:
         client.delete(f"/api/delete/{job_id}", headers=headers)
@@ -386,7 +386,7 @@ def test_exception_failure_terminal_visible_only_after_refund(
     job_id = resp.get_json()["job_id"]
 
     try:
-        status = _wait_terminal(client, job_id)
+        status = _wait_terminal(client, job_id, headers)
         _assert_settled_on_terminal(app_module, db_client, user, job_id, status)
     finally:
         client.delete(f"/api/delete/{job_id}", headers=headers)
@@ -461,7 +461,7 @@ def test_failed_job_refunds_reservation(
     job_id = resp.get_json()["job_id"]
     assert resp.get_json()["remaining_tasks"] == 2
 
-    status = _wait_terminal(client, job_id)
+    status = _wait_terminal(client, job_id, headers)
     assert status["status"] == "failed", status
 
     row = _user_row(db_client, user["id"])
