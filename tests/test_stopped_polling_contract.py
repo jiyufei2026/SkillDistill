@@ -1,12 +1,15 @@
 """停炉轮询与「只有一套轮询」契约。
 
-仓库没有 JS 运行环境，只能对 `templates/index.html` 做文本契约断言，钉住六处：
+仓库没有 JS 运行环境，只能对 `templates/index.html` 做文本契约断言，钉住八处
+（与文件内 8 个用例一一对应）：
 
+- `pollJob` 的 mode 只认白名单：拼错按默认模式跑并留痕，不能靠 `||` 静默降级；
 - 轮询实现不重复：每个实现（统一实现 pollJob + 待迁移的遗留实现）只允许持有
   一份循环体，定义 / `/api/status` 请求点 / 定时器登记点的数量必须相等，复制一份
   实现出来另起一套会立刻让等式不成立；
-- 每个轮询实现的 stopped 收口都走 `markJobStopped()`：清定时器、清登记、落
-  stopped 终态并重渲染，且不弹成功/失败弹窗；
+- 每个轮询实现的 stopped 分支都走 `markJobStopped()`：清定时器、清定时器登记；
+- `markJobStopped()` 是 stopped 终态的唯一落点：落终态、写「已手动停止」、重渲染，
+  且不弹成功/失败弹窗；
 - `pollJob` 遇到 `/api/status` 404 必须停表（清 interval + 清登记），不能每秒空转；
 - 停炉成功提示用「已停炉」标题，不走 showAlert 的默认标题「铸成」；
 - 终态卡片不再渲染「N 个技能」，避免 0 被读成「生成失败」；
@@ -18,7 +21,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INDEX_HTML = (REPO_ROOT / "templates" / "index.html").read_text(encoding="utf-8")
 
-# 轮询实现清单。pollJob 是统一实现（当前尚无调用方，调用方由 #46/#47 迁移）；
+# 轮询实现清单。pollJob 是统一实现（当前尚无调用方，调用方由后续两个迁移 PR 完成）；
 # 两套遗留实现待迁移删除。迁移完成时把名字从这里删掉，下面的计数断言随之收敛到 1。
 LEGACY_POLLERS = (
     "checkStatusForBook",
@@ -55,7 +58,12 @@ def test_poll_job_mode_is_whitelisted():
 
 
 def test_polling_loop_is_not_duplicated():
-    """每个轮询实现只能有一份循环体：复制实现会让请求点/登记点数量超出清单。"""
+    """每个轮询实现只能有一份循环体：复制实现会让请求点/登记点数量超出清单。
+
+    成文约束（流程约束，测试无法自动拦截）：`LEGACY_POLLERS` 只减不增，每迁移
+    一套就删掉一条；后续两个迁移 PR 合入后清单清空，等式收敛为「只有一套轮询」。
+    评审迁移 PR 时以此为准：新增条目、或迁移后不删条目，都应被退回。
+    """
     for name in POLL_IMPLEMENTATIONS:
         assert INDEX_HTML.count(f"function {name}(") == 1, f"{name} 只能有一份定义"
 
