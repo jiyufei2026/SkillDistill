@@ -132,7 +132,11 @@ class SmokeTest(unittest.TestCase):
         deadline = time.time() + JOB_TIMEOUT
         status = None
         while time.time() < deadline:
-            resp = requests.get(f"{BASE_URL}/api/status/{cls_job_id}", timeout=30)
+            resp = requests.get(
+                f"{BASE_URL}/api/status/{cls_job_id}",
+                headers={"Authorization": f"Bearer {self.token}"},
+                timeout=30,
+            )
             self.assertEqual(resp.status_code, 200, resp.text)
             status = resp.json()
             if status["status"] in ("completed", "failed", "stopped"):

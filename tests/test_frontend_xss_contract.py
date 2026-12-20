@@ -8,7 +8,9 @@
 1. `renderMarkdownEnhanced` 里的 `skillMeta.name/description`、章节标题、段落、列表项；
 2. `renderBooks` 里的书名、技能名、失败原因、进度文案；
 3. 旧 `renderMarkdown` 完全不做转义；
-4. `skillId` / `jobId` 直接拼进 `onclick`，内容带单引号就能跳出属性执行脚本。
+4. `skillId` / `jobId` 直接拼进 `onclick`，内容带单引号就能跳出属性执行脚本；
+5. 三个弹窗 helper（`showSuccessModal` / `showErrorModal` / `showConfirmModal`）
+   把入参直接塞 `innerHTML`，上传失败文案与 `/api/status` 的 `status.error` 都能流进来。
 
 文本契约只管「有没有按安全方式拼」，真实浏览器不执行脚本由 PR 里的 Chrome 手工验证
 （`<img src=x onerror=...>` + 带单引号的技能名/章节内容）。
@@ -32,6 +34,13 @@ def _js_block_from(start_marker, end_marker):
     start = INDEX_HTML.index(start_marker)
     end = INDEX_HTML.find(end_marker, start)
     assert end != -1, f"找不到结束标记：{end_marker}"
+    return INDEX_HTML[start:end]
+
+
+def _css_rule(selector):
+    """按选择器切出一条 CSS 规则（到第一个右花括号为止）。"""
+    start = INDEX_HTML.index(f"        {selector} {{")
+    end = INDEX_HTML.index("}", start)
     return INDEX_HTML[start:end]
 
 
@@ -159,3 +168,43 @@ def test_legacy_render_markdown_escapes_first():
     assert body.index("escapeHtml(text)") < body.index(".replace(/^### "), (
         "转义必须发生在标题/加粗等替换之前"
     )
+
+
+MODAL_HELPERS = (
+    # helper 名, 文案节点 id, 文案节点 class
+    ("showSuccessModal", "successMessage", ".success-message"),
+    ("showErrorModal", "errorMessage", ".error-message"),
+    ("showConfirmModal", "confirmMessage", ".confirm-message"),
+)
+
+
+def test_modal_helpers_write_text_not_html():
+    """注入点 5：弹窗文案走 textContent，`<img src=x onerror=...>` 只会显示成字面量。"""
+    assert "innerHTML = message" not in INDEX_HTML, "弹窗入参不能再直塞 innerHTML"
+    for name, message_id, _ in MODAL_HELPERS:
+        body = _js_function(name)
+        assert f"getElementById('{message_id}')" in body, f"{name} 仍要写 #{message_id}"
+        assert "messageEl.textContent = message;" in body, (
+            f"{name} 必须用 textContent 写入入参，不能再拼 HTML"
+        )
+        # 直塞 HTML 的写法一律不许回潮：属性赋值（含 outerHTML）、插入、document.write、
+        # 片段解析、<br> 拼换行——这几种都能把入参解析成 DOM
+        for banned in (
+            ".innerHTML",
+            ".outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "createContextualFragment",
+            "<br>",
+        ):
+            assert banned not in body, f"{name} 不能用 {banned} 拼 HTML"
+        # 标题与按钮行为不变
+        assert "textContent = title" in body, f"{name} 的标题仍按纯文本写入"
+        assert "style.display = 'flex'" in body, f"{name} 仍要打开弹窗"
+
+
+def test_modal_message_styles_preserve_newlines():
+    """textContent 不解析换行，换行靠 CSS white-space: pre-wrap 保住。"""
+    for _, _, selector in MODAL_HELPERS:
+        rule = _css_rule(selector)
+        assert "white-space: pre-wrap" in rule, f"{selector} 必须保留换行"
