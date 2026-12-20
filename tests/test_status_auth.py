@@ -176,10 +176,71 @@ def test_status_allows_admin(client, app_module, dev_login, app_env, phone_facto
         _cleanup_job(app_module, job_id)
 
 
+def test_status_admin_can_read_orphan_without_owner(
+    client, app_module, dev_login, app_env, phone_factory
+):
+    """无归属（legacy）孤儿任务：非管理员 404 且不触发恢复，管理员 200。
+
+    归属解析到不了 owner 时，只有管理员能看；非管理员拿到的仍是「不存在」同响应。
+    """
+    admin_phone = phone_factory()
+    app_env(ADMIN_PHONES=admin_phone)
+    admin_token, _admin = dev_login(phone=admin_phone)
+    job_id = f"s2-status-legacy-{uuid.uuid4()}"
+    output_dir = app_module.OUTPUT_FOLDER / job_id
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "metadata.json").write_text(
+        json.dumps({"source": "book.pdf", "total_skills": 1}), encoding="utf-8"
+    )
+    try:
+        owner_token, _owner = dev_login()
+        resp = client.get(f"/api/status/{job_id}", headers=_headers(owner_token))
+        assert resp.status_code == 404
+        assert app_module.job_store.contains(job_id) is False, "非管理员不得触发孤儿恢复"
+
+        resp = client.get(f"/api/status/{job_id}", headers=_headers(admin_token))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        body = resp.get_json()
+        assert body["status"] == "completed"
+        assert body["filename"] == "book.pdf"
+    finally:
+        _cleanup_job(app_module, job_id)
+
+
+def test_status_db_owner_overrides_metadata(client, app_module, dev_login, db_client):
+    """DB 行 owner=B、metadata owner=A：按 DB 判权（A 404、B 200），不是 metadata 优先。"""
+    token_a, user_a = dev_login()
+    token_b, user_b = dev_login()
+    job_id = f"s2-status-priority-{uuid.uuid4()}"
+    output_dir = app_module.OUTPUT_FOLDER / job_id
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "metadata.json").write_text(
+        json.dumps({"source": "book.pdf", "total_skills": 1, "user_id": user_a["id"]}),
+        encoding="utf-8",
+    )
+    db_client.table("user_skills").insert({
+        "user_id": user_b["id"],
+        "job_id": job_id,
+        "pdf_name": "book.pdf",
+        "skills_count": 1,
+        "status": "completed",
+    }).execute()
+    try:
+        resp = client.get(f"/api/status/{job_id}", headers=_headers(token_a))
+        assert resp.status_code == 404, "metadata 里写着 A，但 DB 行权威，A 不该放行"
+
+        resp = client.get(f"/api/status/{job_id}", headers=_headers(token_b))
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert resp.get_json()["status"] == "completed"
+        assert app_module.job_store.get(job_id)["user_id"] == user_b["id"]
+    finally:
+        _cleanup_job(app_module, job_id)
+        db_client.table("user_skills").delete().eq("job_id", job_id).execute()
+
+
 # ---------------------------------------------------------------------------
 # 结果类路由：管理员放行（本人/他人已在 test_result_routes_auth.py 覆盖）
 # ---------------------------------------------------------------------------
-
 @pytest.fixture
 def admin_token(app_env, phone_factory, dev_login):
     """配置 ADMIN_PHONES 并以该号码登录，返回 (token, user)。"""
