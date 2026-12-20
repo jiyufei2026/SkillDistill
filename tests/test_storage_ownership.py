@@ -24,12 +24,12 @@ from pathlib import Path
 import pytest
 
 
-def _wait_job(client, job_id, timeout=300):
+def _wait_job(client, job_id, headers, timeout=300):
     """轮询任务直到进入终态，返回最后一次状态体。"""
     deadline = time.time() + timeout
     status = None
     while time.time() < deadline:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         status = resp.get_json()
         if status["status"] in ("completed", "failed", "stopped"):
@@ -81,7 +81,7 @@ def test_upload_writes_ownership_into_metadata(client, app_module, dev_login, sm
     job_id = resp.get_json()["job_id"]
 
     try:
-        status = _wait_job(client, job_id)
+        status = _wait_job(client, job_id, headers)
         assert status["status"] == "completed", status
 
         hot_metadata = json.loads(
@@ -279,7 +279,7 @@ def test_status_orphan_restore_keeps_owner_and_respects_tombstone(client, app_mo
 
     try:
         assert not app_module.job_store.contains(job_id)
-        resp = client.get(f"/api/status/{job_id}")  # 仅目录存在，走孤儿恢复
+        resp = client.get(f"/api/status/{job_id}", headers=_auth(token))  # 仅目录存在，走孤儿恢复
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert resp.get_json()["status"] == "completed"
 
@@ -291,7 +291,7 @@ def test_status_orphan_restore_keeps_owner_and_respects_tombstone(client, app_mo
 
         # 已删除（墓碑）的 id 即使目录与 metadata 还在，也不得被 /api/status 复活
         app_module.job_store.delete(job_id)
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=_auth(token))
         assert resp.status_code == 404, resp.get_data(as_text=True)
         assert not app_module.job_store.contains(job_id)
     finally:

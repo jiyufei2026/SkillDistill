@@ -38,7 +38,8 @@ def _delete_job(app_module, job_id):
     app_module.job_store.delete(job_id)
 
 
-def test_status_error_message_is_sanitized(client, app_module):
+def test_status_error_message_is_sanitized(client, app_module, dev_login):
+    headers, user = _auth_headers(dev_login)
     job_id = f"stage3-error-{uuid.uuid4()}"
     _create_job(
         app_module,
@@ -46,9 +47,10 @@ def test_status_error_message_is_sanitized(client, app_module):
         status=FAILED,
         error="Traceback (most recent call last):\n  File \"/srv/app.py\", line 1\nRuntimeError: secret",
         current_step="处理出错",
+        user_id=user["id"],
     )
     try:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         assert resp.status_code == 200
         payload = resp.get_json()
         assert payload["status"] == FAILED
@@ -75,7 +77,7 @@ def test_stop_keeps_stopped_status_after_late_worker_write(client, app_module, d
         assert app_module.job_store.set_status(job_id, COMPLETED, progress=100) is False
         assert app_module.job_store.update(job_id, progress=100) is False
 
-        status = client.get(f"/api/status/{job_id}").get_json()
+        status = client.get(f"/api/status/{job_id}", headers=headers).get_json()
         assert status["status"] == STOPPED
         assert status["progress"] == 40
     finally:
@@ -109,7 +111,7 @@ def test_delete_cancels_worker_waits_and_removes_job(client, app_module, dev_log
     assert app_module.job_store.contains(job_id) is False
     assert app_module.job_store.is_deleted(job_id) is True, "真实任务删除后墓碑应保留"
     assert app_module.job_store.create(job_id, {"status": QUEUED}) is False
-    assert client.get(f"/api/status/{job_id}").status_code == 404
+    assert client.get(f"/api/status/{job_id}", headers=headers).status_code == 404
 
     # 删除后再次写入不抛异常
     assert app_module.job_store.update(job_id, progress=100) is False
@@ -173,7 +175,7 @@ def test_concurrent_uploads_deletes_and_polling(
         deadline = time.time() + 120
         while time.time() < deadline:
             for job_id in job_ids:
-                resp = client.get(f"/api/status/{job_id}")
+                resp = client.get(f"/api/status/{job_id}", headers=headers)
                 if resp.status_code == 404:
                     continue
                 assert resp.status_code == 200, resp.get_data(as_text=True)
@@ -201,7 +203,7 @@ def test_concurrent_uploads_deletes_and_polling(
     # 删除的任务必须从 store 移除，且状态查询为 404
     for job_id in deleted_ids:
         assert app_module.job_store.contains(job_id) is False
-        assert client.get(f"/api/status/{job_id}").status_code == 404
+        assert client.get(f"/api/status/{job_id}", headers=headers).status_code == 404
 
     # 其余任务应到达终态，且之后不再回退
     for job_id in job_ids:
@@ -275,7 +277,7 @@ def test_delete_during_slow_persistence_leaves_no_ghost(
     deadline = time.time() + 30
     progress = 0
     while time.time() < deadline:
-        status = client.get(f"/api/status/{job_id}")
+        status = client.get(f"/api/status/{job_id}", headers=headers)
         assert status.status_code == 200, status.get_data(as_text=True)
         progress = status.get_json().get("progress", 0)
         if progress >= 98:
@@ -306,7 +308,7 @@ def test_delete_during_slow_persistence_leaves_no_ghost(
     ), "原始文件对象残留"
 
     assert app_module.job_store.contains(job_id) is False
-    assert client.get(f"/api/status/{job_id}").status_code == 404
+    assert client.get(f"/api/status/{job_id}", headers=headers).status_code == 404
 
 
 def test_delete_window_does_not_resurrect_job(
@@ -354,7 +356,7 @@ def test_delete_window_does_not_resurrect_job(
     observed = []
     deadline = time.time() + 3
     while thread.is_alive() and time.time() < deadline:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         observed.append(resp.status_code if resp.status_code == 404 else resp.get_json()["status"])
         time.sleep(0.02)
     thread.join(5)
@@ -363,7 +365,7 @@ def test_delete_window_does_not_resurrect_job(
     assert not errors, errors
     assert "completed" not in observed, f"删除窗口内任务被复活: {observed}"
     assert app_module.job_store.contains(job_id) is False
-    assert client.get(f"/api/status/{job_id}").status_code == 404
+    assert client.get(f"/api/status/{job_id}", headers=headers).status_code == 404
 
     # 墓碑：即使残留 metadata 被重建，也不能再恢复
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -372,7 +374,7 @@ def test_delete_window_does_not_resurrect_job(
         encoding="utf-8",
     )
     try:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         assert resp.status_code == 404, resp.get_data(as_text=True)
         assert app_module.job_store.contains(job_id) is False
     finally:
@@ -405,7 +407,7 @@ def test_delete_removes_job_restored_after_snapshot(
 
     def mark_after_status_restore(target_job_id):
         # delete 已经取到 job=None，此时 status 按磁盘 metadata 恢复任务
-        resp = client.get(f"/api/status/{target_job_id}")
+        resp = client.get(f"/api/status/{target_job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert app_module.job_store.contains(target_job_id) is True
         original_mark_deleted(target_job_id)
@@ -416,7 +418,7 @@ def test_delete_removes_job_restored_after_snapshot(
         resp = client.delete(f"/api/delete/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert app_module.job_store.contains(job_id) is False
-        assert client.get(f"/api/status/{job_id}").status_code == 404
+        assert client.get(f"/api/status/{job_id}", headers=headers).status_code == 404
     finally:
         app_module.job_store.delete(job_id)
         shutil.rmtree(output_dir, ignore_errors=True)
@@ -500,7 +502,9 @@ def test_queued_stop_and_delete_leave_no_dirs_or_noise(
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert app_module.job_store.get(stop_job_id)["status"] == STOPPED
         assert not stop_dir.exists(), "stop 不应创建输出目录"
-        assert client.get(f"/api/status/{stop_job_id}").get_json()["status"] == STOPPED
+        assert client.get(
+            f"/api/status/{stop_job_id}", headers=headers
+        ).get_json()["status"] == STOPPED
     finally:
         _delete_job(app_module, stop_job_id)
 
@@ -513,7 +517,7 @@ def test_queued_stop_and_delete_leave_no_dirs_or_noise(
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert app_module.job_store.contains(delete_job_id) is False
         assert not delete_dir.exists(), "delete 应清掉空输出目录"
-        assert client.get(f"/api/status/{delete_job_id}").status_code == 404
+        assert client.get(f"/api/status/{delete_job_id}", headers=headers).status_code == 404
     finally:
         shutil.rmtree(delete_dir, ignore_errors=True)
 
@@ -562,7 +566,7 @@ def test_delete_removes_store_when_s3_cleanup_raises(
     assert resp.status_code == 200, resp.get_data(as_text=True)
     assert app_module.job_store.contains(job_id) is False
     assert app_module.job_store.is_deleted(job_id) is True
-    assert client.get(f"/api/status/{job_id}").status_code == 404
+    assert client.get(f"/api/status/{job_id}", headers=headers).status_code == 404
 
 
 def test_quota_rollback_refunds_once_and_is_independent(app_module, db_client, dev_login):
