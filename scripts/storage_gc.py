@@ -22,10 +22,12 @@ mtime 早于 `--min-age-hours`（默认 24 小时）。
 
 清单里的 `target` 是**打码后**路径（user 段变成 `abcd****wxyz`），不能直接删：
 按 `job_id` + 布局段找回本地真实 owner，要求 `mask_segment(owner)` 与清单里的段
-一致才删，不在清单里还原完整 user_id。目标已不存在视为「已清理」并移除，因此可
-重复运行；坏行（JSON 解析失败、缺 `job_id`）跳过不动、原样保留。该模式不查 DB、
-不受 `--min-age-hours` 影响，但依赖本地目录布局，故只支持本地后端。清单是
-「读-改-写」，别在应用高频删除时并发运行，否则期间新追加的行可能被覆盖。
+一致才删，不在清单里还原完整 user_id。目标确定已不存在才视为「已清理」并移除，
+因此可重复运行；目录 stat/列举失败（权限、IO）属于「无法判断」，记
+`[GC] resolve_unavailable`、计失败并保留条目，不能当成已清理。坏行（JSON 解析
+失败、缺 `job_id`）跳过不动、原样保留。该模式不查 DB、不受 `--min-age-hours`
+影响，但依赖本地目录布局，故只支持本地后端。清单是「读-改-写」，别在应用高频
+删除时并发运行，否则期间新追加的行可能被覆盖。
 
 用法：
     USE_LOCAL_STORAGE=true LOCAL_DATA_DIR=/var/lib/skilldistill \
@@ -37,6 +39,7 @@ mtime 早于 `--min-age-hours`（默认 24 小时）。
 import argparse
 import json
 import os
+import stat
 import sys
 import time
 from datetime import datetime
@@ -235,52 +238,98 @@ def _read_failures(path: Path) -> Tuple[List[dict], List[str]]:
     return entries, bad
 
 
-def _job_owner_dirs(root: Path, layout: str, job_id: str) -> List[Path]:
-    """`<root>/<layout>/*/<job_id>` 里真实存在的 owner 目录，按名字排序。"""
-    base = root / layout
-    if not base.is_dir():
-        return []
+def _path_kind(path: Path) -> str:
+    """路径三态：`dir` / `absent`（确定不存在）/ `unknown`（stat 失败，无法判断）。
+
+    不能用 `Path.is_dir()`：它把 `OSError` 吞成 `False`，权限不足的目录会被
+    判成「不存在」，条目随后被当成已清理移除，对象就成了无痕孤儿。
+    """
     try:
-        return [d for d in sorted(base.iterdir()) if (d / job_id).is_dir()]
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
     except OSError:
-        return []
+        return "unknown"
+    return "dir" if stat.S_ISDIR(mode) else "absent"
 
 
-def _resolve_targets(root: Path, entry: dict) -> List[Tuple[str, str]]:
-    """把一条清单记录还原成 `(op, target)` 列表，op 为 `delete` 或 `prefix`。
+def _job_owner_dirs(
+    root: Path, layout: str, job_id: str, masked_owner: Optional[str] = None
+) -> Tuple[List[Path], bool]:
+    """`<root>/<layout>/*/<job_id>` 的 owner 目录；返回 (命中列表, 是否无法判断)。
+
+    `masked_owner` 给定时只保留打码段一致的 owner（非 3/4 段 target 的兜底不传，
+    见 `_resolve_targets`）。列举或 stat 失败一律报「无法判断」，由调用方计失败并
+    保留条目，不能退化成「已清理」。
+    """
+    base = root / layout
+    kind = _path_kind(base)
+    if kind == "absent":
+        return [], False
+    if kind == "unknown":
+        return [], True
+    try:
+        owner_dirs = sorted(base.iterdir())
+    except OSError:
+        return [], True
+
+    found: List[Path] = []
+    unknown = False
+    for owner_dir in owner_dirs:
+        if masked_owner is not None and mask_segment(owner_dir.name) != masked_owner:
+            continue
+        kind = _path_kind(owner_dir / job_id)
+        if kind == "unknown":
+            unknown = True
+        elif kind == "dir":
+            found.append(owner_dir)
+    return found, unknown
+
+
+def _resolve_targets(root: Path, entry: dict) -> Tuple[List[Tuple[str, str]], bool]:
+    """把一条清单记录还原成 `((op, target) 列表, 是否无法判断)`。
 
     `target` 的 user 段是打码值，只能做反查校验：按 `job_id` 找到本地真实 owner
     后，要求 `mask_segment(owner)` 与清单里的段一致才删，避免撞车时删到别人的
-    对象。返回空列表表示目标已不存在。
+    对象。空列表 + `False` 表示确定目标已不存在；`True` 表示有目录读不了、
+    不能判断，调用方必须计失败并保留条目。
     """
     target = str(entry.get("target") or "")
     job_id = str(entry.get("job_id"))
     parts = target.split("/")
+    unresolved = False
 
     if len(parts) in (3, 4) and parts[0] in LAYOUT_PREFIXES:
         layout, masked_owner = parts[0], parts[1]
-        prefixes = [
-            f"{layout}/{d.name}/{job_id}"
-            for d in _job_owner_dirs(root, layout, job_id)
-            if mask_segment(d.name) == masked_owner
-        ]
+        dirs, unknown = _job_owner_dirs(root, layout, job_id, masked_owner)
+        prefixes = [f"{layout}/{d.name}/{job_id}" for d in dirs]
         if len(parts) == 4:
-            return [("delete", f"{prefix}/{parts[3]}") for prefix in prefixes]
-        return [("prefix", prefix) for prefix in prefixes]
+            return [("delete", f"{prefix}/{parts[3]}") for prefix in prefixes], unknown
+        return [("prefix", prefix) for prefix in prefixes], unknown
 
     # target 不可解析（批量按键删除失败记的是 `keys=N`，没有 key 名）：退回
-    # 「按 job_id 删整个前缀」，这是应用原本就会尝试的动作。
-    return [
-        ("prefix", f"{layout}/{d.name}/{job_id}")
-        for layout in LAYOUT_PREFIXES
-        for d in _job_owner_dirs(root, layout, job_id)
-    ]
+    # 「两布局 × 所有同 job_id 的 owner 目录」删前缀，这条路不做打码比对。
+    targets: List[Tuple[str, str]] = []
+    for layout in LAYOUT_PREFIXES:
+        dirs, unknown = _job_owner_dirs(root, layout, job_id)
+        unresolved = unresolved or unknown
+        targets.extend(("prefix", f"{layout}/{d.name}/{job_id}") for d in dirs)
+    return targets, unresolved
 
 
 def _retry_entry(storage, root: Path, entry: dict) -> List[Tuple[str, str]]:
     """重试一条清单记录；返回仍失败的目标列表，空列表即清理成功。"""
+    targets, unresolved = _resolve_targets(root, entry)
     failures: List[Tuple[str, str]] = []
-    for op, target in _resolve_targets(root, entry):
+    if unresolved:
+        # 目录不可读 ≠ 已清理：条目保留，交给下次重试或人工排查
+        print(
+            f"[GC] resolve_unavailable job={entry.get('job_id')} "
+            f"target={entry.get('target')}"
+        )
+        failures.append((str(entry.get("target") or entry.get("job_id")), "resolve_unavailable"))
+
+    for op, target in targets:
         try:
             if op == "delete":
                 report = storage.delete([validate_key(target)])
@@ -312,6 +361,18 @@ def _write_failures(path: Path, entries: List[dict], bad: List[str]) -> None:
         print(f"[GC] failures_file_unwritable error={type(e).__name__}")
 
 
+def _retry_count(entry: dict) -> int:
+    """读 `retry_count`：清单被写坏成非数字时按 0 处理并记日志，不中断整轮。"""
+    raw = entry.get("retry_count")
+    if raw is None:
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        print(f"[GC] retry_count_invalid job={entry.get('job_id')} value={str(raw)[:32]!r}")
+        return 0
+
+
 def _retry_failures(apply: bool, root: Path) -> int:
     """重试失败清单：成功即移除，失败保留并累加 `retry_count`。"""
     # 与 app.py `_storage_failures_path` 同一路径
@@ -337,7 +398,7 @@ def _retry_failures(apply: bool, root: Path) -> int:
             continue
 
         failed += 1
-        entry["retry_count"] = int(entry.get("retry_count") or 0) + 1
+        entry["retry_count"] = _retry_count(entry) + 1
         entry["last_retry_at"] = datetime.now().isoformat(timespec="seconds")
         remaining.append(entry)
         target_text, error_text = errors[0]
