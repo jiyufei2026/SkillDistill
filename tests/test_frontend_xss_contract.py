@@ -187,8 +187,16 @@ def test_modal_helpers_write_text_not_html():
         assert "messageEl.textContent = message;" in body, (
             f"{name} 必须用 textContent 写入入参，不能再拼 HTML"
         )
-        # 直塞式赋值、insertAdjacentHTML、<br> 拼换行一律不许回潮
-        for banned in (".innerHTML", "insertAdjacentHTML", "<br>"):
+        # 直塞 HTML 的写法一律不许回潮：属性赋值（含 outerHTML）、插入、document.write、
+        # 片段解析、<br> 拼换行——这几种都能把入参解析成 DOM
+        for banned in (
+            ".innerHTML",
+            ".outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "createContextualFragment",
+            "<br>",
+        ):
             assert banned not in body, f"{name} 不能用 {banned} 拼 HTML"
         # 标题与按钮行为不变
         assert "textContent = title" in body, f"{name} 的标题仍按纯文本写入"
