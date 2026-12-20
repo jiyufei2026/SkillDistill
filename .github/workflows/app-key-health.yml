@@ -1,0 +1,44 @@
+name: App Key Health
+
+# 手动触发的「钥匙体检」：确认 App ID、安装与私钥三者仍然配对。
+# 唯一入口是 workflow_dispatch：本流程消耗私钥，不能挂在 push / pull_request 上被动跑。
+on:
+  workflow_dispatch:
+
+# 只读仓库内容，不申请多余权限；本流程不写仓库
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 校验 App 私钥与安装
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 用私钥换取安装令牌
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: "6306920"
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: 查询安装可见的仓库
+        env:
+          # 令牌只走环境变量，不进命令行参数也不回显；全程不用 curl -v、不用 set -x
+          TOKEN: ${{ steps.app-token.outputs.token }}
+          EXPECTED: jiyufei2026/SkillDistill
+        run: |
+          set -euo pipefail
+          body=$(curl -sS --fail-with-body \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $TOKEN" \
+            https://api.github.com/installation/repositories)
+          total=$(printf '%s' "$body" | jq -r '.total_count')
+          names=$(printf '%s' "$body" | jq -r '.repositories[].full_name')
+          echo "total_count=$total"
+          if [ -n "$names" ]; then printf '%s\n' "$names"; fi
+          # 期望恰好 1 个仓库且就是本仓库；否则以非零退出码失败并打印实际值
+          if [ "$total" != "1" ] || [ "$names" != "$EXPECTED" ]; then
+            echo "::error::配对失败：期望 total_count=1、仓库 $EXPECTED，实际 total_count=${total:-<空>}、仓库=${names:-<空>}"
+            exit 1
+          fi
