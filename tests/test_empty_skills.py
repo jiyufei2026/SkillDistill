@@ -81,6 +81,19 @@ def _wait_skill_row(db_client, job_id, timeout=10):
     return []
 
 
+def _wait_user_settled(db_client, user_id, timeout=5):
+    """成功路径先发布 completed、之后才 `_commit_quota`：计次晚几毫秒落库。
+    与 `_wait_skill_row` 同一手法，等到 total_tasks_used 落库或超时返回最后一行
+    （CI run 50614066852 就是抢在结算前读到 total_tasks_used=0）。
+    """
+    deadline = time.time() + timeout
+    row = _user_row(db_client, user_id)
+    while time.time() < deadline and row["total_tasks_used"] != 1:
+        time.sleep(0.02)
+        row = _user_row(db_client, user_id)
+    return row
+
+
 @pytest.fixture
 def upload_spy(app_module, monkeypatch):
     """记录 upload_job_outputs 是否被调用（0 技能时不应触发任何对象存储上传）。"""
@@ -255,8 +268,34 @@ def test_normal_pdf_still_completes(client, dev_login, small_pdf, db_client):
         assert len(rows) == 1
         assert rows[0]["skills_count"] >= 1
 
-        row = _user_row(db_client, user["id"])
+        row = _wait_user_settled(db_client, user["id"])
         assert row["remaining_tasks"] == 9
         assert row["total_tasks_used"] == 1
+    finally:
+        client.delete(f"/api/delete/{job_id}", headers=headers)
+
+
+def test_completed_terminal_settles_usage_after_wait(
+    client, app_module, dev_login, small_pdf, db_client, monkeypatch
+):
+    """终态先可见、计次后落库：把计次放慢后，等待仍必须结算为 1（回归 50614066852）。"""
+    real_record = app_module._record_task_used
+
+    def _slow_record(client_, user_id):
+        time.sleep(0.4)  # 生产窗口 = 一次台账 fsync + 一次条件更新，这里放大到必现
+        return real_record(client_, user_id)
+
+    monkeypatch.setattr(app_module, "_record_task_used", _slow_record)
+
+    token, user = dev_login()
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = _upload(client, headers, small_pdf, "race-settle.pdf")
+    job_id = resp.get_json()["job_id"]
+
+    try:
+        status = _wait_terminal(client, job_id, headers, timeout=120)
+        assert status["status"] == "completed", status
+        row = _wait_user_settled(db_client, user["id"])
+        assert row["total_tasks_used"] == 1, "终态已可见，但配额始终没计次"
     finally:
         client.delete(f"/api/delete/{job_id}", headers=headers)
