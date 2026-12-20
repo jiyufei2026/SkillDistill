@@ -1,8 +1,10 @@
 name: Push Patch
 
 # 补丁代推：没有 GitHub 凭据的沙箱把 `git diff` 文本交上来，由 App 安装令牌
-# 代推一个新分支并开 PR。唯一入口是 workflow_dispatch——不响应 push、
-# 不响应 pull_request / pull_request_target，PR 无法触发本流程。
+# 代推一个新分支并开 PR。入口有两个：workflow_dispatch（人点按钮）与
+# repository_dispatch（沙箱调 POST /repos/{owner}/{repo}/dispatches，event_type=deliver-patch）——
+# 不响应 push、不响应 pull_request / pull_request_target，PR 无法触发本流程。
+# 两个入口共用同一套 job 主体：dispatch 从 client_payload 取字段，与 inputs 同名。
 # 边界：App 只有 Contents 写、Pull requests 写，没有 Workflows 写权限，
 # 因此本流程只能推普通代码文件，动不了 .github/workflows/（下方有主动拦截）。
 on:
@@ -33,13 +35,16 @@ on:
         description: "提交信息；留空则用 PR 标题，须以 fix:/test:/docs:/ci:/refactor: 开头"
         required: false
         type: string
+  # 沙箱入口：只需 Contents 写权限，不需要 actions: write，agent 可直接投递补丁
+  repository_dispatch:
+    types: [deliver-patch]
 
 # 推分支用的是 App 安装令牌，GITHUB_TOKEN 只需要读
 permissions:
   contents: read
 
 concurrency:
-  group: push-patch-${{ inputs.branch }}
+  group: push-patch-${{ github.event.client_payload.branch || inputs.branch }}
   cancel-in-progress: false
 
 jobs:
@@ -48,14 +53,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      BRANCH: ${{ inputs.branch }}
-      BASE_REF: ${{ inputs.base_ref }}
-      PR_TITLE: ${{ inputs.pr_title }}
-      PR_BODY: ${{ inputs.pr_body }}
-      PATCH_BODY: ${{ inputs.patch }}
-      COMMIT_MESSAGE: ${{ inputs.commit_message }}
+      # dispatch 取 client_payload、按钮取 inputs，两边字段同名，共用下文同一套步骤
+      BRANCH: ${{ github.event.client_payload.branch || inputs.branch }}
+      BASE_REF: ${{ github.event.client_payload.base_ref || inputs.base_ref || 'feature/local-storage' }}
+      PR_TITLE: ${{ github.event.client_payload.pr_title || inputs.pr_title }}
+      PR_BODY: ${{ github.event.client_payload.pr_body || inputs.pr_body }}
+      PATCH_BODY: ${{ github.event.client_payload.patch || inputs.patch }}
+      COMMIT_MESSAGE: ${{ github.event.client_payload.commit_message || inputs.commit_message }}
       MAX_PATCH_BYTES: "60000"
     steps:
+      - name: 校验 client_payload（仅 repository_dispatch）
+        if: github.event_name == 'repository_dispatch'
+        env:
+          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+        run: |
+          set -euo pipefail
+          # dispatch 载荷没有 schema 校验，类型不对（对象/数字/缺失）会让上游表达式静默变成空串或 JSON 片段，先按结构卡死
+          if ! jq -e 'type == "object"
+              and (.patch | type == "string" and length > 0)
+              and (.branch | type == "string" and length > 0)
+              and (.pr_title | type == "string" and length > 0)
+              and ([.base_ref, .pr_body, .commit_message] | map(select(. != null) | type) | all(. == "string"))
+            ' <<< "$PAYLOAD" >/dev/null; then
+            echo "::error::client_payload 不合规：patch / branch / pr_title 必填且须为非空字符串，base_ref / pr_body / commit_message 可选但须为字符串"
+            exit 1
+          fi
+
       - name: 校验输入（分支名、基线、补丁体积与内容）
         run: |
           set -euo pipefail
@@ -88,7 +111,8 @@ jobs:
       - name: 检出基线（不把 GITHUB_TOKEN 留在本地配置里）
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.base_ref }}
+          # with: 里用不了 env 上下文，这里重复一次取值表达式，与上面 BASE_REF 保持一致
+          ref: ${{ github.event.client_payload.base_ref || inputs.base_ref || 'feature/local-storage' }}
           persist-credentials: false
           fetch-depth: 1
 
