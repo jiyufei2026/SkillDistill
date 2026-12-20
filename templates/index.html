@@ -4363,7 +4363,8 @@
             const token = localStorage.getItem('authToken');
             if (token) {
                 try {
-                    const response = await authFetch('/api/user/skills');
+                    // 首屏静默：token 过期只清登录态，不弹提示
+                    const response = await authFetch('/api/user/skills', { quiet: true });
                     if (!response) throw new Error('登录状态已失效');
                     const data = await response.json();
                     if (data.success && data.skills) {
@@ -6533,9 +6534,7 @@
                 if (authToken) {
                     await fetch('/api/auth/logout', {
                         method: 'POST',
-                        headers: {
-                            'Authorization': `Bearer ${authToken}`
-                        }
+                        headers: authHeaders()
                     });
                 }
             } catch (error) {

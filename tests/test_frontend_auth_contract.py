@@ -21,6 +21,7 @@ AUTHED_ROUTES = (
     "/api/user/skills",
     "/api/user/status",
     "/api/featured-skills",
+    "/download/", "/api/stop/", "/api/delete/", "/api/metadata/", "/api/skill/",
 )
 
 
@@ -44,8 +45,8 @@ def test_auth_headers_only_adds_token_when_present():
     body = _js_block_from("function authHeaders(", "async function authFetch(")
     assert "if (authToken)" in body, "authHeaders 必须先判断是否已登录"
     assert "headers['Authorization'] = `Bearer ${authToken}`" in body
-    assert INDEX_HTML.count("'Authorization'] = `Bearer ${authToken}`") == 1, (
-        "Bearer 头只能由 authHeaders 拼装一处，别处手拼会漏掉未登录分支"
+    assert INDEX_HTML.count("Bearer ${authToken}") == 1, (
+        "Bearer 只能在 authHeaders 拼一次，冒号写法（headers: { 'Authorization': `Bearer ...` }）也算手拼"
     )
 
 
@@ -58,6 +59,8 @@ def test_auth_fetch_reuses_auth_headers():
         "401/403 分支要保持"
     )
     assert "return null" in body, "鉴权失败返回 null，调用方据此停表"
+    assert "authFetch('/api/user/skills', { quiet: true })" in _js_function("loadData"), "首屏 loadData 必须 quiet"
+    assert "quiet: true" in _js_function("checkUserStatus"), "首屏 token 校验必须 quiet"
 
 
 def test_authed_routes_go_through_auth_fetch():
