@@ -47,11 +47,11 @@ def _upload(client, headers, pdf_bytes, filename):
     )
 
 
-def _wait_terminal(client, job_id, timeout=120):
+def _wait_terminal(client, job_id, headers, timeout=120):
     deadline = time.time() + timeout
     status = None
     while time.time() < deadline:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         status = resp.get_json()
         if status["status"] in ("completed", "failed", "stopped"):
@@ -109,7 +109,7 @@ def test_no_text_pdf_fails_without_artifacts(
     assert body["remaining_tasks"] == 9, "上传时应先预占一次配额"
 
     try:
-        status = _wait_terminal(client, job_id)
+        status = _wait_terminal(client, job_id, headers)
 
         assert status["status"] == "failed", status
         assert status["reason"] == app_module.EMPTY_SKILLS_REASON_NO_TEXT
@@ -180,7 +180,7 @@ def test_text_pdf_with_zero_skills_fails(
     job_id = resp.get_json()["job_id"]
 
     try:
-        status = _wait_terminal(client, job_id)
+        status = _wait_terminal(client, job_id, headers)
 
         assert status["status"] == "failed", status
         assert status["reason"] == app_module.EMPTY_SKILLS_REASON_NO_SKILLS
@@ -237,7 +237,7 @@ def test_normal_pdf_still_completes(client, dev_login, small_pdf, db_client):
     job_id = resp.get_json()["job_id"]
 
     try:
-        status = _wait_terminal(client, job_id, timeout=300)
+        status = _wait_terminal(client, job_id, headers, timeout=300)
 
         assert status["status"] == "completed", status
         assert status.get("download_url")

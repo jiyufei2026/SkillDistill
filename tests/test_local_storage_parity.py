@@ -10,12 +10,12 @@ import io
 import time
 
 
-def _wait_job(client, job_id, timeout=300):
+def _wait_job(client, job_id, headers, timeout=300):
     """轮询任务直到进入终态，返回最后一次状态体。"""
     deadline = time.time() + timeout
     status = None
     while time.time() < deadline:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         status = resp.get_json()
         if status["status"] in ("completed", "failed", "stopped"):
@@ -45,7 +45,7 @@ def test_upload_persists_skill_usage_and_quota(client, dev_login, small_pdf, db_
     job_id = resp.get_json()["job_id"]
 
     try:
-        status = _wait_job(client, job_id)
+        status = _wait_job(client, job_id, headers)
         assert status["status"] == "completed", status
 
         after = db_client.table("users").select("*").eq("id", user_id).execute().data
