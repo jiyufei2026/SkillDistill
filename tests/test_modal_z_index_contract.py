@@ -17,6 +17,32 @@ INDEX_HTML = (REPO_ROOT / "templates" / "index.html").read_text(encoding="utf-8"
 
 TOAST_MODALS = ("success-modal", "error-modal", "confirm-modal")
 
+# 去掉注释再切规则：CSS 注释里也出现过 `.auth-modal` 字样，留着会被误当成选择器
+STYLE_CSS = re.sub(
+    r"/\*.*?\*/",
+    "",
+    "".join(re.findall(r"<style>(.*?)</style>", INDEX_HTML, re.S)),
+    flags=re.S,
+)
+CSS_RULE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+
+
+def _auth_modal_z_index_declarations():
+    r"""列出所有给 `.auth-modal` 声明 z-index 的规则（选择器, 取值）。
+
+    选择器按 `(?![\w-])` 卡住，只认 `.auth-modal` 与它的复合选择器
+    （如 `.auth-modal.active`），排除 `.auth-modal-backdrop` 这类派生元素。
+    """
+    found = []
+    for selector, body in CSS_RULE.findall(STYLE_CSS):
+        parts = [part.strip() for part in selector.split(",")]
+        if not any(re.match(r"\.auth-modal(?![\w-])", part) for part in parts):
+            continue
+        value = re.search(r"z-index:\s*(-?\d+)", body)
+        if value:
+            found.append((selector.strip(), int(value.group(1))))
+    return found
+
 
 def _z_index(class_name):
     """取某个弹窗类基础规则里的 z-index（跳过 -backdrop / -container 等派生规则）。"""
@@ -38,3 +64,19 @@ def test_progress_modal_stays_above_toast_modals():
     """进度弹窗仍是提示弹窗之上的临时层，修提示层级时不能把它压下去。"""
     toast_top = max(_z_index(name) for name in TOAST_MODALS)
     assert _z_index("progress-modal") > toast_top, "进度弹窗不能被提示弹窗盖住"
+
+
+def test_auth_modal_z_index_declared_once():
+    """`.auth-modal` 的 z-index 只能声明一处，取值必须唯一。
+
+    `_z_index` 只读第一条匹配到的规则；若后面再补一条更高特异性的规则
+    （例如 `.auth-modal.active { z-index: 20000 }`），测试仍读旧值保持绿，
+    浏览器却按层叠顺序用新值，登录时「验证码已发送」被压住的问题会原样复现。
+    所以这里不计较具体数值，只钉住「不许出现第二个声明」。
+    """
+    declarations = _auth_modal_z_index_declarations()
+    assert len(declarations) == 1, (
+        f".auth-modal 的 z-index 只允许声明一处，实际 {len(declarations)} 处：{declarations}"
+        "；多一处就能用更高特异性规则绕过上面的层级契约"
+    )
+
