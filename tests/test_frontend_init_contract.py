@@ -31,7 +31,9 @@ def test_start_status_polling_is_defined_before_use():
     """轮询入口有定义（函数声明会提升，调用点在源码里可以更早），且接到卡片进度模式上。"""
     assert "function startStatusPolling(" in INDEX_HTML, "startStatusPolling 必须定义"
     body = _js_function("startStatusPolling")
-    assert "checkStatusForBook(jobId)" in body, "startStatusPolling 必须复用 checkStatusForBook"
+    assert "pollJob(jobId, { mode: 'silent' })" in body, (
+        "startStatusPolling 必须复用 pollJob 的静默模式"
+    )
     assert "startStatusPolling(book.jobId)" in INDEX_HTML, "loadData 仍需为处理中任务启动轮询"
 
 
@@ -94,7 +96,7 @@ def test_load_user_skills_starts_polling_for_processing_books():
         "loadUserSkills 要筛出 processing 记录启动轮询"
     )
     assert "startStatusPolling(book.jobId)" in body, (
-        "首屏 processing 记录必须复用 startStatusPolling（即 checkStatusForBook）启动轮询"
+        "首屏 processing 记录必须复用 startStatusPolling（即 pollJob 的 silent 模式）启动轮询"
     )
     assert body.index("renderBooks()") < body.index("startStatusPolling(book.jobId)"), (
         "先渲染再启动轮询，避免轮询回调找不到卡片"

@@ -21,10 +21,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INDEX_HTML = (REPO_ROOT / "templates" / "index.html").read_text(encoding="utf-8")
 
-# 轮询实现清单。pollJob 是统一实现（当前尚无调用方，调用方由后续两个迁移 PR 完成）；
-# 两套遗留实现待迁移删除。迁移完成时把名字从这里删掉，下面的计数断言随之收敛到 1。
+# 轮询实现清单。pollJob 是统一实现（首屏恢复已迁移到它的 silent 模式）；
+# 上传后那套遗留实现待迁移删除。迁移完成时把名字从这里删掉，下面的计数断言随之收敛到 1。
 LEGACY_POLLERS = (
-    "checkStatusForBook",
     "checkStatusForBookWithoutModal",
 )
 POLL_IMPLEMENTATIONS = ("pollJob",) + LEGACY_POLLERS
@@ -116,13 +115,27 @@ def test_mark_job_stopped_is_single_terminal_sink():
 
 
 def test_poll_job_stops_polling_on_404():
-    """pollJob 收到 404 必须停表：清 interval + 清登记，不能每秒空转。"""
+    """404 收口：落 failed 终态、写对原因、进度归零、停表，且只有 notify 才弹窗。"""
     body = _js_function("pollJob")
     marker = body.index("includes('404')")
     branch = body[marker:]
 
     assert "clearInterval(intervalId)" in branch, "404 分支必须 clearInterval"
     assert "delete statusCheckIntervals[jobId]" in branch, "404 分支必须清掉定时器登记"
+
+    assert "myBooks[bookIndex].status = 'failed'" in branch, "404 必须把卡片刷成 failed"
+    assert "myBooks[bookIndex].error = '任务状态丢失（服务器可能已重启），请重新上传文件'" in branch, (
+        "404 的错误原因文案不能漂移，用户据此判断要不要重传"
+    )
+    assert "myBooks[bookIndex].progress = 0" in branch, "404 必须把进度归零，否则卡片停在半截"
+    assert "saveData()" in branch and "renderBooks()" in branch, "落失败态后要持久化并重渲染"
+
+    # 弹窗必须被 if (notify) 包住：silent 模式（首屏恢复）不得弹
+    guarded = branch[branch.index("if (notify)"):]
+    assert "showAlert(" in guarded, "404 的错误弹窗不能丢"
+    assert "}" not in guarded[:guarded.index("showAlert(")], (
+        "showAlert 必须在 if (notify) 块内，silent 模式不得弹窗"
+    )
 
 
 def test_stop_success_alert_uses_stopped_title():
