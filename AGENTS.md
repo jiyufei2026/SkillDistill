@@ -27,6 +27,11 @@ DEV_MODE=false python3 app.py
 ```
 应用监听 5000 端口。
 
+## 环境准备（每个新沙箱第一条命令）
+- 执行 `git config --global fetch.prune true`。
+- 作用：fetch/pull 时自动清掉远端已删分支的本地引用，避免平台按本地 ref 把已删分支恢复。
+- 与既有规范的关系：仍需「先删本地、再删远端、最后 prune」，prune 只是兜底。
+
 ## 核心文件结构
 - `app.py` - Flask 主应用 (路由、认证、任务管理、S3 持久化、日志安全输出)
 - `src/pdf_to_skills.py` - PDF 提取、语义密度分析、知识融合、Skill 生成
