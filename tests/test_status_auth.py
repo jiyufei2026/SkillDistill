@@ -4,9 +4,9 @@
 - `test_result_routes_auth.py` 覆盖结果类四路由的 401/403/本人 200，这里只补「管理员放行」
   这个此前没有用例的空档。
 - `test_job_control_auth.py` 覆盖 stop/delete 的 401/404 与管理员；这里不重复。
-- `/api/status/<job_id>` 当前完全没有鉴权：不带 token 也能读到任意任务状态。期望矩阵
-  先按 API 契约写成用例，用 `xfail(strict=True)` 钉住——S2-B 落地后 strict 会把这些
-  用例变成 XPASS 失败，正好提醒摘掉标记；在此之前它们不会挡住 CI。
+- `/api/status/<job_id>` 已于 S2-B 加上归属校验：未带 token / token 无效 401，他人任务
+  与不存在任务返回完全相同的 404，本人 200，管理员放行。归属按「内存 → DB 行 →
+  磁盘 metadata」三级解析（服务重启后的孤儿任务也认主），DB 不可用回 503。
 - verify-code 生产分支（过期 / 3 次上限 / 一次性消费）此前无覆盖：走真实的发码→校验
   流程，只把短信发送函数换成桩，不直接改内部字典。
 """
@@ -20,13 +20,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-
-S2B_REASON = "S2-B 待修：/api/status 当前未鉴权"
-
-# /api/status 未带 token / token 无效 / 他人任务，三条都等 S2-B 修完再摘 xfail
-xfail_status_auth = pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason=S2B_REASON
-)
 
 
 def _headers(token):
@@ -92,7 +85,6 @@ def _cleanup_local(user_id, job_id):
 # /api/status/<job_id> 鉴权矩阵
 # ---------------------------------------------------------------------------
 
-@xfail_status_auth
 def test_status_requires_token(client, app_module, dev_login):
     """未带 token / token 无效都必须 401，且不能返回任务内容。"""
     _token, user = dev_login()
@@ -100,29 +92,47 @@ def test_status_requires_token(client, app_module, dev_login):
     try:
         resp = client.get(f"/api/status/{job_id}")
         assert resp.status_code == 401
+        assert "book.pdf" not in resp.get_data(as_text=True)
 
         resp = client.get(f"/api/status/{job_id}", headers=_headers("not-a-real-token"))
         assert resp.status_code == 401
-    finally:
-        _cleanup_job(app_module, job_id)
-
-
-@xfail_status_auth
-def test_status_rejects_other_user(client, app_module, dev_login):
-    """他人任务返回 403，且响应里不得出现任务内容。"""
-    _token_a, user_a = dev_login()
-    token_b, _user_b = dev_login()
-    job_id = _create_processing_job(app_module, f"s2-status-403-{uuid.uuid4()}", user_a["id"])
-    try:
-        resp = client.get(f"/api/status/{job_id}", headers=_headers(token_b))
-        assert resp.status_code == 403
         assert "book.pdf" not in resp.get_data(as_text=True)
     finally:
         _cleanup_job(app_module, job_id)
 
 
+def test_status_rejects_other_user(client, app_module, dev_login):
+    """他人任务返回 404（与不存在同响应），且响应里不得出现任务内容。"""
+    _token_a, user_a = dev_login()
+    token_b, _user_b = dev_login()
+    job_id = _create_processing_job(app_module, f"s2-status-403-{uuid.uuid4()}", user_a["id"])
+    try:
+        resp = client.get(f"/api/status/{job_id}", headers=_headers(token_b))
+        assert resp.status_code == 404
+        assert "book.pdf" not in resp.get_data(as_text=True)
+    finally:
+        _cleanup_job(app_module, job_id)
+
+
+def test_status_other_job_matches_unknown_job(client, app_module, dev_login):
+    """他人任务与不存在任务必须逐字节一致：状态码、响应体都不能有差别。"""
+    _token_a, user_a = dev_login()
+    token_b, _user_b = dev_login()
+    job_id = _create_processing_job(app_module, f"s2-status-same-{uuid.uuid4()}", user_a["id"])
+    missing_id = f"s2-status-missing-{uuid.uuid4()}"
+    try:
+        other = client.get(f"/api/status/{job_id}", headers=_headers(token_b))
+        missing = client.get(f"/api/status/{missing_id}", headers=_headers(token_b))
+
+        assert other.status_code == missing.status_code == 404
+        assert other.get_data() == missing.get_data(), "他人任务与不存在任务的响应体不一致"
+        assert other.get_json() == {"error": "Job not found"}
+    finally:
+        _cleanup_job(app_module, job_id)
+
+
 def test_status_unknown_job_returns_404(client, dev_login):
-    """已登录用户查不存在的任务返回 404（与「存在但无权」区分开）。"""
+    """已登录用户查不存在的任务返回 404（与「他人任务」同响应，见上一条）。"""
     token, _user = dev_login()
 
     resp = client.get(
@@ -151,11 +161,7 @@ def test_status_allows_owner(client, app_module, dev_login):
 
 
 def test_status_allows_admin(client, app_module, dev_login, app_env, phone_factory):
-    """管理员可查看他人任务状态（与结果类路由的管理员放行同口径）。
-
-    这条不加 xfail：当前无鉴权所以今天恒过，但它是 S2-B 的护栏——一旦 status 加了
-    归属校验却漏掉管理员分支，这里会直接失败。
-    """
+    """管理员可查看他人任务状态（与结果类路由的管理员放行同口径）。"""
     _owner_token, owner = dev_login()
     admin_phone = phone_factory()
     app_env(ADMIN_PHONES=admin_phone)

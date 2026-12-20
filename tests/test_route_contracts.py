@@ -13,7 +13,7 @@
 | `/api/user/status` | GET | 是 | 200 | 400 未提供 token、401 无效 token | success, user{id,phone,remaining_tasks,total_tasks_used} | 2.1 |
 | `/api/user/skills` | GET | 是 | 200 | 400 未提供 token、401 无效 token | success, skills[].job_id/pdf_name/skills_count/status | 2.2 |
 | `/api/upload` | POST | 是 | 200 | 401 未认证、403 配额、400 无文件/格式 | job_id, status=queued, message, remaining_tasks | 3.1 |
-| `/api/status/<job_id>` | GET | 否 | 200 | 404 任务不存在 | job_id, status, progress, current_step, filename, download_url, error | 3.2 |
+| `/api/status/<job_id>` | GET | 是 | 200 | 401 未认证、404 不存在/非本人 | job_id, status, progress, current_step, filename, download_url, error | 3.2 |
 | `/api/stop/<job_id>` | POST | 是 | 200 | 401 未认证、404 不存在/非本人、400 状态不允许 | success, job_id | 3.3 |
 | `/api/delete/<job_id>` | DELETE | 是 | 200 | 401 未认证、404 不存在/非本人 | job_id, message | 3.4 |
 | `/download/<job_id>` | GET | 是 | 200 JSON 或 ZIP 流 | 401、403、404、400 未完成 | download_url, filename | 4.1 |
@@ -543,19 +543,31 @@ def test_upload_rejects_epub_without_side_effects(client, app_module, dev_login)
 
 
 def test_status_contract(client, app_module, dev_login):
-    """GET /api/status/<job_id>：无需 token；404 不存在；200 返回进度字段。"""
-    # 未认证：公开路由，未知 id 直接 404 而非 401
+    """GET /api/status/<job_id>：401 未认证；404 不存在/非本人；200 返回进度字段。"""
+    # 未认证：401，且未知 id 也不能借响应差异探测任务是否存在
     unknown = _new_job_id("status-unknown")
     resp = client.get(f"/api/status/{unknown}")
+    assert resp.status_code == 401
+    assert resp.get_json()["error"] == "Authentication required"
+
+    token, user = dev_login()
+    # 已认证但任务不存在：404
+    resp = client.get(f"/api/status/{unknown}", headers=_auth(token))
     assert resp.status_code == 404
     assert resp.get_json()["error"] == "Job not found"
 
-    token, user = dev_login()
     job_id = _new_job_id("status")
     _create_job(app_module, job_id, user["id"], status="queued", progress=0,
                 current_step="Waiting to start...")
     try:
-        resp = client.get(f"/api/status/{job_id}")  # 故意不带 token
+        # 他人任务：与不存在完全同响应（不泄露存在性）
+        other_token, _other = dev_login()
+        other = client.get(f"/api/status/{job_id}", headers=_auth(other_token))
+        missing = client.get(f"/api/status/{unknown}", headers=_auth(other_token))
+        assert other.status_code == missing.status_code == 404
+        assert other.get_data() == missing.get_data()
+
+        resp = client.get(f"/api/status/{job_id}", headers=_auth(token))
         assert resp.status_code == 200
         body = resp.get_json()
         assert body["job_id"] == job_id

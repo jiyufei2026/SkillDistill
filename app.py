@@ -1662,6 +1662,10 @@ def upload_pdf():
 @app.route('/api/status/<job_id>')
 def get_status(job_id):
     """Get job status. Robust to server restarts."""
+    denied = _authorize_job_status(job_id)
+    if denied:
+        return denied
+
     job = job_store.get(job_id)
     if job is None:
         safe_log(f"[Status] Job not found: {job_id}")
@@ -2177,6 +2181,59 @@ def _authorize_job_control(job_id):
     owner_id = _resolve_job_owner(job_id)
     if not owner_id or owner_id != user_info['id']:
         safe_log(f"[Auth] Denied control on job {job_id} for user {_mask_uid(user_info['id'])}")
+        return jsonify({'error': 'Job not found'}), 404
+    return None
+
+def _resolve_status_owner(job_id):
+    """状态路由的归属解析：内存 → user_skills 行 → 磁盘 metadata。
+
+    比 `_resolve_job_owner` 多一级 metadata 回退：服务重启后只剩产物目录的任务
+    （无内存记录、无 DB 行）也认得出主人，否则本人查自己的孤儿任务会被挡成 404。
+    返回 (owner_id, db_error)；db_error=True 表示 DB 查询失败、归属无法判定，
+    调用方必须与「无归属」区分开，不能一起归成 404。
+    """
+    job = job_store.get(job_id)
+    if job and job.get('user_id'):
+        return job['user_id'], False
+    if not _is_safe_key_segment(job_id):
+        return None, False
+    probe = {}
+    db_row = _fetch_skill_row(job_id, probe)
+    if probe.get('error'):
+        return None, True
+    owner_id = _owner_from_db_row(db_row)
+    if owner_id:
+        return owner_id, False
+    metadata_file = OUTPUT_FOLDER / job_id / 'metadata.json'
+    if not metadata_file.exists():
+        return None, False
+    try:
+        with open(metadata_file, 'r', encoding='utf-8') as f:
+            return _owner_from_metadata(json.load(f)), False
+    except Exception as e:
+        safe_log(f"[Auth] Read metadata owner failed job={job_id}: {type(e).__name__}")
+        return None, False
+
+def _authorize_job_status(job_id):
+    """状态路由鉴权：401 未登录/无效 token；404 非本人（含归属不明）；503 DB 不可用。
+
+    「他人任务」与「不存在」必须同一响应（404 Job not found），否则可用状态接口
+    探测他人 job_id 是否存在；管理员沿用结果类路由的既有放行口径。
+    DB 故障时归属不可判定，按 fail-closed 回 503，不能伪装成 404。
+    """
+    user_info, error = _request_user()
+    if error:
+        return error
+    if is_admin(user_info):
+        return None
+    owner_id, db_error = _resolve_status_owner(job_id)
+    if db_error:
+        safe_log(f"[Auth] Status owner unresolved (db down) job={job_id}")
+        return jsonify({'error': 'Storage unavailable'}), 503
+    if owner_id != user_info['id']:
+        safe_log(
+            f"[Auth] Denied status on job {job_id} for user {_mask_uid(user_info['id'])}"
+        )
         return jsonify({'error': 'Job not found'}), 404
     return None
 

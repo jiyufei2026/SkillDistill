@@ -328,7 +328,7 @@ def test_cross_user_cannot_access_uploaded_job(client, dev_login, small_pdf):
         # 等后台流水线跑完再删除，避免删除后线程回写 jobs 触发 KeyError
         deadline = time.time() + 300
         while time.time() < deadline:
-            status = client.get(f"/api/status/{job_id}").get_json()
+            status = client.get(f"/api/status/{job_id}", headers=headers_a).get_json()
             if status.get("status") in ("completed", "failed", "stopped"):
                 break
             time.sleep(0.5)
