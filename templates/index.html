@@ -5490,8 +5490,17 @@
             });
         }
 
+        // 上传在途单例：拖拽与文件选择共用 handleFileUpload，上一次还没落终态时
+        // 直接忽略新触发，避免两个请求抢同一个进度弹窗、并重复扣配额
+        let uploadInFlight = false;
+
         // File upload
         async function handleFileUpload(file) {
+            if (uploadInFlight) {
+                console.warn('[Upload] 已有上传在途，忽略本次触发');
+                return;
+            }
+
             console.log('=== 开始上传文件 ===');
             console.log('文件名:', file.name);
             console.log('文件大小:', file.size);
@@ -5543,12 +5552,15 @@
 
             console.log('准备上传，语言:', currentLanguage, 'Token:', authToken ? '存在' : '不存在');
 
+            // 校验全通过才进入在途态：从这里到 XHR 落终态都算同一次上传
+            uploadInFlight = true;
+
             // Show progress modal
             document.getElementById('progressModal').style.display = 'flex';
             updateProgressModal(0, '正在上传文件...');
 
             // Use XMLHttpRequest for upload progress tracking
-            return new Promise((resolve, reject) => {
+            const uploadTask = new Promise((resolve, reject) => {
                 const xhr = new XMLHttpRequest();
 
                 // Track upload progress
@@ -5668,6 +5680,11 @@
                 xhr.send(formData);
 
                 console.log('✅ 上传请求已发送');
+            });
+
+            // 成功、失败、超时都要释放在途标志，否则一次失败会永久锁死上传入口
+            return uploadTask.finally(() => {
+                uploadInFlight = false;
             });
         }
 
