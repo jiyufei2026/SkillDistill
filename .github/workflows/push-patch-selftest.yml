@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: 10
     env:
       BRANCH: test/patch-pipeline-selftest
-      BASE_REF: ${{ inputs.base_ref }}
+      BASE_REF: feature/local-storage
       PR_TITLE: "test: 补丁代推自测（验证后关闭）"
       PR_BODY: "自测文件，验证 push-patch 流水线后即关闭，不合并。"
       PATCH_BODY: |
