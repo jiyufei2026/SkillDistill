@@ -5692,23 +5692,27 @@
             }
         }
 
-        // 统一任务轮询：历史上三套实现（弹窗进度 / 卡片进度 / 卡片静默）的差异由 mode 控制，
+        // 统一任务轮询：历史上三套实现（弹窗进度 / 卡片进度 / 卡片静默）收敛成这一份，
         // 定时器统一登记在 statusCheckIntervals，stopBook / deleteBook / logout /
         // clearAllStatusChecks 都能按 jobId 清干净。
         //   mode = 'silent'：只刷卡片进度，终态不弹任何提示（首屏恢复在途任务）
         //   mode = 'notify'：卡片进度 + 终态弹成功/失败提示（上传后）
-        //   mode = 'modal' ：驱动进度弹窗，完成后跳转「藏金」再弹成功提示
+        const POLL_MODES = ['silent', 'notify'];
+        const DEFAULT_POLL_MODE = 'notify';
         const POLL_INTERVAL_MS = 1000;
 
         function pollJob(jobId, options = {}) {
-            const mode = options.mode || 'notify';
-            const useModal = mode === 'modal';
+            // mode 走白名单：拼错时按默认模式跑，但要留痕，不能静默降级
+            const known = POLL_MODES.includes(options.mode);
+            if (options.mode !== undefined && !known) {
+                console.warn(`⚠️ 未知的 pollJob mode=${options.mode}，按 ${DEFAULT_POLL_MODE} 处理`);
+            }
+            const mode = known ? options.mode : DEFAULT_POLL_MODE;
             const notify = mode !== 'silent';
 
             if (myBooks.findIndex(book => book.jobId === jobId) === -1) {
                 console.error(`❌ 找不到 jobId=${jobId} 对应的书籍`);
                 if (notify) showAlert('❌ 错误：找不到对应的书籍信息', 'error');
-                if (useModal) closeProgressModal();
                 return;
             }
 
@@ -5749,9 +5753,6 @@
                     const book = myBooks[bookIndex];
                     book.progress = status.progress;
                     book.currentStep = status.current_step;
-                    if (useModal) {
-                        updateProgressModal(status.progress, status.current_step || '处理中...');
-                    }
 
                     if (status.status === 'completed') {
                         clearInterval(intervalId);
@@ -5771,16 +5772,8 @@
                         saveData();
                         renderBooks();
 
-                        const doneMessage = `冶炼完成，共铸成 ${book.skills} 粒金\n\n点击金锭卡片查看详情`;
-                        if (useModal) {
-                            updateProgressModal(100, '✅ 处理完成！即将跳转...');
-                            setTimeout(() => {
-                                closeProgressModal();
-                                switchPage('myskills');
-                                showSuccessModal(doneMessage, '铸成');
-                            }, 1500);
-                        } else if (notify) {
-                            showSuccessModal(doneMessage, '铸成');
+                        if (notify) {
+                            showSuccessModal(`冶炼完成，共铸成 ${book.skills} 粒金\n\n点击金锭卡片查看详情`, '铸成');
                         }
                     } else if (status.status === 'failed') {
                         clearInterval(intervalId);
@@ -5791,31 +5784,15 @@
                         saveData();
                         renderBooks();
 
-                        if (useModal) {
-                            updateProgressModal(0, '❌ 处理失败');
-                            setTimeout(() => {
-                                showAlert(`❌ 处理失败\n\n错误信息：${book.error}`, 'error');
-                                closeProgressModal();
-                            }, 2000);
-                        } else if (notify) {
+                        if (notify) {
                             showAlert(`❌ 处理失败\n\n错误信息：${book.error}`, 'error');
                         }
                     } else if (status.status === 'stopped') {
-                        // 停炉可能在别的标签页触发：这里也必须收终态，否则卡片/弹窗一直转
+                        // 停炉可能在别的标签页触发：这里也必须收终态，否则卡片一直转
                         clearInterval(intervalId);
                         delete statusCheckIntervals[jobId];
-
-                        book.status = 'stopped';
-                        book.currentStep = '已手动停止';
-                        delete book.error;
-                        saveData();
-                        renderBooks();
-
-                        if (useModal) {
-                            updateProgressModal(status.progress || 0, '已停炉');
-                            setTimeout(closeProgressModal, 1200);
-                        }
-                    } else if (!useModal) {
+                        markJobStopped(jobId);
+                    } else {
                         // 处理中：只刷这一张卡片的进度，不整表重渲染
                         updateBookCardProgress(jobId, status.progress, status.current_step);
                     }
@@ -5836,15 +5813,26 @@
                             renderBooks();
                         }
 
-                        if (useModal || notify) {
+                        if (notify) {
                             showAlert('❌ 任务状态丢失\n\n服务器可能已重启，请重新上传文件处理', 'error');
                         }
-                        if (useModal) closeProgressModal();
                     }
                 }
             }, POLL_INTERVAL_MS);
 
             statusCheckIntervals[jobId] = intervalId;
+        }
+
+        // stopped 终态的唯一落点：清「冶炼中」痕迹、保留可读原因、重渲染卡片
+        function markJobStopped(jobId) {
+            const bookIndex = myBooks.findIndex(book => book.jobId === jobId);
+            if (bookIndex === -1) return;
+            const book = myBooks[bookIndex];
+            book.status = 'stopped';
+            book.currentStep = '已手动停止';
+            delete book.error;
+            saveData();
+            renderBooks();
         }
 
         // 轮询入口：首屏恢复「处理中」任务时由此启动，复用卡片进度模式的轮询
@@ -5933,11 +5921,7 @@
                             // 别的标签页停的炉：本地也刷成已停炉，不再显示「冶炼中」
                             clearInterval(intervalId);
                             delete statusCheckIntervals[jobId];
-                            myBooks[bookIndex].status = 'stopped';
-                            myBooks[bookIndex].currentStep = '已手动停止';
-                            delete myBooks[bookIndex].error;
-                            saveData();
-                            renderBooks();
+                            markJobStopped(jobId);
                         } else {
                             // Processing - update UI with progress (partial update, no full re-render)
                             console.log(`📊 Updating progress: ${status.progress}%, step: ${status.current_step}`);
@@ -6087,12 +6071,7 @@
                             // 别的标签页停的炉：本地也刷成已停炉，不再显示「冶炼中」
                             clearInterval(intervalId);
                             delete statusCheckIntervals[jobId];
-
-                            myBooks[currentBookIndex].status = 'stopped';
-                            myBooks[currentBookIndex].currentStep = '已手动停止';
-                            delete myBooks[currentBookIndex].error;
-                            saveData();
-                            renderBooks();
+                            markJobStopped(jobId);
                         } else {
                             // Processing - update UI with progress (partial update, no full re-render)
                             updateBookCardProgress(jobId, status.progress, status.current_step);
