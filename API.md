@@ -609,7 +609,7 @@ Authorization: Bearer <token>
 - **已知残余（行改终态失败）**：DB 可达且有行、但更新 `status=stopped` 本身失败时
   接口返回 500，见下表；此时 `user_skills` 行仍是 `completed`、存储 key 也在，
   `/download` 仍可能返回 200。
-- **已知残余（DB 查询失败）**：DB 不可达或 `select` 抛错时（`app.py:1974-1988`），
+- **已知残余（DB 查询失败）**：DB 不可达或 `select` 抛错时（`app.py:1979-1993`），
   上面的行更新整段被跳过，行停在原状态（通常 `completed`）；若对象也没删净，接口
   返回 **200 部分成功**（`message` + `objects_remaining`），行仍 `completed`，
   `/download` 状态门照旧放行并可能签发 `download_url`。与上一条 500 并列，同属

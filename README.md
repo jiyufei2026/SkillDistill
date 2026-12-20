@@ -43,6 +43,20 @@ SkillDistill/
 
 ## 快速开始
 
+**前置条件**：`coze-coding-dev-sdk` 与 `coze-coding-utils` 由 Coze 运行时提供，公网 PyPI 不可安装
+（见 [requirements.txt](requirements.txt) 里的注释）。在 Coze 运行时之外启动，需要自行注入这两个包；
+只想先确认服务能起来，可用仓库内的替身模块：
+
+```bash
+PYTHONPATH=$PWD/tests/stubs DEV_MODE=true python3 app.py
+```
+
+否则直接 `python3 app.py` 会报 `ModuleNotFoundError: No module named 'coze_coding_dev_sdk'`。
+替身只打通导入路径，首页可访问；登录、上传与生成仍需按下面的离线配置或生产配置准备好
+数据库、存储与 LLM。
+
+在 Coze 运行时内（或已自行注入 SDK）时，按下面启动：
+
 ```bash
 pip install -r requirements.txt
 
@@ -55,16 +69,19 @@ python3 app.py
 
 启动后访问 `http://127.0.0.1:5000`，应用固定监听 5000 端口。
 
-全离线启动（不依赖 Supabase / S3）：
+全离线启动（不依赖 Supabase / S3，Coze SDK 用替身）：
 
 ```bash
+PYTHONPATH=$PWD/tests/stubs \
 USE_LOCAL_DB=true USE_LOCAL_STORAGE=true USE_LOCAL_LLM=true \
 LOCAL_DATA_DIR=/tmp/skilldistill-data DEV_MODE=true \
 DEEPSEEK_API_KEY=<your_key> python3 app.py
 ```
 
-> LLM 是唯一无法离线的依赖：`USE_LOCAL_LLM=true` 仍需可用的 `DEEPSEEK_API_KEY`；
-> 默认走 Coze 运行时注入的模型。
+> **两个硬前提，缺一不可**：一是 `coze-coding-dev-sdk` / `coze-coding-utils` 必须可导入
+> （Coze 运行时注入，或用上面的 `tests/stubs` 替身）；二是 LLM 必须可调用——`USE_LOCAL_LLM=true`
+> 时靠 `DEEPSEEK_API_KEY` 指向 OpenAI 兼容端点，默认则用 Coze 运行时注入的模型。
+> 替身只解决导入问题，不提供真实短信与真实 LLM 能力。
 
 ## 环境变量
 
