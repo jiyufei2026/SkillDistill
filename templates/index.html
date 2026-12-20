@@ -2411,6 +2411,7 @@
             line-height: 1.8;
             font-family: 'Noto Sans SC', sans-serif;
             letter-spacing: 1px;
+            white-space: pre-wrap;
         }
 
         .success-progress-hint {
@@ -2580,6 +2581,7 @@
             line-height: 1.8;
             font-family: 'Noto Sans SC', sans-serif;
             letter-spacing: 1px;
+            white-space: pre-wrap;
         }
 
         .error-confirm-btn {
@@ -2700,6 +2702,7 @@
             line-height: 1.8;
             font-family: 'Noto Sans SC', sans-serif;
             letter-spacing: 1px;
+            white-space: pre-wrap;
         }
 
         .confirm-buttons {
@@ -5928,8 +5931,8 @@
             const messageEl = document.getElementById('successMessage');
             const titleEl = document.getElementById('successTitle');
             const progressHint = document.getElementById('successProgressHint');
-            // Replace newlines with <br> tags
-            messageEl.innerHTML = message.replace(/\n\n/g, '<br><br>').replace(/\n/g, '<br>');
+            // 纯文本写入：换行交给 CSS white-space: pre-wrap，不拼 HTML
+            messageEl.textContent = message;
             titleEl.textContent = title;
             // Show progress hint only for upload/processing contexts
             const showProgress = title === '入炉成功' || title === '铸成' || title === '处理完成';
@@ -5945,7 +5948,7 @@
         // Show error modal
         function showErrorModal(message, title = '炉损') {
             const messageEl = document.getElementById('errorMessage');
-            messageEl.innerHTML = message.replace(/\n\n/g, '<br><br>').replace(/\n/g, '<br>');
+            messageEl.textContent = message;
             document.querySelector('.error-title').textContent = title;
             document.getElementById('errorModal').style.display = 'flex';
         }
@@ -5959,7 +5962,7 @@
         let confirmCallback = null;
         function showConfirmModal(message, title = '确认', onConfirm = null, onCancel = null) {
             const messageEl = document.getElementById('confirmMessage');
-            messageEl.innerHTML = message.replace(/\n\n/g, '<br><br>').replace(/\n/g, '<br>');
+            messageEl.textContent = message;
             document.querySelector('.confirm-title').textContent = title;
             document.getElementById('confirmModal').style.display = 'flex';
             confirmCallback = { onConfirm, onCancel };
