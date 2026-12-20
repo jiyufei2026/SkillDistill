@@ -122,6 +122,18 @@ DEV_MODE=false python3 app.py
 - **不能改 `.github/workflows/`**：App 只有 Contents 写、Pull requests 写，没有 Workflows 写权限，流水线会主动拦截这类补丁。改工作流仍需有凭据的人推。
 - 提交信息默认用 PR 标题，须以 `fix:` / `test:` / `docs:` / `ci:` / `refactor:` 开头。
 
+## 工程踩坑（照做即可规避）
+- **`gh pr edit` 在本仓库静默失效**：仓库启用了已弃用的 Projects classic，`gh pr edit` 走 GraphQL 报错但退出码正常，标题与正文都不会改。改标题/正文改用 REST：
+  ```bash
+  gh api -X PATCH repos/jiyufei2026/SkillDistill/pulls/<n> \
+    -f title="docs: …" -F body=@/tmp/pr-body.md
+  # 复核，别信退出码
+  gh api repos/jiyufei2026/SkillDistill/pulls/<n> --jq '.title, .body'
+  ```
+- **refspec 被收窄成只抓默认分支**：`git fetch --prune` 覆盖不到其它分支，`origin/*` 跟踪引用会长期残留，「源分支是否已删」「与远端分支比对」都会看漏。修法见「环境准备」：`git config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'` 再 `git fetch`。`git branch -r` 只剩默认分支就是命中了这条。
+- **浅克隆下 `git show <sha>` 伪报超大 diff**：缺父提交时按空树对比，整棵树都算改动，动辄「上百文件 / 上万行」。判断真实改动一律用 `git diff --stat <base>..<head>`；确实要翻历史再 `git fetch --unshallow`。diffstat 数量级离谱时先怀疑这条，别据此判定 PR 超限。
+- **代推通道只创建新分支**：远端已有同名分支一律拒绝，不覆盖、不 force push，重提只会白跑一次流水线。投递前先 `git ls-remote --heads origin <branch>`，输出为空再投；非空说明分支已在，只读核对内容（`git fetch origin <branch>` 后比对）再直接开 PR，不要覆盖。
+
 ## 常见问题
 - **BrokenPipeError**: 已通过 `safe_log()` 修复，不要在后台进程中使用 `print()`
 - **PDF 中文乱码**: 自动检测 CID 编码，命中后先清洗乱码 token 再重新度量，清洗后可读继续标题检测、不可读才按 `garbled_text` 失败，OCR 采样不再参与
