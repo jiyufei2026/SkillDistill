@@ -5692,159 +5692,147 @@
             }
         }
 
-        // Check status for a specific book with modal progress
-        function checkStatusForBookWithModal(jobId) {
-            console.log('=== 开始检查处理状态 ===');
-            console.log('Job ID:', jobId);
+        // 统一任务轮询：历史上三套实现（弹窗进度 / 卡片进度 / 卡片静默）收敛成这一份，
+        // 定时器统一登记在 statusCheckIntervals，stopBook / deleteBook / logout /
+        // clearAllStatusChecks 都能按 jobId 清干净。
+        //   mode = 'silent'：只刷卡片进度，终态不弹任何提示（首屏恢复在途任务）
+        //   mode = 'notify'：卡片进度 + 终态弹成功/失败提示（上传后）
+        const POLL_MODES = ['silent', 'notify'];
+        const DEFAULT_POLL_MODE = 'notify';
+        const POLL_INTERVAL_MS = 1000;
 
-            let currentBookIndex = myBooks.findIndex(book => book.jobId === jobId);
-            console.log('当前书籍索引:', currentBookIndex);
+        function pollJob(jobId, options = {}) {
+            // mode 走白名单：拼错时按默认模式跑，但要留痕，不能静默降级
+            const known = POLL_MODES.includes(options.mode);
+            if (options.mode !== undefined && !known) {
+                console.warn(`⚠️ 未知的 pollJob mode=${options.mode}，按 ${DEFAULT_POLL_MODE} 处理`);
+            }
+            const mode = known ? options.mode : DEFAULT_POLL_MODE;
+            const notify = mode !== 'silent';
 
-            if (currentBookIndex === -1) {
-                console.error('❌ 找不到对应的书籍');
-                showAlert('❌ 错误：找不到对应的书籍信息', 'error');
-                closeProgressModal();
+            if (myBooks.findIndex(book => book.jobId === jobId) === -1) {
+                console.error(`❌ 找不到 jobId=${jobId} 对应的书籍`);
+                if (notify) showAlert('❌ 错误：找不到对应的书籍信息', 'error');
                 return;
             }
 
-            // Clear existing interval for this book if it exists
+            // 同一本书重复触发轮询时先清旧表，避免两条 interval 同时跑
             if (statusCheckIntervals[jobId]) {
                 clearInterval(statusCheckIntervals[jobId]);
             }
 
+            // 进度长时间不动只做提示，不判定失败：语义密度分析等阶段本来就慢
+            let lastProgress = -1;
+            let sameProgressCount = 0;
+
             const intervalId = setInterval(async () => {
                 try {
-                    console.log(`\n[${new Date().toLocaleTimeString()}] 检查状态...`);
                     const response = await fetch(`/api/status/${jobId}`);
-
                     if (!response.ok) {
                         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
                     }
 
                     const status = await response.json();
-                    console.log('状态响应:', status);
 
-                    // Update book index in case it changed
-                    currentBookIndex = myBooks.findIndex(book => book.jobId === jobId);
-
-                    if (currentBookIndex !== -1) {
-                        myBooks[currentBookIndex].progress = status.progress;
-                        myBooks[currentBookIndex].currentStep = status.current_step;
-
-                        console.log(`📊 进度: ${status.progress}% | 步骤: ${status.current_step}`);
-
-                        // Update progress modal
-                        updateProgressModal(status.progress, status.current_step || '处理中...');
-
-                        if (status.status === 'completed') {
-                            console.log('✅ 处理完成！');
-                            clearInterval(intervalId);
-                            delete statusCheckIntervals[jobId];
-
-                            // Update progress modal to 100%
-                            updateProgressModal(100, '✅ 处理完成！即将跳转...');
-
-                            // Get skill data
-                            try {
-                                console.log('获取元数据...');
-                                const metaResponse = await authFetch(`/api/metadata/${jobId}`);
-
-                                if (!metaResponse || !metaResponse.ok) {
-                                    throw new Error('无法获取元数据');
-                                }
-
-                                const meta = await metaResponse.json();
-                                console.log('元数据:', meta);
-
-                                myBooks[currentBookIndex].status = 'success';
-                                myBooks[currentBookIndex].skills = meta.total_skills || 3;
-                                myBooks[currentBookIndex].downloadUrl = status.download_url;
-
-                                console.log(`✅ 成功生成 ${myBooks[currentBookIndex].skills} 个 Skills`);
-                            } catch (e) {
-                                console.error('❌ 获取元数据失败:', e);
-                                myBooks[currentBookIndex].status = 'success';
-                                myBooks[currentBookIndex].skills = 3;
-                                console.log('⚠️ 使用默认技能数量: 3');
-                            }
-
-                            saveData();
-                            renderBooks();
-
-                            // Close modal and switch to my books page after a short delay
-                            console.log('1.5秒后跳转到我的图书...');
-                            setTimeout(() => {
-                                console.log('关闭进度弹窗');
-                                closeProgressModal();
-                                console.log('切换到我的图书页面');
-                                switchPage('myskills');
-                                console.log('✅ 跳转完成！');
-                                showSuccessModal(`冶炼完成，共铸成 ${myBooks[currentBookIndex].skills} 粒金\n\n点击金锭卡片查看详情`, '铸成');
-                            }, 1500);
-
-                        } else if (status.status === 'failed') {
-                            console.error('❌ 处理失败');
-                            console.error('错误信息:', status.error);
-                            clearInterval(intervalId);
-                            delete statusCheckIntervals[jobId];
-                            updateProgressModal(0, '❌ 处理失败');
-
-                            myBooks[currentBookIndex].status = 'failed';
-                            myBooks[currentBookIndex].error = status.error || '未知错误';
-                            saveData();
-                            renderBooks();
-
-                            setTimeout(() => {
-                                showAlert(`❌ 处理失败\n\n错误信息：${status.error || '未知错误'}`, 'error');
-                                closeProgressModal();
-                            }, 2000);
-                        } else if (status.status === 'stopped') {
-                            // 别的标签页停的炉：这里也必须收终态，否则弹窗会一直转
-                            console.log('🛑 任务已被停止');
-                            clearInterval(intervalId);
-                            delete statusCheckIntervals[jobId];
-
-                            myBooks[currentBookIndex].status = 'stopped';
-                            myBooks[currentBookIndex].currentStep = '已手动停止';
-                            delete myBooks[currentBookIndex].error;
-                            saveData();
-                            renderBooks();
-
-                            updateProgressModal(status.progress || 0, '已停炉');
-                            setTimeout(closeProgressModal, 1200);
+                    if (status.progress === lastProgress) {
+                        sameProgressCount++;
+                        if (sameProgressCount % 10 === 0) {
+                            console.log(`ℹ️ jobId=${jobId} 进度停在 ${status.progress}%（已等待 ${sameProgressCount}s）`);
                         }
-                        // Processing - no need to update books grid, just update progress modal
                     } else {
-                        console.error('❌ 找不到书籍 (index=-1)');
+                        sameProgressCount = 0;
+                        lastProgress = status.progress;
                     }
-                } catch (error) {
-                    console.error('❌ 状态检查错误:', error);
-                    console.error('错误详情:', error.message);
-                    console.error('错误堆栈:', error.stack);
 
-                    // Handle 404 errors (job not found - possibly server restart)
-                    if (error.message && error.message.includes('404')) {
-                        console.warn(`⚠️ Job ${jobId} not found (404) - server may have restarted`);
+                    // 下标每轮重取：卡片可能已被重渲染或删除
+                    const bookIndex = myBooks.findIndex(book => book.jobId === jobId);
+                    if (bookIndex === -1) {
+                        console.warn(`⚠️ jobId=${jobId} 的卡片已不在列表里`);
+                        return;
+                    }
+                    const book = myBooks[bookIndex];
+                    book.progress = status.progress;
+                    book.currentStep = status.current_step;
+
+                    if (status.status === 'completed') {
                         clearInterval(intervalId);
                         delete statusCheckIntervals[jobId];
 
-                        // Update book status to indicate job is lost
-                        if (currentBookIndex !== -1) {
-                            myBooks[currentBookIndex].status = 'failed';
-                            myBooks[currentBookIndex].error = '任务状态丢失（服务器可能已重启），请重新上传文件';
-                            myBooks[currentBookIndex].progress = 0;
+                        book.status = 'success';
+                        book.skills = 3;
+                        book.downloadUrl = status.download_url;
+                        try {
+                            const metaResponse = await authFetch(`/api/metadata/${jobId}`);
+                            if (!metaResponse) throw new Error('鉴权失败');
+                            const meta = await metaResponse.json();
+                            book.skills = meta.total_skills || 3;
+                        } catch (e) {
+                            console.error('❌ 获取元数据失败，沿用默认技能数:', e);
+                        }
+                        saveData();
+                        renderBooks();
+
+                        if (notify) {
+                            showSuccessModal(`冶炼完成，共铸成 ${book.skills} 粒金\n\n点击金锭卡片查看详情`, '铸成');
+                        }
+                    } else if (status.status === 'failed') {
+                        clearInterval(intervalId);
+                        delete statusCheckIntervals[jobId];
+
+                        book.status = 'failed';
+                        book.error = status.error || '未知错误';
+                        saveData();
+                        renderBooks();
+
+                        if (notify) {
+                            showAlert(`❌ 处理失败\n\n错误信息：${book.error}`, 'error');
+                        }
+                    } else if (status.status === 'stopped') {
+                        // 停炉可能在别的标签页触发：这里也必须收终态，否则卡片一直转
+                        clearInterval(intervalId);
+                        delete statusCheckIntervals[jobId];
+                        markJobStopped(jobId);
+                    } else {
+                        // 处理中：只刷这一张卡片的进度，不整表重渲染
+                        updateBookCardProgress(jobId, status.progress, status.current_step);
+                    }
+                } catch (error) {
+                    console.error(`❌ 状态检查失败 (jobId: ${jobId}):`, error);
+
+                    // 404：任务已不在服务端（重启或已删除），落 failed 并停表
+                    if (error.message && error.message.includes('404')) {
+                        clearInterval(intervalId);
+                        delete statusCheckIntervals[jobId];
+
+                        const bookIndex = myBooks.findIndex(book => book.jobId === jobId);
+                        if (bookIndex !== -1) {
+                            myBooks[bookIndex].status = 'failed';
+                            myBooks[bookIndex].error = '任务状态丢失（服务器可能已重启），请重新上传文件';
+                            myBooks[bookIndex].progress = 0;
                             saveData();
                             renderBooks();
+                        }
 
-                            // Show error message
+                        if (notify) {
                             showAlert('❌ 任务状态丢失\n\n服务器可能已重启，请重新上传文件处理', 'error');
                         }
                     }
                 }
-            }, 1000);
+            }, POLL_INTERVAL_MS);
 
-            // Save interval ID to global object
             statusCheckIntervals[jobId] = intervalId;
+        }
+
+        // stopped 终态的唯一落点：清「冶炼中」痕迹、保留可读原因、重渲染卡片
+        function markJobStopped(jobId) {
+            const bookIndex = myBooks.findIndex(book => book.jobId === jobId);
+            if (bookIndex === -1) return;
+            const book = myBooks[bookIndex];
+            book.status = 'stopped';
+            book.currentStep = '已手动停止';
+            delete book.error;
+            saveData();
+            renderBooks();
         }
 
         // 轮询入口：首屏恢复「处理中」任务时由此启动，复用卡片进度模式的轮询
@@ -5933,11 +5921,7 @@
                             // 别的标签页停的炉：本地也刷成已停炉，不再显示「冶炼中」
                             clearInterval(intervalId);
                             delete statusCheckIntervals[jobId];
-                            myBooks[bookIndex].status = 'stopped';
-                            myBooks[bookIndex].currentStep = '已手动停止';
-                            delete myBooks[bookIndex].error;
-                            saveData();
-                            renderBooks();
+                            markJobStopped(jobId);
                         } else {
                             // Processing - update UI with progress (partial update, no full re-render)
                             console.log(`📊 Updating progress: ${status.progress}%, step: ${status.current_step}`);
@@ -6087,12 +6071,7 @@
                             // 别的标签页停的炉：本地也刷成已停炉，不再显示「冶炼中」
                             clearInterval(intervalId);
                             delete statusCheckIntervals[jobId];
-
-                            myBooks[currentBookIndex].status = 'stopped';
-                            myBooks[currentBookIndex].currentStep = '已手动停止';
-                            delete myBooks[currentBookIndex].error;
-                            saveData();
-                            renderBooks();
+                            markJobStopped(jobId);
                         } else {
                             // Processing - update UI with progress (partial update, no full re-render)
                             updateBookCardProgress(jobId, status.progress, status.current_step);

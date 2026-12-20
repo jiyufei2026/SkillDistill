@@ -7,6 +7,8 @@ on:
   pull_request:
     branches:
       - feature/local-storage
+  # 合并队列：入队后按合并组再跑一遍同名 job，供分支保护的必需检查判定
+  merge_group:
 
 permissions:
   contents: read
