@@ -1,0 +1,38 @@
+name: PR Size
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+# 只做提醒：不设为必需检查，不关闭、不阻断 PR
+permissions:
+  pull-requests: write
+
+jobs:
+  size:
+    name: 规模门禁提醒
+    # 来自 fork 的 PR 拿不到写权限，跳过以免留下红色检查
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 统计改动规模
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          read -r files adds dels <<< "$(gh api "repos/$REPO/pulls/$PR" --jq '[.changed_files, .additions, .deletions] | @tsv')"
+          total=$((adds + dels))
+          echo "changed_files=${files} additions=${adds} deletions=${dels} additions+deletions=${total}"
+          if [ "$files" -le 5 ] && [ "$total" -le 400 ]; then
+            echo "结果：合规（${files}/5 文件、${total}/400 行），不加标签、不留言"
+            exit 0
+          fi
+          if gh pr view "$PR" --repo "$REPO" --json labels --jq '.labels[].name' | grep -qx 'size/oversize'; then
+            echo "结果：超限，但已带 size/oversize 标签，不重复评论"
+            exit 0
+          fi
+          gh pr edit "$PR" --repo "$REPO" --add-label size/oversize
+          gh pr comment "$PR" --repo "$REPO" --body "规模超限：changed_files=${files}（上限 5），additions+deletions=${total}（上限 400）。机器人只报数字，不阻断合并；纯测试/纯文档 PR 的 600 行豁免请人工判断。"
