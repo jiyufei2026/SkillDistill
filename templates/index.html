@@ -4287,12 +4287,8 @@
             if (!grid) return;
             
             try {
-                const headers = {};
-                if (authToken) {
-                    headers['Authorization'] = `Bearer ${authToken}`;
-                }
-                
-                const response = await fetch('/api/featured-skills?limit=6', { headers });
+                const response = await authFetch('/api/featured-skills?limit=6');
+                if (!response) throw new Error('请求未授权');
                 const data = await response.json();
                 
                 if (data.success && data.skills && data.skills.length > 0) {
@@ -4367,9 +4363,9 @@
             const token = localStorage.getItem('authToken');
             if (token) {
                 try {
-                    const response = await fetch('/api/user/skills', {
-                        headers: { 'Authorization': 'Bearer ' + token }
-                    });
+                    // 首屏静默：token 过期只清登录态，不弹提示
+                    const response = await authFetch('/api/user/skills', { quiet: true });
+                    if (!response) throw new Error('登录状态已失效');
                     const data = await response.json();
                     if (data.success && data.skills) {
                         myBooks = data.skills.map(skill => {
@@ -4691,13 +4687,22 @@
             });
         }
 
-        // 结果类路由统一鉴权：带 Bearer token；401 清登录态并要求重新登录，403 提示无权访问
-        async function authFetch(url, options = {}) {
-            const headers = Object.assign({}, options.headers || {});
+        // 统一的鉴权头：有 token 才带，未登录的公开请求不能带空 Bearer
+        function authHeaders(extra = {}) {
+            const headers = Object.assign({}, extra);
             if (authToken) {
                 headers['Authorization'] = `Bearer ${authToken}`;
             }
-            const response = await fetch(url, Object.assign({}, options, { headers }));
+            return headers;
+        }
+
+        // 带鉴权的请求统一走这里：401 清登录态并要求重新登录，403 提示无权访问。
+        // options.quiet = true 时只清登录态、不弹提示（首屏静默校验 token 用）。
+        async function authFetch(url, options = {}) {
+            const init = Object.assign({}, options, { headers: authHeaders(options.headers) });
+            const quiet = init.quiet === true;
+            delete init.quiet;
+            const response = await fetch(url, init);
 
             if (response.status === 401) {
                 authToken = null;
@@ -4705,12 +4710,14 @@
                 localStorage.removeItem('authToken');
                 localStorage.removeItem('currentUser');
                 if (typeof updateHeaderForGuest === 'function') updateHeaderForGuest();
-                showAlert('登录状态已失效，请重新登录', 'error');
-                if (typeof openAuthModal === 'function') openAuthModal();
+                if (!quiet) {
+                    showAlert('登录状态已失效，请重新登录', 'error');
+                    if (typeof openAuthModal === 'function') openAuthModal();
+                }
                 return null;
             }
             if (response.status === 403) {
-                showAlert('无权访问该内容', 'error');
+                if (!quiet) showAlert('无权访问该内容', 'error');
                 return null;
             }
             return response;
@@ -5655,7 +5662,9 @@
 
                 xhr.timeout = 60000; // 60秒超时
                 xhr.open('POST', '/api/upload');
-                xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
+                // 与 authFetch 共用一份鉴权头：未登录时不能发「Bearer null」
+                const uploadHeaders = authHeaders();
+                Object.keys(uploadHeaders).forEach(name => xhr.setRequestHeader(name, uploadHeaders[name]));
                 xhr.send(formData);
 
                 console.log('✅ 上传请求已发送');
@@ -5727,7 +5736,13 @@
 
             const intervalId = setInterval(async () => {
                 try {
-                    const response = await fetch(`/api/status/${jobId}`);
+                    const response = await authFetch(`/api/status/${jobId}`);
+                    if (!response) {
+                        // 401/403：authFetch 已清登录态并提示，停表避免每秒空转
+                        clearInterval(intervalId);
+                        delete statusCheckIntervals[jobId];
+                        return;
+                    }
                     if (!response.ok) {
                         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
                     }
@@ -6485,12 +6500,9 @@
 
             try {
                 console.log('[Auth] Checking user status');
-                const response = await fetch('/api/user/status', {
-                    method: 'GET',
-                    headers: {
-                        'Authorization': `Bearer ${authToken}`
-                    }
-                });
+                // 首屏静默校验：token 过期只清登录态，不弹「登录已失效」和登录框
+                const response = await authFetch('/api/user/status', { method: 'GET', quiet: true });
+                if (!response) return;
 
                 const result = await response.json();
                 console.log('[Auth] User status response:', result);
@@ -6522,9 +6534,7 @@
                 if (authToken) {
                     await fetch('/api/auth/logout', {
                         method: 'POST',
-                        headers: {
-                            'Authorization': `Bearer ${authToken}`
-                        }
+                        headers: authHeaders()
                     });
                 }
             } catch (error) {
@@ -6570,12 +6580,8 @@
 
             try {
                 console.log('[MySkills] Loading user skills from database');
-                const response = await fetch('/api/user/skills', {
-                    method: 'GET',
-                    headers: {
-                        'Authorization': `Bearer ${authToken}`
-                    }
-                });
+                const response = await authFetch('/api/user/skills', { method: 'GET' });
+                if (!response) return;
 
                 const result = await response.json();
                 console.log('[MySkills] User skills response:', result);
