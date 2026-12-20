@@ -96,7 +96,7 @@ def test_load_user_skills_starts_polling_for_processing_books():
         "loadUserSkills 要筛出 processing 记录启动轮询"
     )
     assert "startStatusPolling(book.jobId)" in body, (
-        "首屏 processing 记录必须复用 startStatusPolling（即 checkStatusForBook）启动轮询"
+        "首屏 processing 记录必须复用 startStatusPolling（即 pollJob 的 silent 模式）启动轮询"
     )
     assert body.index("renderBooks()") < body.index("startStatusPolling(book.jobId)"), (
         "先渲染再启动轮询，避免轮询回调找不到卡片"
