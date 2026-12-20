@@ -4329,8 +4329,20 @@
 
         function escapeHtml(text) {
             const div = document.createElement('div');
-            div.textContent = text;
+            div.textContent = text == null ? '' : String(text);
             return div.innerHTML;
+        }
+
+        // 属性上下文：textContent→innerHTML 只转义 & < >，双引号原样留下，
+        // 直接塞进 value="..." 时一个引号就能跳出属性，因此属性值统一走 escapeAttr。
+        function escapeAttr(text) {
+            return escapeHtml(text).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+
+        // 行内 markdown：先整体转义、再回填受控的 <strong>，顺序不能反，
+        // 否则自己生成的标签会被一起转义成字面量。
+        function renderInlineMarkdown(text) {
+            return escapeHtml(text).replace(/\*\*(.+?)\*\*/g, '<strong class="content-bold">$1</strong>');
         }
 
         // 后端 /api/user/skills 对在途任务会返回 queued/pending 原始状态：
@@ -4540,7 +4552,7 @@
                 let metaHtml = '';
                 if (dateStr || statusLabel) {
                     metaHtml = `<div class="book-card-meta">` +
-                        (dateStr ? `<span class="book-card-date">${dateStr}</span>` : '') +
+                        (dateStr ? `<span class="book-card-date">${escapeHtml(dateStr)}</span>` : '') +
                         (dateStr && statusLabel ? `<span class="book-card-meta-dot">●</span>` : '') +
                         (statusLabel ? `<span class="book-card-status${statusClass}">${statusLabel}</span>` : '') +
                         `</div>`;
@@ -4553,7 +4565,7 @@
                         showNames.map((name, i) =>
                             `<div class="book-card-inscription">
                                 <span class="book-card-inscription-num">${i + 1}</span>
-                                <span class="book-card-inscription-text">${name}</span>
+                                <span class="book-card-inscription-text">${escapeHtml(name)}</span>
                             </div>`
                         ).join('') +
                         (remainingCount > 0 ? `<div class="book-card-inscription-more">…还有${remainingCount}粒</div>` : '') +
@@ -4572,13 +4584,15 @@
                 // Build processing content
                 let processingHtml = '';
                 if (book.status === 'processing') {
+                    // 进度是数字，先归一成 0–100 的整数再拼进 style/文本，避免越界内容进属性
+                    const progressPct = Math.min(100, Math.max(0, Number(book.progress) || 0));
                     processingHtml = `
                         <div class="book-card-processing">
-                            <div class="book-card-processing-label">冶炼中 ${book.progress || 0}%</div>
+                            <div class="book-card-processing-label">冶炼中 ${progressPct}%</div>
                             <div class="progress-bar-container">
-                                <div class="progress-bar-fill" style="width: ${book.progress || 0}%"></div>
+                                <div class="progress-bar-fill" style="width: ${progressPct}%"></div>
                             </div>
-                            <div class="book-card-processing-step">${book.currentStep || '处理中...'}</div>
+                            <div class="book-card-processing-step">${escapeHtml(book.currentStep || '处理中...')}</div>
                         </div>
                     `;
                 }
@@ -4587,7 +4601,7 @@
                 let errorHtml = '';
                 if (book.status === 'failed' || book.status === 'error') {
                     const failReason = book.error || '处理失败，请重新上传或联系客服';
-                    errorHtml = `<div class="book-card-error-msg">${failReason}</div>`;
+                    errorHtml = `<div class="book-card-error-msg">${escapeHtml(failReason)}</div>`;
                 } else if (book.status === 'stopped') {
                     // 停炉是用户主动动作：给可读原因，不复用「炉损/未铸成」
                     errorHtml = `<div class="book-card-stopped-msg">已手动停止，未生成技能包；可重新上传同一本书。</div>`;
@@ -4605,26 +4619,30 @@
                 const actionSvgEye = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
                 const actionSvgDownload = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>`;
 
+                // 事件一律走 data-* + #booksGrid 委托：jobId 来自上传/后端，
+                // 拼进 onclick 时一个单引号就能跳出属性执行脚本。
+                const jobIdAttr = escapeAttr(book.jobId == null ? '' : book.jobId);
+
                 // 只有处理中/排队中才给「停炉」入口；停止中/已停止等状态不出现可点的停止按钮
                 if (book.status === 'processing' || book.status === 'queued') {
                     actionsHtml = `<div class="book-hover-actions">
-                        <button class="book-action-btn" onclick="event.stopPropagation(); stopBook('${book.jobId}')" title="停炉">${actionSvgStop}</button>
+                        <button type="button" class="book-action-btn" data-action="stop" data-job-id="${jobIdAttr}" title="停炉">${actionSvgStop}</button>
                     </div>`;
                 } else if (book.status === 'success' || book.status === 'completed') {
                     actionsHtml = `<div class="book-hover-actions">
-                        <button class="book-action-btn" onclick="event.stopPropagation(); downloadSkill('${book.jobId}')" title="下载ZIP">${actionSvgDownload}</button>
-                        <button class="book-action-toggle ${book.public ? 'is-public' : ''}" onclick="event.stopPropagation(); makePublic(${index})" title="${book.public ? '已公开' : '不公开'}">${actionSvgEye}</button>
+                        <button type="button" class="book-action-btn" data-action="download" data-job-id="${jobIdAttr}" title="下载ZIP">${actionSvgDownload}</button>
+                        <button type="button" class="book-action-toggle ${book.public ? 'is-public' : ''}" data-action="toggle-public" data-book-index="${index}" title="${book.public ? '已公开' : '不公开'}">${actionSvgEye}</button>
                     </div>`;
                 }
 
                 // Determine if card is clickable
                 const isSuccess = book.status === 'success' || book.status === 'completed';
-                const clickHandler = isSuccess ? `onclick="openSkillDetail('${book.jobId}')"` : '';
+                const clickHandler = isSuccess ? `data-action="open-detail" data-job-id="${jobIdAttr}"` : '';
 
                 return `
                 <div class="book-card ${book.status === 'processing' ? 'processing' : ''}" ${clickHandler}>
                     <div class="book-card-header">
-                        <div class="book-card-source">${displayTitle}</div>
+                        <div class="book-card-source">${escapeHtml(displayTitle)}</div>
                     </div>
                     ${actionsHtml}
                     ${metaHtml}
@@ -4633,8 +4651,8 @@
                     <div class="book-card-actions">
                         ${skillsCountHtml}
                         <div class="btns">
-                            ${book.status === 'success' ? `<span class="btn btn-download" onclick="event.stopPropagation(); downloadSkill('${book.jobId}')">下载</span>` : ''}
-                            <span class="book-card-delete" onclick="event.stopPropagation(); deleteBook(${index})">删除</span>
+                            ${book.status === 'success' ? `<span class="btn btn-download" data-action="download" data-job-id="${jobIdAttr}">下载</span>` : ''}
+                            <span class="book-card-delete" data-action="delete" data-book-index="${index}">删除</span>
                         </div>
                     </div>
                 </div>
@@ -4644,6 +4662,33 @@
             // Re-apply hover glow and scroll reveal effects to new elements
             setupHoverGlow();
             setupScrollReveal();
+            setupBooksGridDelegation();
+        }
+
+        // 卡片事件委托：#booksGrid 每次 renderBooks 都被整体重写 innerHTML，
+        // 逐个绑定会丢事件，所以只在外层容器绑一次。jobId / 下标全部从 data-* 读回。
+        function setupBooksGridDelegation() {
+            const grid = document.getElementById('booksGrid');
+            if (!grid || grid.dataset.delegationBound === '1') return;
+            grid.dataset.delegationBound = '1';
+            grid.addEventListener('click', (event) => {
+                const trigger = event.target.closest('[data-action]');
+                if (!trigger || !grid.contains(trigger)) return;
+                const action = trigger.dataset.action;
+                const jobId = trigger.dataset.jobId || '';
+
+                if (action === 'open-detail') {
+                    openSkillDetail(jobId);
+                } else if (action === 'stop') {
+                    stopBook(jobId);
+                } else if (action === 'download') {
+                    downloadSkill(jobId);
+                } else if (action === 'toggle-public') {
+                    makePublic(Number(trigger.dataset.bookIndex));
+                } else if (action === 'delete') {
+                    deleteBook(Number(trigger.dataset.bookIndex));
+                }
+            });
         }
 
         // 结果类路由统一鉴权：带 Bearer token；401 清登录态并要求重新登录，403 提示无权访问
@@ -4948,8 +4993,9 @@
             if (currentJobId && currentSkillData && document.getElementById('skillDetailModal').style.display === 'block') {
                 const activeSkill = document.querySelector('.skill-directory-item.active');
                 if (activeSkill) {
-                    const skillId = activeSkill.onclick.toString().match(/'([^']+)'/)[1];
-                    loadSkillFile(skillId, activeSkill);
+                    // 目录项不再把 skillId 塞进 onclick，改从 data-skill-id 读回
+                    const skillId = activeSkill.dataset.skillId;
+                    if (skillId) loadSkillFile(skillId, activeSkill);
                 }
             }
         }
@@ -5016,9 +5062,10 @@
                 const skillItems = skillsList.map((skill, index) => {
                     // Always use English skill_id for directory display (naming convention)
                     const skillId = typeof skill === 'object' ? skill.skill_id : skill;
+                    const skillIdText = skillId == null ? '' : String(skillId);
 
                     return `
-                        <div class="skill-directory-item ${index === 0 ? 'active' : ''}" onclick="loadSkillFile('${skillId}', this)">
+                        <div class="skill-directory-item ${index === 0 ? 'active' : ''}" data-skill-id="${escapeAttr(skillIdText)}">
                             <svg class="diamond-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
                                 <path class="diamond-outline" d="M12 2L2 10l10 12 10-12L12 2z" />
                                 <path class="diamond-inner" d="M12 2L12 22" />
@@ -5027,12 +5074,13 @@
                                 <path class="diamond-inner" d="M12 10L17 6" />
                                 <circle class="diamond-spark" cx="12" cy="10" r="1.5" fill="currentColor" />
                             </svg>
-                            ${skillId}
+                            ${escapeHtml(skillIdText)}
                         </div>
                     `;
                 });
 
                 directoryEl.innerHTML = skillItems.join('');
+                setupSkillDirectoryDelegation(directoryEl);
 
                 // Load first skill file
                 if (skillsList.length > 0) {
@@ -5043,6 +5091,18 @@
                 console.error('Error loading skill content:', error);
                 showAlert('加载金锭内容失败', 'error');
             }
+        }
+
+        // 技能目录事件委托：skill_id 来自包内文件名，拼进 onclick 时单引号会破坏属性。
+        function setupSkillDirectoryDelegation(directoryEl) {
+            if (!directoryEl || directoryEl.dataset.delegationBound === '1') return;
+            directoryEl.dataset.delegationBound = '1';
+            directoryEl.addEventListener('click', (event) => {
+                const item = event.target.closest('.skill-directory-item');
+                if (!item || !directoryEl.contains(item)) return;
+                const skillId = item.dataset.skillId;
+                if (skillId) loadSkillFile(skillId, item);
+            });
         }
 
         // Load skill file content
@@ -5193,8 +5253,8 @@
 
                 html += `
                     <div class="skill-header">
-                        <h1 class="skill-title">${chineseName}</h1>
-                        <p class="skill-description">${description}</p>
+                        <h1 class="skill-title">${escapeHtml(chineseName)}</h1>
+                        <p class="skill-description">${escapeHtml(description)}</p>
                     </div>
                 `;
             }
@@ -5292,7 +5352,7 @@
                     if (currentSectionLabel) {
                         html += `<div class="content-section-label">${currentSectionLabel}</div>`;
                     }
-                    html += `<h3 class="content-h3">${content}</h3>`;
+                    html += `<h3 class="content-h3">${escapeHtml(content)}</h3>`;
                     inSection = true;
                 }
                 // H3 - subsection
@@ -5303,13 +5363,12 @@
                     if (sectionTitleMap[content]) {
                         content = sectionTitleMap[content];
                     }
-                    html += `<h4 class="content-h4">${content}</h4>`;
+                    html += `<h4 class="content-h4">${escapeHtml(content)}</h4>`;
                 }
                 // Bold text paragraph
                 else if (line.match(/\*\*(.+?)\*\*/)) {
                     closeList();
-                    const content = line.replace(/\*\*(.+?)\*\*/g, '<strong class="content-bold">$1</strong>');
-                    html += `<p class="content-p">${content}</p>`;
+                    html += `<p class="content-p">${renderInlineMarkdown(line)}</p>`;
                 }
                 // Bullet list
                 else if (line.match(/^- /)) {
@@ -5320,7 +5379,7 @@
                         listItems = [];
                     }
                     const content = line.replace(/^- /, '');
-                    listItems.push(content);
+                    listItems.push(renderInlineMarkdown(content));
                 }
                 // Numbered list
                 else if (line.match(/^\d+\. /)) {
@@ -5331,7 +5390,7 @@
                         listItems = [];
                     }
                     const content = line.replace(/^\d+\. /, '');
-                    listItems.push(content);
+                    listItems.push(renderInlineMarkdown(content));
                 }
                 // Empty line
                 else if (line.trim() === '') {
@@ -5340,9 +5399,7 @@
                 // Regular paragraph
                 else if (line.trim()) {
                     closeList();
-                    // Handle inline bold
-                    const content = line.replace(/\*\*(.+?)\*\*/g, '<strong class="content-bold">$1</strong>');
-                    html += `<p class="content-p">${content}</p>`;
+                    html += `<p class="content-p">${renderInlineMarkdown(line)}</p>`;
                 }
             }
 
@@ -5354,8 +5411,10 @@
         }
 
         // Original markdown renderer (keep for code tab)
+        // LLM 产物 / 用户文件内容：必须先整体转义再套行内标记，
+        // 否则 `<img src=x onerror=...>` 会被 innerHTML 直接执行。
         function renderMarkdown(text) {
-            return text
+            return escapeHtml(text)
                 .replace(/^### (.*$)/gim, '<h3>$1</h3>')
                 .replace(/^## (.*$)/gim, '<h2>$1</h2>')
                 .replace(/^# (.*$)/gim, '<h1>$1</h1>')
