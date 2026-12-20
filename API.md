@@ -19,16 +19,20 @@
    - [查询任务进度](#32-查询任务进度)
    - [停止任务](#33-停止任务)
    - [删除任务](#34-删除任务)
+   - [列出当前用户任务](#35-列出当前用户任务)
 4. [结果获取接口](#4-结果获取接口)
    - [下载 Skills ZIP](#41-下载-skills-zip)
    - [获取任务元数据](#42-获取任务元数据)
    - [获取技能文件内容](#43-获取技能文件内容)
    - [获取精选技能](#44-获取精选技能)
+   - [本地文件下载](#45-本地文件下载本地存储模式)
 5. [通用说明](#5-通用说明)
    - [认证方式](#51-认证方式)
    - [错误码](#52-错误码)
    - [管理员账号](#53-管理员账号)
    - [开发模式](#54-开发模式)
+6. [页面入口](#6-页面入口)
+   - [首页](#61-首页)
 
 ---
 
@@ -457,6 +461,9 @@ Authorization: Bearer <token>
 | status | string | `queued` / `processing` / `completed` / `failed` / `stopped` |
 | progress | number | 进度百分比 0-100 |
 | current_step | string | 当前步骤文字描述 |
+| filename | string | 文件名（已经过安全字符过滤） |
+| original_filename | string | 上传时的原始文件名，仅内存任务记录分支返回 |
+| total_skills | number | 技能总数，仅「重启后从产物目录恢复」分支返回；内存记录分支不带该字段 |
 | download_url | string | 仅 completed 状态返回，下载路径 |
 | error | string | 仅 failed 状态返回，面向用户的失败说明（中文可读文案，不含 traceback、堆栈或内部路径）；无具体归因时为通用摘要 `Processing failed. Please try again or contact support.` |
 | reason | string | 仅 failed 状态返回，机器可读原因，见下表；异常终止统一为 `processing_error` |
@@ -632,6 +639,65 @@ Authorization: Bearer <token>
 
 ---
 
+### 3.5 列出当前用户任务
+
+调试视图：列出**当前用户**在**本进程内存**中的任务。只返回白名单字段，token、手机号等
+敏感信息永不出接口。
+
+**请求**
+
+```
+GET /api/jobs
+Authorization: Bearer <token>
+```
+
+**响应 — 成功**
+
+返回**裸数组**（没有 `success` 包装），无任务时为 `[]`。
+
+```json
+[
+  {
+    "job_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+    "status": "processing",
+    "filename": "test.pdf",
+    "progress": 50,
+    "current_step": "Analyzing semantic density...",
+    "uploaded_at": "2024-01-01T00:00:00"
+  }
+]
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| job_id | string | 任务 ID |
+| status | string | `queued` / `processing` / `completed` / `failed` / `stopped` |
+| filename | string | 文件名 |
+| progress | number | 进度百分比 0-100 |
+| current_step | string | 当前步骤描述 |
+| uploaded_at | string | 上传时间（ISO 8601，服务端本地时间） |
+| total_skills | number | 技能总数，仅 completed 任务存在 |
+| download_url | string | 仅 completed 任务存在 |
+
+> **字段是白名单**：上表之外的字段（含 `user_id`、`should_stop`、`language`、
+> `original_s3_key` 等内部字段）一律不返回。
+>
+> **归属隔离**：只列本人任务；没有归属信息的历史任务（legacy）不对任何用户列出。
+> 管理员在这里**没有**越权查看他人任务的例外——想看他人任务请查数据库。
+>
+> **只看内存**：数据源是进程内任务表，服务重启后尚未被 `/api/status` 恢复的任务
+> 不在此列表中；落库的终态记录请用 2.2 `/api/user/skills`。顺序即任务表的插入顺序，
+> 无分页与筛选参数。
+
+**错误响应**
+
+| HTTP 状态码 | 场景 | 响应体 |
+|-------------|------|--------|
+| 401 | 缺少 token | `{"error": "Authentication required"}` |
+| 401 | token 无效、已过期或已登出 | `{"error": "Invalid token"}` |
+
+---
+
 ## 4. 结果获取接口
 
 ### 4.1 下载 Skills ZIP
@@ -667,7 +733,7 @@ Authorization: Bearer <token>
 
 > **注意**：获得签名 URL 后需自行发起 GET 请求下载文件内容，该 URL 可直接在浏览器打开。
 >
-> 本地存储模式下 `download_url` 是站内路径 `/api/local-download/<path>`，请求时**必须**带上同一 `Authorization` 头；S3 预签名 URL 则不要带。
+> 本地存储模式下 `download_url` 是站内路径 `/api/local-download/<path>`，请求时**必须**带上同一 `Authorization` 头；S3 预签名 URL 则不要带。该路由的字段与错误码见 4.5。
 >
 > **解析顺序固定**（服务端按下述顺序执行，每层命中都记日志 `[Download] hit=db|s3|local|none`）：
 >
@@ -832,6 +898,57 @@ Authorization: Bearer <token>   (可选)
 
 ---
 
+### 4.5 本地文件下载（本地存储模式）
+
+`USE_LOCAL_STORAGE=true` 时，4.1 返回的 `download_url` 指向站内路径
+`/api/local-download/<path>`，由本接口吐出文件流。请求**必须**带同一
+`Authorization` 头——这一点与 S3 预签名 URL 相反（预签名 URL 不要带）。
+
+**请求**
+
+```
+GET /api/local-download/<path:filename>
+Authorization: Bearer <token>
+```
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| filename | string | 是 | 路径参数，即存储 key：`<skills\|uploads>/<user_id>/<job_id>/<file>` |
+
+存储根目录为 `LOCAL_DATA_DIR/storage`（未设置时退回 `data/storage`）。
+
+**鉴权与路径校验**
+
+- 归属按 key 里的 `user_id` 段判定：非本人且非管理员一律 `403`，
+  **不区分「文件不存在」与「无权访问」**，避免用本接口探测他人文件。
+- 路径先归一化再取段：空段、`.`、`..`、反斜杠、以 `/` 开头，或归一化后与原路径
+  不一致时一律拒绝（`%2e%2e` 解码后同样命中）。
+- 解析后的真实路径必须仍落在存储根目录内，越界返回 `403 Invalid file path`（管理员
+  不受归属限制，但同样受这条越界检查约束）。
+
+**响应 — 成功**
+
+直接返回文件二进制流：
+
+```
+Content-Type: application/zip          # .zip 文件显式指定；其它后缀由 Flask 按扩展名推断
+Content-Disposition: attachment; filename="<basename>"
+```
+
+**错误响应**
+
+| HTTP 状态码 | 场景 | 响应体 |
+|-------------|------|--------|
+| 401 | 缺少 token | `{"error": "Authentication required"}` |
+| 401 | token 无效、已过期或已登出 | `{"error": "Invalid token"}` |
+| 403 | 路径不属于当前用户、或路径段不可解析（无法取出合法 `user_id`） | `{"error": "You do not have access to this file"}` |
+| 403 | 归一化后跳出了存储根目录 | `{"error": "Invalid file path"}` |
+| 404 | 存储中没有该文件 | `{"error": "File not found: <filename>"}` |
+
+> S3 后端下本接口不参与下载链：`download_url` 直接是预签名地址，不需要走这里。
+
+---
+
 ## 5. 通用说明
 
 ### 5.1 认证方式
@@ -844,13 +961,16 @@ Authorization: Bearer <token>
 
 token 在调用 `/api/auth/verify-code` 登录成功后获取。
 
-**认证失败统一响应**：
+**认证失败响应**（按路由分别定义，不是全局统一文案）：
 
-```json
-{"error": "No token provided"}     // 400：未提供 token
-{"error": "Invalid token"}          // 401：token 无效、已过期或已登出
-```
+| 场景 | 路由 | 响应 |
+|------|------|------|
+| 缺少 token | `/api/user/status`、`/api/user/skills`、`/api/auth/logout` | `400 {"error": "No token provided"}` |
+| 缺少 token | `/api/upload`、`/api/status/<job_id>`、`/api/stop/<job_id>`、`/api/delete/<job_id>`、`/download/<job_id>`、`/api/local-download/<path>`、`/api/jobs`、`/api/metadata/<job_id>`、`/api/skill/<job_id>/<skill_file>` | `401 {"error": "Authentication required"}` |
+| token 无效、已过期或已登出 | 上述全部受保护路由 | `401 {"error": "Invalid token"}` |
 
+> 例外：`/api/auth/logout` 对无法解析的 token 仍返回 `200`（幂等，不泄露信息），见 1.3。
+>
 > 已通过 `/api/auth/logout` 撤销的 token（含 DEV 模式的 `dev_token_*`）一律按 `401` 处理。
 
 ---
@@ -892,3 +1012,25 @@ token 在调用 `/api/auth/verify-code` 登录成功后获取。
 - 通过阿里云短信发送真实验证码
 - 验证码有效期 300 秒，最多尝试 3 次
 - token 格式为 `token_<user_id>_<random_hex>`
+
+---
+
+## 6. 页面入口
+
+### 6.1 首页
+
+单页应用入口，无需认证。上传、进度轮询、技能预览与下载都在这一页完成（原生 JS，无构建步骤）。
+
+**请求**
+
+```
+GET /
+```
+
+**响应 — 成功**
+
+```
+Content-Type: text/html; charset=utf-8
+```
+
+直接返回 `templates/index.html` 的 HTML，没有 JSON 包装，也没有其它错误分支。
