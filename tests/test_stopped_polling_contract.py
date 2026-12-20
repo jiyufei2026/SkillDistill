@@ -1,9 +1,16 @@
-"""停炉轮询契约（PR #23 评审遗留四条的前端断言）。
+"""停炉轮询与「只有一套轮询」契约。
 
-仓库没有 JS 运行环境，只能对 `templates/index.html` 做文本契约断言，钉住四处：
+仓库没有 JS 运行环境，只能对 `templates/index.html` 做文本契约断言，钉住八处
+（与文件内 8 个用例一一对应）：
 
-- 三套轮询（WithModal / 普通 / WithoutModal）都认 `status.status === 'stopped'`，
-  清定时器、把卡片刷成 stopped，且不弹成功/失败弹窗；
+- `pollJob` 的 mode 只认白名单：拼错按默认模式跑并留痕，不能靠 `||` 静默降级；
+- 轮询实现不重复：每个实现（统一实现 pollJob + 待迁移的遗留实现）只允许持有
+  一份循环体，定义 / `/api/status` 请求点 / 定时器登记点的数量必须相等，复制一份
+  实现出来另起一套会立刻让等式不成立；
+- 每个轮询实现的 stopped 分支都走 `markJobStopped()`：清定时器、清定时器登记；
+- `markJobStopped()` 是 stopped 终态的唯一落点：落终态、写「已手动停止」、重渲染，
+  且不弹成功/失败弹窗；
+- `pollJob` 遇到 `/api/status` 404 必须停表（清 interval + 清登记），不能每秒空转；
 - 停炉成功提示用「已停炉」标题，不走 showAlert 的默认标题「铸成」；
 - 终态卡片不再渲染「N 个技能」，避免 0 被读成「生成失败」；
 - 停止确认文案不再承诺不存在的「重新开始」入口。
@@ -14,12 +21,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INDEX_HTML = (REPO_ROOT / "templates" / "index.html").read_text(encoding="utf-8")
 
-# 三个轮询函数：函数名 -> 该函数体内「更新书籍状态」用的局部变量名
-POLLERS = {
-    "checkStatusForBookWithModal": "currentBookIndex",
-    "checkStatusForBook": "bookIndex",
-    "checkStatusForBookWithoutModal": "currentBookIndex",
-}
+# 轮询实现清单。pollJob 是统一实现（当前尚无调用方，调用方由后续两个迁移 PR 完成）；
+# 两套遗留实现待迁移删除。迁移完成时把名字从这里删掉，下面的计数断言随之收敛到 1。
+LEGACY_POLLERS = (
+    "checkStatusForBook",
+    "checkStatusForBookWithoutModal",
+)
+POLL_IMPLEMENTATIONS = ("pollJob",) + LEGACY_POLLERS
 
 
 def _js_function(name):
@@ -29,26 +37,92 @@ def _js_function(name):
     return INDEX_HTML[start:end if end != -1 else len(INDEX_HTML)]
 
 
-def test_every_poller_handles_stopped_status():
-    """三套轮询都必须有 stopped 分支：清定时器 + 落 stopped 终态 + 重渲染卡片。"""
-    for name, index_var in POLLERS.items():
+def _js_block_from(start_marker, end_marker):
+    """从任意标记切一段源码（用于不在顶层 function 边界上的常量声明）。"""
+    start = INDEX_HTML.index(start_marker)
+    end = INDEX_HTML.find(end_marker, start)
+    assert end != -1, f"找不到结束标记：{end_marker}"
+    return INDEX_HTML[start:end]
+
+
+def test_poll_job_mode_is_whitelisted():
+    """mode 只认白名单：拼错按默认模式跑并留痕，不能靠 `||` 静默降级。"""
+    whitelist = _js_block_from("const POLL_MODES =", "const POLL_INTERVAL_MS")
+    assert "'silent'" in whitelist and "'notify'" in whitelist, "白名单必须覆盖两种模式"
+    assert "'modal'" not in INDEX_HTML, "modal 模式已删除，不能留在白名单或调用点"
+
+    body = _js_function("pollJob")
+    assert "POLL_MODES.includes(options.mode)" in body, "mode 必须过白名单校验"
+    assert "console.warn" in body, "未知 mode 必须留痕，不能静默按默认值处理"
+    assert "options.mode || " not in body, "不能再靠 || 默认值吃掉拼写错误"
+
+
+def test_polling_loop_is_not_duplicated():
+    """每个轮询实现只能有一份循环体：复制实现会让请求点/登记点数量超出清单。
+
+    成文约束（流程约束，测试无法自动拦截）：`LEGACY_POLLERS` 只减不增，每迁移
+    一套就删掉一条；后续两个迁移 PR 合入后清单清空，等式收敛为「只有一套轮询」。
+    评审迁移 PR 时以此为准：新增条目、或迁移后不删条目，都应被退回。
+    """
+    for name in POLL_IMPLEMENTATIONS:
+        assert INDEX_HTML.count(f"function {name}(") == 1, f"{name} 只能有一份定义"
+
+    expected = len(POLL_IMPLEMENTATIONS)
+    assert INDEX_HTML.count("/api/status/${jobId}") == expected, (
+        f"/api/status 请求点必须与轮询实现一一对应（当前应为 {expected} 处），"
+        "多一处就说明又复制了一套轮询"
+    )
+    assert INDEX_HTML.count("statusCheckIntervals[jobId] = intervalId") == expected, (
+        f"定时器登记点必须与轮询实现一一对应（当前应为 {expected} 处）"
+    )
+    assert INDEX_HTML.count("setInterval(async () => {") == expected, (
+        f"轮询类 setInterval 注册点必须与轮询实现一一对应（当前应为 {expected} 处）"
+    )
+
+
+def test_every_poller_reuses_single_stopped_sink():
+    """所有轮询实现的 stopped 分支都走 markJobStopped()：清表 + 落终态，且不弹窗。"""
+    for name in POLL_IMPLEMENTATIONS:
         body = _js_function(name)
         assert "status.status === 'stopped'" in body, f"{name} 缺 stopped 分支"
         marker = body.index("status.status === 'stopped'")
-        # 分支体到「处理中」注释为止，避免把后面的 catch 也算进来
-        branch = body[marker:body.index("Processing", marker)]
+        # 分支止于下一个 else（代码文本，不依赖注释文案）
+        branch = body[marker:body.index("} else", marker)]
 
         assert "clearInterval(intervalId)" in branch, f"{name} stopped 分支必须清定时器"
         assert "delete statusCheckIntervals[jobId]" in branch, (
             f"{name} stopped 分支必须清掉定时器登记"
         )
-        assert f"myBooks[{index_var}].status = 'stopped'" in branch, (
-            f"{name} stopped 分支必须把卡片刷成 stopped"
+        assert "markJobStopped(jobId)" in branch, (
+            f"{name} stopped 分支必须落到统一终态 markJobStopped()"
         )
-        assert "renderBooks()" in branch, f"{name} stopped 分支必须重渲染卡片"
         # 停炉不是成功也不是失败：不许弹任何结果弹窗
         assert "showAlert" not in branch, f"{name} stopped 分支不得弹窗"
         assert "showSuccessModal" not in branch, f"{name} stopped 分支不得弹成功弹窗"
+
+
+def test_mark_job_stopped_is_single_terminal_sink():
+    """stopped 终态只有 markJobStopped() 一个落点，且不夹带任何弹窗。"""
+    body = _js_function("markJobStopped")
+    assert "book.status = 'stopped'" in body, "终态落点必须把卡片刷成 stopped"
+    assert "book.currentStep = '已手动停止'" in body, "进度文案要写「已手动停止」"
+    assert "delete book.error" in body, "停炉不保留上一次的失败原因"
+    assert "saveData()" in body and "renderBooks()" in body, "落终态后要持久化并重渲染"
+    assert "showAlert" not in body and "showSuccessModal" not in body, "终态落点不得弹窗"
+
+    assert INDEX_HTML.count("markJobStopped(jobId);") == len(POLL_IMPLEMENTATIONS), (
+        "每个轮询实现的 stopped 分支都要调到这个落点"
+    )
+
+
+def test_poll_job_stops_polling_on_404():
+    """pollJob 收到 404 必须停表：清 interval + 清登记，不能每秒空转。"""
+    body = _js_function("pollJob")
+    marker = body.index("includes('404')")
+    branch = body[marker:]
+
+    assert "clearInterval(intervalId)" in branch, "404 分支必须 clearInterval"
+    assert "delete statusCheckIntervals[jobId]" in branch, "404 分支必须清掉定时器登记"
 
 
 def test_stop_success_alert_uses_stopped_title():
