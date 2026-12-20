@@ -5835,126 +5835,10 @@
             renderBooks();
         }
 
-        // 轮询入口：首屏恢复「处理中」任务时由此启动，复用卡片进度模式的轮询
+        // 轮询入口：首屏恢复「处理中」任务时由此启动，走 pollJob 的静默模式
+        // （卡片进度自己刷，终态不弹提示；404 会落 failed 并停表）
         function startStatusPolling(jobId) {
-            checkStatusForBook(jobId);
-        }
-
-        // Check status for a specific book (without modal, for page refresh)
-        function checkStatusForBook(jobId) {
-            console.log(`🔔 checkStatusForBook called for jobId: ${jobId}`);
-            
-            // Clear existing interval for this book if it exists
-            if (statusCheckIntervals[jobId]) {
-                console.log(`🔄 Clearing existing interval for jobId: ${jobId}`);
-                clearInterval(statusCheckIntervals[jobId]);
-            }
-
-            let lastProgress = -1;
-            let sameProgressCount = 0;
-            let checkCount = 0;
-
-            const intervalId = setInterval(async () => {
-                checkCount++;
-                const timestamp = new Date().toLocaleTimeString();
-                try {
-                    console.log(`📡 [${timestamp}] Checking status for jobId: ${jobId} (check #${checkCount})`);
-                    const response = await fetch(`/api/status/${jobId}`);
-                    
-                    if (!response.ok) {
-                        console.error(`❌ HTTP ${response.status}: ${response.statusText}`);
-                        return;
-                    }
-                    
-                    const status = await response.json();
-                    console.log(`📊 Status response:`, status);
-
-                    // Check if progress is stuck (warn after 30 seconds, normal for complex processing)
-                    if (status.progress === lastProgress) {
-                        sameProgressCount++;
-                        if (sameProgressCount % 10 === 0) {
-                            console.log(`ℹ️ Processing at ${status.progress}% (waiting for ${sameProgressCount}s, some stages may take longer)`);
-                        }
-                        if (sameProgressCount >= 60) {
-                            console.warn(`⚠️ Progress still at ${status.progress}% after ${sameProgressCount}s - this is normal for complex analysis stages`);
-                        }
-                    } else {
-                        sameProgressCount = 0;
-                        lastProgress = status.progress;
-                    }
-
-                    // Find and update the book
-                    const bookIndex = myBooks.findIndex(book => book.jobId === jobId);
-                    if (bookIndex !== -1) {
-                        myBooks[bookIndex].progress = status.progress;
-                        myBooks[bookIndex].currentStep = status.current_step;
-
-                        if (status.status === 'completed') {
-                            clearInterval(intervalId);
-                            delete statusCheckIntervals[jobId];
-                            console.log(`✅ Job ${jobId} completed!`);
-
-                            // Get skill data
-                            try {
-                                const metaResponse = await authFetch(`/api/metadata/${jobId}`);
-                                if (!metaResponse) throw new Error('鉴权失败');
-                                const meta = await metaResponse.json();
-
-                                myBooks[bookIndex].status = 'success';
-                                myBooks[bookIndex].skills = meta.total_skills || 3;
-                                myBooks[bookIndex].downloadUrl = status.download_url;
-                            } catch (e) {
-                                myBooks[bookIndex].status = 'success';
-                                myBooks[bookIndex].skills = 3;
-                            }
-
-                            saveData();
-                            renderBooks();
-                        } else if (status.status === 'failed') {
-                            clearInterval(intervalId);
-                            delete statusCheckIntervals[jobId];
-                            myBooks[bookIndex].status = 'failed';
-                            myBooks[bookIndex].error = status.error || '未知错误';
-                            saveData();
-                            renderBooks();
-                        } else if (status.status === 'stopped') {
-                            // 别的标签页停的炉：本地也刷成已停炉，不再显示「冶炼中」
-                            clearInterval(intervalId);
-                            delete statusCheckIntervals[jobId];
-                            markJobStopped(jobId);
-                        } else {
-                            // Processing - update UI with progress (partial update, no full re-render)
-                            console.log(`📊 Updating progress: ${status.progress}%, step: ${status.current_step}`);
-                            updateBookCardProgress(jobId, status.progress, status.current_step);
-                        }
-                    } else {
-                        console.warn(`⚠️ Book not found for jobId: ${jobId}`);
-                    }
-                } catch (error) {
-                    console.error(`❌ [${timestamp}] Status check error:`, error);
-
-                    // Handle 404 errors (job not found - possibly server restart)
-                    if (error.message && error.message.includes('404')) {
-                        console.warn(`⚠️ Job ${jobId} not found (404) - server may have restarted`);
-                        clearInterval(intervalId);
-                        delete statusCheckIntervals[jobId];
-
-                        // Update book status to indicate job is lost
-                        const bookIndex = myBooks.findIndex(book => book.jobId === jobId);
-                        if (bookIndex !== -1) {
-                            myBooks[bookIndex].status = 'failed';
-                            myBooks[bookIndex].error = '任务状态丢失（服务器可能已重启），请重新上传文件';
-                            myBooks[bookIndex].progress = 0;
-                            saveData();
-                            renderBooks();
-                        }
-                    }
-                }
-            }, 1000);
-
-            console.log(`✅ Started status checking interval for jobId: ${jobId}`);
-            // Save interval ID to global object
-            statusCheckIntervals[jobId] = intervalId;
+            pollJob(jobId, { mode: 'silent' });
         }
 
         // Check status for a specific book without modal (update on book card)
@@ -6149,7 +6033,7 @@
             
             processingBooks.forEach(book => {
                 console.log(`  - ${book.title} (jobId: ${book.jobId})`);
-                checkStatusForBook(book.jobId);
+                pollJob(book.jobId, { mode: 'silent' });
             });
         }
 

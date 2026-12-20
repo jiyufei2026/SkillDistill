@@ -21,10 +21,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INDEX_HTML = (REPO_ROOT / "templates" / "index.html").read_text(encoding="utf-8")
 
-# 轮询实现清单。pollJob 是统一实现（当前尚无调用方，调用方由后续两个迁移 PR 完成）；
-# 两套遗留实现待迁移删除。迁移完成时把名字从这里删掉，下面的计数断言随之收敛到 1。
+# 轮询实现清单。pollJob 是统一实现（首屏恢复已迁移到它的 silent 模式）；
+# 上传后那套遗留实现待迁移删除。迁移完成时把名字从这里删掉，下面的计数断言随之收敛到 1。
 LEGACY_POLLERS = (
-    "checkStatusForBook",
     "checkStatusForBookWithoutModal",
 )
 POLL_IMPLEMENTATIONS = ("pollJob",) + LEGACY_POLLERS

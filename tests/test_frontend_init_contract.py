@@ -31,7 +31,9 @@ def test_start_status_polling_is_defined_before_use():
     """轮询入口有定义（函数声明会提升，调用点在源码里可以更早），且接到卡片进度模式上。"""
     assert "function startStatusPolling(" in INDEX_HTML, "startStatusPolling 必须定义"
     body = _js_function("startStatusPolling")
-    assert "checkStatusForBook(jobId)" in body, "startStatusPolling 必须复用 checkStatusForBook"
+    assert "pollJob(jobId, { mode: 'silent' })" in body, (
+        "startStatusPolling 必须复用 pollJob 的静默模式"
+    )
     assert "startStatusPolling(book.jobId)" in INDEX_HTML, "loadData 仍需为处理中任务启动轮询"
 
 
