@@ -41,7 +41,7 @@
 | S11 | `/api/metadata`、`/api/skill` 只读热目录（`app.py:1265-1273`、`:1283-1308`） | 重启/清理后即使对象存在也 404；对比 `/api/user/skills` 已有“DB 空 → 读对象存储 → 回写”（`:1934-1948`）的读修复范式，未推广 | 否 |
 | S12 | `/api/featured-skills` 的对象回退是死代码：`app.py:2017-2024` 的 `select` 没有 `metadata_storage_key`，`:2028-2031` 的 `row.get` 恒为 `None` | `skills_data` 为空的老记录在首页静默消失 | 否。`test_featured_skills_returns_rows_in_local_mode` 只覆盖有 `skills_data` 的行 |
 | S13 | 删除只按 key 列表、不删前缀：`s3_storage.py:240-274` 逐 key `unlink`/`delete_file`；本地模式不删空目录（`:251-263`），未知对象（S2）也删不到 | 本地 `data/storage` 目录膨胀；S3 计费残留；清理失败只有一条 `safe_log`，无失败清单 | 部分：删除竞态有测试，前缀/未知对象无测试 |
-| S14 | DB 清理失败即放弃对象清理：`app.py:997-1011`，DB 异常只记日志；若任务已不在内存（重启后）且 DB 查询失败，没有 key 可删 | 对象永久孤儿，且无人知晓 | 部分：`test_delete_removes_store_when_s3_cleanup_raises` 只保证 store 记录被移除 |
+| S14 | DB 清理失败即放弃对象清理：`app.py:1974-1988`，DB 异常只记日志；若任务已不在内存（重启后）且 DB 查询失败，没有 key 可删 | 对象永久孤儿，且无人知晓 | 部分：`test_delete_removes_store_when_s3_cleanup_raises` 只保证 store 记录被移除 |
 | S15 | key 由未校验的 `user_id` 拼接：`s3_storage.py:92`、`:116`、`:172`、`:193`；`user_id` 可来自 dev token 后缀（`app.py:1341-1345`，只校验“归一化后是 11 位手机号”，不校验原串字符集） | `user_id` 含 `/` 时 key 段数错位：本人下载被 403（`_path_owner` 解析到错误段），前缀清理与推导 key 全部失效 → 孤儿 | 否。`local_download` 有路径校验（`app.py:1205-1210`），但仅下载读路径，且不覆盖 key 生成 |
 | S16 | 启动恢复全表扫描：`app.py:316` `select('*').eq('status','completed')` 无 limit | 启动阻塞在 DB，任务多时内存膨胀（审计 R14） | 否。与一致性间接相关（恢复顺序/归属），本阶段只记录，不处理 |
 
@@ -135,7 +135,7 @@ uploads/{user_id}/{job_id}/{filename}
 ### 2.4 本阶段不引入的
 
 - 不做 S3 key 布局迁移（历史对象保持可读）。
-- **不新增 `user_skills.storage_state` 列（该列未实现，属未来设计）**。当前口径是**下载时运行时推断**：`/download` 按 §3.1 的固定顺序逐层探测（DB `zip_storage_key` → 推导 key → 热文件），命中哪一层只写日志、不入库；`storage_state=local_only` 这类持久化标记现在既没有列也没有读写代码，不要在接口文档或运维口径里当成已有契约。将来实现需要 schema 迁移：Supabase 侧要 migration 脚本，`local_db.py:67` 的 `create_all` 不会给已存在的表加列，只改建表语句对存量库无效，会破坏“一轮完成”的前提。失败可观测性暂由日志 + 失败清单承担（§5.3）。
+- **不新增 `user_skills.storage_state` 列（该列未实现，属未来设计）**。当前口径是**下载时运行时推断**：`/download` 按 §3.1 的固定顺序逐层探测（DB `zip_storage_key` → 推导 key → 热文件），命中哪一层只写日志、不入库；`storage_state=local_only` 这类持久化标记现在既没有列也没有读写代码，不要在接口文档或运维口径里当成已有契约。将来实现需要 schema 迁移：Supabase 侧要 migration 脚本，`local_db.py:68` 的 `create_all` 不会给已存在的表加列，只改建表语句对存量库无效，会破坏“一轮完成”的前提。失败可观测性暂由日志 + 失败清单承担（§5.3）。
 - 不做双写（S3 + 本地同时写）：当前 `USE_LOCAL_STORAGE` 是二选一，双写会放大一致性问题。
 
 ---
@@ -268,17 +268,22 @@ uploads/{user_id}/{job_id}/{filename}
 
 1. 日志：`[Storage][delete] backend=local op=prefix prefix=<p> job=<id> failed=<err>`；汇总 `[Storage][delete] job=<id> deleted=<n> failed=<m>`。
 2. 失败清单：`LOCAL_DATA_DIR/storage_gc_failures.jsonl` 追加一行 `{"ts","backend","op","target","job_id","error"}`（本地模式）。写失败退化为纯日志，不影响接口返回。
-3. 失败不谎报“清理完成”：对象删不净时**保留 `user_skills` 行并置 `stopped`**（`skills_count`/`skills_data` 清零，存储 key 故意保留，供按 key 重试），对外表现因此是：
-   - `/download/<job_id>` 返回 **410**——状态门先于任何存储访问，`stopped` 不会再签发下载地址；
+3. 失败不谎报“清理完成”：对象删不净、且 **DB 可达并有该任务的 `user_skills` 行**时，**保留行并置 `stopped`**（`skills_count`/`skills_data` 清零，存储 key 故意保留，供按 key 重试），对外表现因此是：
+   - `/download/<job_id>` 返回 **410**——状态门先于任何存储访问（口径见 API.md §4.1），`stopped` 不会再签发下载地址；
    - `/api/user/skills` **仍能列出**该行（`status=stopped`），用户不会以为任务凭空消失；
-   - 删除接口在「对象没删净、行已落终态」时返回 200，但 `message` 改为「Job deleted, but some storage objects could not be removed」并带 `objects_remaining`，不再复用「Job deleted successfully」；**行改终态本身失败时返回 500**（内存与热文件已清、行却仍可下载，不能算成功）。
+   - 删除接口在「对象没删净、行已落终态」时返回 200，但 `message` 改为「Job deleted, but some storage objects could not be removed」并带 `objects_remaining`（失败 key 数 + 失败前缀数，前缀只计 1），不再复用「Job deleted successfully」；**行改终态本身失败时返回 500**（内存记录已清、行却仍可下载，不能算成功）。
    - 失败清单只供**人工排查**；`test_delete_removes_store_when_s3_cleanup_raises` 的「store 记录必移除」约定保持。
 
 > 口径来源：#36（`8579f77`）已把「保留行 + 置 stopped」合入主干，本节描述的就是主干现状。
 
-**已知残余（待后续 PR）**：行改终态这一步本身失败时接口返回 500，但 `user_skills` 行仍停在 `completed`、存储 key 也在，`/download` 仍可能返回 200 并签发地址；进程内删除墓碑（`job_store.mark_deleted`）只挡 `/api/status` 的孤儿恢复，挡不住下载门。彻底封闭需要墓碑持久化或「删除中」中间态，属后续 PR，本阶段不做。
+**已知残余（待后续 PR）**：
 
-**失败对象的重试目前是人工动作**：删除失败时故意把 `user_skills` 行保留为 `stopped` 终态（行在、对象也在，`/api/user/skills` 一直可见，重试即用户再删一次），而离线 GC 的候选是「`job_id` 既不在 `user_skills` 也不在 `job_store`」，这类 job 永远进不了候选，`scripts/storage_gc.py` 也不读取失败清单。清单只用于定位问题，自动重试留到后续阶段。
+- **行改终态失败**：更新 `status=stopped` 本身失败时接口返回 500，但 `user_skills` 行仍停在 `completed`、存储 key 也在，`/download` 仍可能返回 200 并签发地址；
+- **DB 查询失败**：DB 不可达或 `select` 抛错时（`app.py:1974-1988`）不做任何行更新，行停在 `completed`；对象也没删净时接口返回 **200 部分成功**（`message` + `objects_remaining`），`/download` 状态门照旧放行并可能签发 `download_url`。
+
+两条并列，同属删除墓碑缺口：进程内删除墓碑（`job_store.mark_deleted`）只挡 `/api/status` 的孤儿恢复，挡不住下载门。彻底封闭需要墓碑持久化或「删除中」中间态，属后续 PR，本阶段不做。
+
+**失败对象的重试目前是人工动作**：对象删除失败、且 DB 可达并有该行时，故意把 `user_skills` 行保留为 `stopped` 终态（行在、对象也在，`/api/user/skills` 一直可见，重试即用户再删一次），而离线 GC 的候选是「`job_id` 既不在 `user_skills` 也不在 `job_store`」，这类 job 永远进不了候选，`scripts/storage_gc.py` 也不读取失败清单。清单只用于定位问题，自动重试留到后续阶段。
 
 ### 5.4 离线 GC（切片 3）
 
