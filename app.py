@@ -297,6 +297,10 @@ EMPTY_SKILLS_MESSAGES = {
     ),
 }
 
+# 通用异常失败（没有更具体归因）：内存状态与 user_skills 行共用同一个 reason，
+# 避免「/api/status 不给原因、DB 行却另说一套」。
+FAILURE_REASON_PROCESSING_ERROR = "processing_error"
+
 
 # ============================================================================
 # 配额（审计 R7 / 阶段 5）：上传预占 -> 成功计次 -> 失败/停止/删除归还
@@ -1137,8 +1141,65 @@ def _empty_skills_failure(results):
     return fallback, EMPTY_SKILLS_MESSAGES[fallback]
 
 
+def _persist_failed_skill(job_id, reason, message):
+    """把 failed 终态写进 user_skills，重启后仍可见、仍不可下载。
+
+    此前 failed 只存在于内存：进程一没，`/api/user/skills` 就再也列不出来；若磁盘
+    上还残留 metadata.json，恢复路径甚至会把它当成 completed 复活（最坏情况产物
+    可下载、配额却没扣）。这里落一行 status='failed'，与 completed/stopped 同表。
+
+    - 不新增列：Supabase 侧没有迁移脚本，`local_db.py` 的 create_all 也不会给已存在
+      的表加列，因此 failure_reason / failure_message 落在 skills_data JSON 里；
+    - 只有能解析出安全 owner 时才落库；legacy（无 user_id）不猜归属；
+    - 存储 key 刻意保留：异常可能发生在上传之后，key 是后续 /delete 清理孤儿的唯一
+      线索；下载门只认 status='completed'，failed 行签不出地址；
+    - 写库失败不阻断失败收尾（内存状态仍是权威），只记日志。
+    """
+    job = job_store.get(job_id) or {}
+    user_id = job.get('user_id')
+    if not _is_safe_key_segment(user_id):
+        safe_log(f"[Fail] skip persist failed job={job_id} reason=unsafe_owner")
+        return False
+    pdf_name = (
+        job.get('original_filename')
+        or os.path.basename(job.get('filename') or '')
+        or 'unknown.pdf'
+    )
+    fields = {
+        'status': 'failed',
+        'skills_count': 0,
+        'skills_data': {
+            'failure_reason': reason,
+            'failure_message': message,
+        },
+    }
+    try:
+        client = get_supabase_client(use_service_role=True)
+        existing = client.table('user_skills').select('job_id').eq('job_id', job_id).execute()
+        if existing.data:
+            # 极端竞态下工作线程可能已写入 completed 行：状态改回 failed，
+            # 让 DB 与内存一致；产物随之不可下载。
+            client.table('user_skills').update(fields).eq('job_id', job_id).execute()
+        else:
+            record = dict(fields)
+            record.update({
+                'user_id': user_id,
+                'job_id': job_id,
+                'pdf_name': pdf_name,
+            })
+            client.table('user_skills').insert(record).execute()
+        safe_log(
+            f"[Fail] Persisted failed job={job_id} reason={reason} "
+            f"owner={_mask_uid(user_id)}"
+        )
+        return True
+    except Exception as e:
+        safe_log(f"[Fail] Failed to persist failed job={job_id}: {type(e).__name__}")
+        return False
+
+
 def _fail_job_on_empty_skills(job_id, results, output_dir):
-    """0 技能：归还预占后置 failed，不打包、不上传、不写 user_skills。
+    """0 技能：归还预占后置 failed，不打包、不上传，落一行 failed 供列表可见。
 
     归还必须早于终态发布：`/api/status` 一旦可见 failed，余额就得已经回到用户
     账上，否则「任务已失败、配额还没还」的毫秒级窗口会被立刻读到（CI 偶发
@@ -1146,7 +1207,8 @@ def _fail_job_on_empty_skills(job_id, results, output_dir):
     时它们归还的是同一笔预占，pop 只会成功一次。
 
     停止/删除已抢先时终态已冻结，set_status 返回 False：状态与配额都已由那条
-    路径处理，这里直接退出，不新造一套互斥逻辑。
+    路径处理，这里直接退出，不新造一套互斥逻辑，也不落库（否则会复活已被删除
+    任务的行）。
     """
     reason, message = _empty_skills_failure(results)
     _refund_quota(job_id)
@@ -1160,6 +1222,9 @@ def _fail_job_on_empty_skills(job_id, results, output_dir):
     ):
         safe_log(f"[Process] Job {job_id}: empty result but job already terminal, skip")
         return False
+
+    # 终态已发布才落库：failed 行要和内存里的 reason / message 一致。
+    _persist_failed_skill(job_id, reason, message)
 
     # 此时还没 save_results / 打包 / 上传，目录里最多是空壳，直接清掉，
     # 避免残留目录被 /api/status 的孤儿恢复路径当成可恢复任务。
@@ -1412,12 +1477,18 @@ def process_pdf(job_id, pdf_path, language, user_id):
         # 失败不计费：归还上传时预占的配额。归还必须早于终态发布，理由同
         # `_fail_job_on_empty_skills`：failed 一旦可见，余额就该已经还回去了。
         _refund_quota(job_id)
-        job_store.set_status(
+        failed_published = job_store.set_status(
             job_id,
             'failed',
             error=PUBLIC_ERROR_MESSAGE,
             current_step='处理出错',
+            failure_reason=FAILURE_REASON_PROCESSING_ERROR,
         )
+        # 终态发布成功才落库：停止/删除抢先时终态已冻结，落库会把那一行复活。
+        if failed_published:
+            _persist_failed_skill(
+                job_id, FAILURE_REASON_PROCESSING_ERROR, PUBLIC_ERROR_MESSAGE
+            )
         safe_log(f"Error in process_pdf: {error_detail}")
 
         # Clean up partial output files to save disk space
@@ -3175,14 +3246,14 @@ def get_user_skills():
                 except (json.JSONDecodeError, IndexError, KeyError):
                     pass
 
-        # Also include in-flight and user-stopped jobs from memory that are not yet
-        # in database. stopped 是终态：内存里可能还没落库（落库失败/legacy 任务），
-        # 但用户刚停过的任务不能立刻从列表里消失。
+        # Also include in-flight and terminated jobs from memory that are not yet
+        # in database. stopped / failed 都是终态：内存里可能还没落库（落库失败/
+        # legacy 任务），但这些任务不能立刻从列表里消失。
         completed_job_ids = {s['job_id'] for s in skills_list}
         for job_id, job_data in job_store.list_jobs().items():
             if (job_data.get('user_id') == user_id and 
                 job_id not in completed_job_ids and
-                job_data.get('status') in ('processing', 'pending', 'queued', 'stopped')):
+                job_data.get('status') in ('processing', 'pending', 'queued', 'stopped', 'failed')):
                 skills_list.append({
                     'job_id': job_id,
                     'pdf_name': job_data.get('original_filename', os.path.basename(job_data.get('filename', ''))),
