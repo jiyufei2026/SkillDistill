@@ -1,6 +1,7 @@
 name: App Key Health
 
-# 手动触发的「钥匙体检」：确认 App ID、安装与私钥三者仍然配对。
+# 手动触发的「权限体检」：确认 App ID、安装与私钥三者仍然配对，并打印安装权限、
+# 探针 actions:write 是否已生效。
 # 唯一入口是 workflow_dispatch：本流程消耗私钥，不能挂在 push / pull_request 上被动跑。
 on:
   workflow_dispatch:
@@ -42,3 +43,53 @@ jobs:
             echo "::error::配对失败：期望 total_count=1、仓库 $EXPECTED，实际 total_count=${total:-<空>}、仓库=${names:-<空>}"
             exit 1
           fi
+
+      - name: 用私钥签 JWT 并打印安装权限
+        id: perms
+        env:
+          # 私钥只经环境变量落盘到临时文件，不进命令行参数、不回显；全程不用 curl -v、不用 set -x
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          INSTALLATION_ID: "195087361"
+        run: |
+          set -euo pipefail
+          # JWT 有效期 9 分钟（低于 GitHub 的 10 分钟上限），iat 回拨 60 秒容忍时钟偏差
+          key="$RUNNER_TEMP/app.pem"
+          (umask 077; printf '%s\n' "$APP_PRIVATE_KEY" > "$key")
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          now=$(date +%s)
+          header=$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | b64url)
+          payload=$(printf '{"iat":%d,"exp":%d,"iss":"6306920"}' "$((now - 60))" "$((now + 540))" | b64url)
+          jwt="$header.$payload.$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -sign "$key" | b64url)"
+          body=$(curl -sS --fail-with-body \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $jwt" \
+            "https://api.github.com/app/installations/$INSTALLATION_ID")
+          echo "安装 $INSTALLATION_ID 返回的 permissions："
+          printf '%s' "$body" | jq -S '.permissions'
+
+      - name: 探针：空体 dispatch（不产生任何运行）
+        env:
+          TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          # 请求体故意缺必填 ref：鉴权通过时 GitHub 回 422，不会创建任何运行、分支或 PR
+          code=$(curl -sS -o "$RUNNER_TEMP/probe.json" -w '%{http_code}' \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{}' \
+            https://api.github.com/repos/jiyufei2026/SkillDistill/actions/workflows/push-patch.yml/dispatches)
+          echo "dispatch 探针 HTTP 状态码：$code"
+          case "$code" in
+            422) echo "422：权限已生效——鉴权通过，仅缺必填 ref（预期结果）" ;;
+            403) echo "::error::403：权限未生效——App 尚未获批 actions:write，或令牌签发于批准前"
+                 exit 1 ;;
+            404) echo "::error::404：workflow 不在默认分支上"
+                 exit 1 ;;
+            401) echo "::error::401：安装令牌本身不合法"
+                 exit 1 ;;
+            *) echo "::error::意外状态码 $code"
+               jq -S . "$RUNNER_TEMP/probe.json" || cat "$RUNNER_TEMP/probe.json"
+               exit 1 ;;
+          esac
