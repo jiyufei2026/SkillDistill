@@ -321,7 +321,7 @@ uploads/{user_id}/{job_id}/{filename}
   - 新增 `_resolve_restore_owner(job_id, metadata)`；
   - `restore_jobs_from_disk`（`:246-299`）补 `user_id`，`filename` 改由 `_restore_filename()` 计算；
   - `restore_jobs_from_database`（`:301-351`）复用 helper；
-  - `/api/status` 孤儿恢复（`:811-820`）补 `user_id`；
+  - `/api/status` 孤儿恢复（`get_status`；原 `:811-820` 行号已随重构失效，改用函数名定位）补 `user_id`；
   - 启动顺序（`:354-355`）改为 DB 先、磁盘后。
 - 新增 `tests/test_storage_ownership.py`（4 个用例）。
 
@@ -350,7 +350,7 @@ uploads/{user_id}/{job_id}/{filename}
    - 只造输出目录（metadata 含安全 `user_id`）、不建内存任务 → `GET /api/status/{job}` → 200 且 `status == "completed"`；
    - 恢复后 `job_store.get(job_id)["user_id"]` 来自 metadata，且该 `job_id` 出现在本人 `/api/jobs`；
    - 先 `job_store.delete(job_id)` 立墓碑，再请求同一 id → **404**，`job_store.contains(job_id) is False`。
-   - **预期口径**：本用例只钉“metadata 已有 owner 时按 metadata 恢复”。若将来把 status 路径也改成 DB 优先（§4.1 的例外被取消），本用例需要连同 §4.3 一起更新，**不要**把“统一 DB 优先”当成回归目标去改它。
+   - **预期口径**：本用例钉的是「DB 无行时按 metadata 兜底解析归属」——孤儿任务本人 200、墓碑 404。status 的归属顺序已是「内存 → DB 行 → metadata」且 **DB 行优先**（§4.1 的例外已随 S2-B 取消，§4.3），统一 DB 优先就是当前目标；「DB 行优先于 metadata」由 `tests/test_status_auth.py::test_status_db_owner_overrides_metadata` 单独钉住，两层一起构成回归网。
 6. `test_restore_uses_db_row_mapping_without_lookup`
    - 传 `{job_id: {'user_id','pdf_name'}}` 映射、把 `_fetch_skill_row` 改成调用即抛错；
    - 任务仍恢复、`user_id` 来自映射、`filename` 来自映射的 `pdf_name`，且不抛异常（证明磁盘恢复不依赖逐目录查库）。
