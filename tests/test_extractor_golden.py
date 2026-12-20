@@ -2,6 +2,7 @@
 
 样例全部现场生成、不往仓库塞二进制，单份 < 10KB：
 - normal / no-text / headings-only / messy：reportlab 绘制（见下方 _*_pdf 构造函数）；
+- six-chapter / short-line / tiny-chapter：reportlab 绘制，锁章节数与正文不丢；
 - CID 乱码：tests/extractor_samples.py 的手写最小 PDF（Type0 + Identity-H 无
   ToUnicode），pdfminer 只能输出 ``(cid:NNNN)``。
 
@@ -86,15 +87,76 @@ def _write(tmp_path, name, data):
     return path
 
 
+def _chaptered_pdf_bytes(chapter_count, body_lines):
+    """chapter_count 章 × body_lines 行正文的标准书（每章一页，标题全规范）。"""
+    def make(n):
+        def draw(c):
+            c.drawString(72, 760, f"Chapter {n}: Heading Number {n}")
+            y = 730
+            for i in range(body_lines):
+                c.drawString(72, y, f"Paragraph {i} body text keeps the reader on the line.")
+                y -= 16
+
+        return draw
+
+    return _canvas_pdf([make(n) for n in range(1, chapter_count + 1)])
+
+
+def _short_line_body_pdf_bytes():
+    """正文以短句为主：两页各一条标题 + 40 行 5 字短句（连续短行 > 5）。"""
+    def make(n):
+        def draw(c):
+            c.drawString(72, 760, f"Chapter {n}: Heading")
+            y = 730
+            for i in range(40):
+                c.drawString(72, y, f"短句{i}")
+                y -= 16
+
+        return draw
+
+    return _canvas_pdf([make(1), make(2)])
+
+
 def test_golden_normal_text_pdf(tmp_path):
     extractor = PDFExtractor(_write(tmp_path, "normal.pdf", _normal_pdf_bytes()))
     chapters = extractor.extract()
 
-    assert len(chapters) == 1, "两章各 18 行会被合并逻辑并成一章，这是既有基线"
+    assert len(chapters) == 1, "两章各 18 行，18 < 20 会被短章规则并入前一章，这是既有基线"
     assert extractor.report.reason is None
     assert extractor.report.garbled is False
     assert extractor.report.pages_with_text == 2
     assert extractor.report.quality.cid_ratio == 0.0
+    assert extractor.report.dropped_short_chapters == 0
+
+
+def test_golden_multi_chapter_book_keeps_every_chapter(tmp_path):
+    """6 章 × 25 行：章节数不能被合并逻辑砍半。
+
+    回归：旧 ``_merge_small_chapters`` 有一条「< 50 行且下一章相关」分支，
+    实际没有任何相关性判断，6 章会被无条件并成 3 章，标题拼成 "A + B"。
+    """
+    extractor = PDFExtractor(_write(tmp_path, "six.pdf", _chaptered_pdf_bytes(6, 25)))
+    chapters = extractor.extract()
+
+    assert [c.title for c in chapters] == [
+        f"Chapter {n}: Heading Number {n}" for n in range(1, 7)
+    ]
+    assert [len(c.content) for c in chapters] == [25] * 6
+    assert extractor.report.reason is None
+
+
+def test_golden_short_line_body_is_kept(tmp_path):
+    """连续短行只能压制标题识别，不能连正文一起丢。
+
+    回归：旧实现在连续 6 行短句后整行 ``continue``，一本以短句为主的书
+    会变成 0 章节并按 unstructured_text 失败，正文行也一并消失。
+    """
+    extractor = PDFExtractor(_write(tmp_path, "short-lines.pdf", _short_line_body_pdf_bytes()))
+    chapters = extractor.extract()
+
+    assert [len(c.content) for c in chapters] == [40, 40]
+    assert extractor.report.reason is None
+    assert extractor.report.dropped_short_chapters == 0
 
 
 def test_golden_scanned_pdf_is_no_text_layer(tmp_path):
@@ -116,6 +178,25 @@ def test_golden_headings_only_pdf_is_unstructured(tmp_path):
     assert extractor.report.reason == EXTRACT_REASON_UNSTRUCTURED
     assert extractor.report.quality.chars >= MIN_TEXT_LAYER_CHARS
     assert extractor.report.garbled is False
+    # 只有标题、零正文的残卷不算「丢弃正文」，所以计数为 0；
+    # 有正文但不足 10 行的丢弃看 tiny-chapters 用例。
+    assert extractor.report.dropped_short_chapters == 0
+
+
+def test_golden_tiny_chapters_are_counted_not_silent(tmp_path):
+    """3 章各 8 行正文：不足 10 行的章节不进结构，但丢弃数必须留痕。
+
+    这条规则刻意保留：否则只有标题的残卷（headings-only 用例）会被包装成技能。
+    已知限制是极短章节的书会 0 章节 + unstructured_text，代价可接受，但丢弃
+    必须可见——现在 report / stages['extract'] 里带 dropped_short_chapters。
+    """
+    extractor = PDFExtractor(_write(tmp_path, "tiny.pdf", _chaptered_pdf_bytes(3, 8)))
+    chapters = extractor.extract()
+
+    assert chapters == []
+    assert extractor.report.reason == EXTRACT_REASON_UNSTRUCTURED
+    assert extractor.report.dropped_short_chapters == 3
+    assert extractor.report.as_dict()["dropped_short_chapters"] == 3
 
 
 def test_golden_messy_headings_pdf_still_splits(tmp_path):
