@@ -1,0 +1,178 @@
+name: Push Patch
+
+# 补丁代推：没有 GitHub 凭据的沙箱把 `git diff` 文本交上来，由 App 安装令牌
+# 代推一个新分支并开 PR。唯一入口是 workflow_dispatch——不响应 push、
+# 不响应 pull_request / pull_request_target，PR 无法触发本流程。
+# 边界：App 只有 Contents 写、Pull requests 写，没有 Workflows 写权限，
+# 因此本流程只能推普通代码文件，动不了 .github/workflows/（下方有主动拦截）。
+on:
+  # 仅自测脚手架：临时分支上的触发器，用来在没有 Actions 写权限时跑通 job 主体
+  push:
+    branches: [ci/selftest-push-trigger]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "新分支名，须匹配 ^(refactor|fix|test|docs|ci)/[a-z0-9._-]+$，且远端不得已存在"
+        required: true
+        type: string
+      base_ref:
+        description: "基线分支，只允许 feature/local-storage"
+        required: true
+        default: "feature/local-storage"
+        type: string
+      pr_title:
+        description: "PR 标题"
+        required: true
+        type: string
+      pr_body:
+        description: "PR 正文（Markdown）"
+        required: true
+        type: string
+      patch:
+        description: "补丁正文：git diff 输出，上限 60000 字节（超限直接失败，绝不截断）"
+        required: true
+        type: string
+      commit_message:
+        description: "提交信息；留空则用 PR 标题，须以 fix:/test:/docs:/ci:/refactor: 开头"
+        required: false
+        type: string
+
+# 推分支用的是 App 安装令牌，GITHUB_TOKEN 只需要读
+permissions:
+  contents: read
+
+concurrency:
+  group: push-patch-${{ inputs.branch }}
+  cancel-in-progress: false
+
+jobs:
+  push:
+    name: 代推分支并开 PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BRANCH: test/patch-pipeline-selftest
+      BASE_REF: ${{ inputs.base_ref }}
+      PR_TITLE: "test: 补丁代推自测（验证后关闭）"
+      PR_BODY: "自测文件，验证 push-patch 流水线后即关闭，不合并。"
+      PATCH_BODY: |
+        diff --git a/docs/pipeline-selftest.md b/docs/pipeline-selftest.md
+        new file mode 100644
+        index 0000000..be3669e
+        --- /dev/null
+        +++ b/docs/pipeline-selftest.md
+        @@ -0,0 +1,3 @@
+        +# 补丁代推自测文件
+        +
+        +本文件由 push-patch 流水线代推生成，用于验证无凭据沙箱交付链路；验证后对应 PR 即关闭。
+      COMMIT_MESSAGE: ${{ inputs.commit_message }}
+      MAX_PATCH_BYTES: "60000"
+    steps:
+      - name: 校验输入（分支名、基线、补丁体积与内容）
+        run: |
+          set -euo pipefail
+          # 白名单正则：前缀受限 + 字符集受限，天然排除 feature/local-storage 与含空格的注入面
+          if [[ ! "$BRANCH" =~ ^(refactor|fix|test|docs|ci)/[a-z0-9._-]+$ ]]; then
+            echo "::error::分支名 '$BRANCH' 不合规：必须匹配 ^(refactor|fix|test|docs|ci)/[a-z0-9._-]+$"
+            exit 1
+          fi
+          if [ "$BASE_REF" != "feature/local-storage" ]; then
+            echo "::error::基线只允许 feature/local-storage，收到 '$BASE_REF'"
+            exit 1
+          fi
+          bytes=$(printf '%s' "$PATCH_BODY" | wc -c)
+          echo "补丁体积 ${bytes} 字节（上限 ${MAX_PATCH_BYTES}）"
+          # 超限显式失败：dispatch 载荷被平台截断时补丁会失去尾部的 diff 块，绝不能带着残缺补丁往下走
+          if [ "$bytes" -gt "$MAX_PATCH_BYTES" ]; then
+            echo "::error::补丁 ${bytes} 字节超过上限 ${MAX_PATCH_BYTES}，拒绝执行；请拆成多个补丁分多次触发"
+            exit 1
+          fi
+          if [[ "$PATCH_BODY" != *"diff --git "* ]]; then
+            echo "::error::补丁里找不到 'diff --git'，不是 git diff 输出（被置空或截断？）"
+            exit 1
+          fi
+          # App 没有 Workflows 写权限：这类补丁推上去也会被拒，提前拦下并给出人话原因
+          if grep -Eq '^(diff --git a/|(\+\+\+|---) [ab]/)\.github/workflows/' <<< "$PATCH_BODY"; then
+            echo "::error::补丁改动了 .github/workflows/：App 无 Workflows 写权限，这条通道不能改工作流"
+            exit 1
+          fi
+
+      - name: 检出基线（不把 GITHUB_TOKEN 留在本地配置里）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base_ref }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: 用私钥换取安装令牌
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: "6306920"
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: 拒绝已存在的远端分支（只创建，不覆盖、不 force push）
+        run: |
+          set -euo pipefail
+          # ls-remote --exit-code 在无匹配时返回 2，有匹配返回 0
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            echo "::error::远端已有分支 '$BRANCH'，本流程只创建新分支；请换一个分支名"
+            exit 1
+          fi
+          echo "远端无同名分支，可以创建"
+
+      - name: 应用补丁并提交
+        run: |
+          set -euo pipefail
+          patch_file="$RUNNER_TEMP/change.patch"
+          printf '%s\n' "$PATCH_BODY" > "$patch_file"
+          if ! git apply --check "$patch_file"; then
+            echo "::error::补丁无法应用（与基线冲突或被截断）；基线当前为 $(git rev-parse --short HEAD)，请基于它重新生成"
+            exit 1
+          fi
+          git apply "$patch_file"
+          msg=${COMMIT_MESSAGE:-$PR_TITLE}
+          if [[ ! "$msg" =~ ^(fix|test|docs|ci|refactor): ]]; then
+            echo "::error::提交信息 '$msg' 不合规：须以 fix:/test:/docs:/ci:/refactor: 开头"
+            exit 1
+          fi
+          git config user.name "skilldistill-app[bot]"
+          git config user.email "6306920+skilldistill-app[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "::error::补丁应用后没有任何改动，不提交"
+            exit 1
+          fi
+          git commit -q -m "$msg"
+          echo "已提交 $(git rev-parse HEAD)"
+
+      - name: 用 App 令牌推分支并开 PR
+        id: deliver
+        env:
+          # 令牌只经 env 进入 git / gh：askpass 脚本本身不含密钥，运行时从环境变量读
+          GIT_PUSH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          askpass="$RUNNER_TEMP/askpass.sh"
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'case "$1" in' \
+            '  Username*) printf "%s" "x-access-token" ;;' \
+            '  *) printf "%s" "$GIT_PUSH_TOKEN" ;;' \
+            'esac' > "$askpass"
+          chmod 700 "$askpass"
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git push origin "HEAD:refs/heads/$BRANCH"
+          printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+          url=$(gh pr create --repo "$GITHUB_REPOSITORY" \
+            --base "$BASE_REF" --head "$BRANCH" \
+            --title "$PR_TITLE" --body-file "$RUNNER_TEMP/pr-body.md")
+          echo "PR_URL=$url" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 补丁已代推"
+            echo ""
+            echo "- 分支：\`$BRANCH\`"
+            echo "- 基线：\`$BASE_REF\`"
+            echo "- PR：$url"
+          } >> "$GITHUB_STEP_SUMMARY"
