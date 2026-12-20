@@ -94,6 +94,8 @@ DEV_MODE=false python3 app.py
 3. **拿 PR 链接**：`gh run watch` 跟本次运行，运行摘要（Summary）里直接给 PR 地址；成功后直接用那个链接评审。
 
 约束与失败原因对照：
+- **触发端要 `actions: write`**：本仓库 App 只有 Contents 写、Pull requests 写、Actions 读，调 dispatch API 会被拒（`403 Resource not accessible by integration`）；没登录 GitHub 的浏览器也点不了页面上的 Run workflow。实际可行的触发路径只有两条：人登录后在 Actions 页面点 Run workflow，或用带 `actions: write` 的令牌调 API。补丁可以由无凭据沙箱产出，但按按钮这一步躲不掉。
+- 工作流文件必须先落在默认分支 `feature/local-storage` 上才能被 dispatch；只在功能分支上时 API 返回 404。
 - 分支名须匹配 `^(refactor|fix|test|docs|ci)/[a-z0-9._-]+$`；基线只允许 `feature/local-storage`；远端已存在的分支一律拒绝，不覆盖、不 force push。想改就换个分支名重提。
 - 补丁上限 60000 字节，超限直接失败、不截断；超了拆成多个补丁分多次触发。补丁应用失败时会打出基线提交号，按它重新生成即可。
 - **不能改 `.github/workflows/`**：App 只有 Contents 写、Pull requests 写，没有 Workflows 写权限，流水线会主动拦截这类补丁。改工作流仍需有凭据的人推。
