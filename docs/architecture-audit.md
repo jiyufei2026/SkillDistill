@@ -247,9 +247,20 @@ GET /download/<job_id>                   app.py:862-919
 ### 阶段 7：前端收敛（3 天）
 
 - 目标：一份上传、一份轮询、一份渲染。
-- 范围：抽出 `uploadBook()`/`pollJob()` 单例；LLM 内容渲染前统一转义或接 sanitizer；`fetch` 统一注入鉴权头。
-- 验证：手动回归 5 条主路径 + XSS 样例（含 `<img onerror>` 的解析内容不执行）。
-- 回滚：新旧函数并存一个版本，页面级开关切换。
+- 范围：抽出 `handleFileUpload()`/`pollJob()` 单例（早期草稿写作 `uploadBook()`，该名字全仓从未存在过，实际实现是 `templates/index.html` 里的 `handleFileUpload`）；LLM 内容渲染前统一转义或接 sanitizer；`fetch` 统一注入鉴权头。
+- 验证：手动回归下列清单（5 条主路径 + 在途守卫）并跑 XSS 样例（含 `<img onerror>` 的解析内容不执行）；2026-12-20 已全部勾上，见下条验收记录：
+  - [x] 登录
+  - [x] 上传 PDF
+  - [x] 轮询进度
+  - [x] 预览技能
+  - [x] 下载 ZIP
+  - [x] 上传途中重复触发应被在途守卫拒绝
+- 回滚：按 commit 回退，不设页面开关。收敛目标就是「一份实现」，新旧函数并存与这个目标天然冲突——并存期一旦开开关，两份实现都留活口，回退时也无法证明线上只跑了一份。
+- 验收记录（2026-12-20，真实 Chrome）：
+  - 上述 5 条主路径 + 在途守卫全部通过；
+  - 内容渲染路径的 `<img onerror>` 不执行；
+  - 三个弹窗 helper（`showSuccessModal`/`showErrorModal`/`showConfirmModal`）的注入已由 #70 修复，并加了契约测试 `tests/test_frontend_xss_contract.py`；
+  - 证据截图与日志不在仓库内，见当次任务产物。
 
 ### 阶段 8：`app.py` 拆分（最后，5–7 天）
 
