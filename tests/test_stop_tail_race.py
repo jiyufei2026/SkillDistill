@@ -164,18 +164,19 @@ def test_orphan_recovery_respects_stopped_row(client, app_module, dev_login, db_
     _token, user = dev_login()
     stopped_job = f"stop-orphan-{uuid.uuid4()}"
     completed_job = f"stop-orphan-done-{uuid.uuid4()}"
+    headers = _auth(_token)
     for job_id, status in ((stopped_job, "stopped"), (completed_job, "completed")):
         _seed_orphan(app_module, db_client, job_id, user["id"], status)
 
     try:
-        payload = client.get(f"/api/status/{stopped_job}").get_json()
+        payload = client.get(f"/api/status/{stopped_job}", headers=headers).get_json()
         assert payload["status"] == "stopped", "孤儿恢复不得把 stopped 改写成 completed"
         assert "download_url" not in payload, "stopped 任务不得给下载链接"
         assert payload["progress"] == 0 and payload["total_skills"] == 0
         assert not app_module.job_store.get(stopped_job).get("download_url")
 
         # 对照：completed 孤儿仍按原口径恢复并提供下载链接
-        payload = client.get(f"/api/status/{completed_job}").get_json()
+        payload = client.get(f"/api/status/{completed_job}", headers=headers).get_json()
         assert payload["status"] == "completed"
         assert payload["download_url"] == f"/download/{completed_job}"
     finally:
@@ -211,7 +212,8 @@ def test_orphan_recovery_fails_closed_when_db_unavailable(
 
     monkeypatch.setattr(app_module, "get_supabase_client", boom)
     try:
-        assert client.get(f"/api/status/{job_id}").status_code == 503
+        resp = client.get(f"/api/status/{job_id}", headers=_auth(_token))
+        assert resp.status_code == 503
         assert app_module.job_store.contains(job_id) is False, "DB 故障不得缓存 completed"
     finally:
         app_module._DB_DOWN_UNTIL[0] = 0.0

@@ -143,12 +143,12 @@ def _insert_skill_row(app_module, user_id, job_id, skills, pdf_name="book.pdf"):
     return client
 
 
-def _wait_terminal(client, job_id, timeout=180):
+def _wait_terminal(client, job_id, headers, timeout=180):
     """轮询 /api/status 直到终态（轮询 + 死线，不依赖固定 sleep）。"""
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         if resp.status_code == 404:
             return {"status": "deleted"}
         assert resp.status_code == 200, resp.get_data(as_text=True)
@@ -445,7 +445,7 @@ def test_upload_success_contract(client, dev_login, small_pdf):
         assert body["remaining_tasks"] == 9
     finally:
         # 等后台线程收敛再删除，避免删除与收尾竞争
-        _wait_terminal(client, job_id)
+        _wait_terminal(client, job_id, headers)
         client.delete(f"/api/delete/{job_id}", headers=headers)
 
 
@@ -573,7 +573,7 @@ def test_status_contract(client, app_module, dev_login):
                 output_file=str(app_module.OUTPUT_FOLDER / job_id / "skills_output.zip"),
                 download_url=f"/download/{job_id}")
     try:
-        body = client.get(f"/api/status/{job_id}").get_json()
+        body = client.get(f"/api/status/{job_id}", headers=_auth(token)).get_json()
         assert body["status"] == "completed"
         assert body["download_url"] == f"/download/{job_id}"
     finally:
