@@ -316,6 +316,11 @@ Authorization: Bearer <token>
 | skills[].progress | number | 处理进度百分比（仅 processing 状态） |
 | skills[].current_step | string | 当前处理步骤描述（仅 processing 状态） |
 
+> 终态会落库：`stopped` 与 `failed` 各自在 `user_skills` 里留一行，刷新或服务重启后
+> 仍出现在列表中，不会「凭空消失」。`failed` 行的 `skills_data` 里带失败归因
+> `{"failure_reason": "...", "failure_message": "..."}`；`failure_reason` 的取值与
+> 3.2 的 `reason` 一致。失败行没有任何产物，`download_url` 不会出现（见 4.1）。
+
 **错误响应**
 
 | HTTP 状态码 | 场景 |
@@ -338,7 +343,8 @@ Authorization: Bearer <token>
 > 进程重启时对残留的在途预占逐个归还，不会出现"扣了不还"。
 >
 > 结果为空也算失败：流水线最终生成 **0 个技能**时任务置 `failed`（见 3.2「0 技能」），
-> 不生成 ZIP、不写 `user_skills`、不上传对象存储，并按失败归还预占配额。
+> 不生成 ZIP、不上传对象存储，写一行 `status=failed` 的 `user_skills` 记录（列表可见、
+> 但不可下载），并按失败归还预占配额。
 
 **请求**
 
@@ -450,7 +456,7 @@ GET /api/status/<job_id>
 | current_step | string | 当前步骤文字描述 |
 | download_url | string | 仅 completed 状态返回，下载路径 |
 | error | string | 仅 failed 状态返回，面向用户的失败说明（中文可读文案，不含 traceback、堆栈或内部路径）；无具体归因时为通用摘要 `Processing failed. Please try again or contact support.` |
-| reason | string | 仅 failed 且能明确归因时返回，机器可读原因，见下表 |
+| reason | string | 仅 failed 状态返回，机器可读原因，见下表；异常终止统一为 `processing_error` |
 
 | reason | 含义 | 对应 `error` 文案 |
 |--------|------|------------------|
@@ -459,6 +465,7 @@ GET /api/status/<job_id>
 | `unstructured_text` | 有足量文本，但没能识别出章节结构（如文本层只剩目录/零散标题） | 文档可以提取到文本，但未能识别出章节结构（例如文本层只剩目录或零散标题），未生成任何技能。 |
 | `no_skills` | 能提取到文本，但生成阶段没有产出任何技能 | 文档可以提取到文本，但生成阶段没有产出任何技能，请确认文档内容后重试。 |
 | `no_content` | 兜底：提取阶段没有给出归因（历史结果或解析异常），只按章节数分类 | 未能从文档中提取到可用的文本或章节（可能是扫描版、无文本层，或章节结构无法识别），未生成任何技能。 |
+| `processing_error` | 处理过程中抛出未预期异常（流水线内部错误等），没有更具体的归因 | `Processing failed. Please try again or contact support.` |
 
 **「0 技能」判定**
 
@@ -466,8 +473,12 @@ GET /api/status/<job_id>
 因此这类任务**不会**产生任何"看起来成功"的痕迹：
 
 - 不生成 `skills_output.zip`，`download_url` 不返回；`/download/<job_id>` 返回 400；
-- 不上传对象存储，不写 `user_skills`（用户技能列表里也不会出现该任务）；
+- 不上传对象存储，但会写一行 `status=failed` 的 `user_skills`（带 `failure_reason`）：
+  用户技能列表里能看到这条任务，但拿不到任何产物；
 - 按失败路径归还上传时预占的配额，`total_tasks_used` 不增加。
+
+通用异常（非 0 技能）的失败同样落一行 `status=failed`，`failure_reason` 为
+`processing_error`，配额同样归还。
 
 不同原因的具体文案可能调整，但 `status` 与 `reason` 的语义保持稳定；客户端应按 `status`
 判断成败，`error` 仅用于展示。
