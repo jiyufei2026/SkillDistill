@@ -301,6 +301,10 @@ def _resolve_targets(root: Path, entry: dict) -> Tuple[List[Tuple[str, str]], bo
 
     if len(parts) in (3, 4) and parts[0] in LAYOUT_PREFIXES:
         layout, masked_owner = parts[0], parts[1]
+        if _path_kind(root / layout) == "absent":
+            # 布局目录整体不存在、清单里却有该布局条目：多半是布局目录指错。
+            # 删除语义不变（仍按「确定不存在」摘除条目），只告警便于发现配置错误。
+            print(f"[GC] layout_missing layout={layout} job={job_id}")
         dirs, unknown = _job_owner_dirs(root, layout, job_id, masked_owner)
         prefixes = [f"{layout}/{d.name}/{job_id}" for d in dirs]
         if len(parts) == 4:

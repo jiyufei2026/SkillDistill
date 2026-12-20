@@ -298,11 +298,12 @@ uploads/{user_id}/{job_id}/{filename}
 #### 失败清单重试（`--retry-failures`，#43）
 
 - 用法：`USE_LOCAL_STORAGE=true LOCAL_DATA_DIR=<dir> python3 scripts/storage_gc.py --retry-failures [--apply]`。默认只打印 `retry_candidate`，`--apply` 才真删；不查 DB，也不受 `--min-age-hours` 影响（清单里的对象是应用删除时确实删失败的，不存在「误判孤儿」），但依赖本地目录布局，故与孤儿扫描一样只支持本地后端。
-- 还原分三态：**成功**（找到真实 owner 目录）、**确定不存在**（`absent`）、**无法判断**（`stat`/列举失败，如权限不足）。只有「确定不存在」才算清理成功并移除条目；「无法判断」记 `[GC] resolve_unavailable`、计失败、保留条目——不可读目录不得被当成已清理，否则对象变成无痕孤儿。
+- 还原分三态：**成功**（找到真实 owner 目录）、**确定不存在**（`absent`）、**无法判断**（`stat`/列举失败，如权限不足）。只有「确定不存在」才算清理成功并移除条目；「无法判断」记 `[GC] resolve_unavailable`、计失败、保留条目——不可读目录不得被当成已清理，否则对象变成无痕孤儿。条目不是原子单位：部分目标「无法判断」时，同一条目里可解析的目标本轮仍会被删除；条目保留是因为存在 `unknown`，不是整条被跳过。
 - **兜底边界**：`target` 不是 3/4 段布局路径时（批量按键删除失败记的是 `keys=N`，没有 key 名），退回「`skills`/`uploads` 两布局 × 所有同 `job_id` 的 owner 目录」逐个删前缀，**这条路径不做打码比对**，只依赖 `job_id` 是 uuid 与布局固定，属设计上的放宽，不要当成「按归属校验」。
 - 成功即移除条目；失败保留并 `retry_count += 1`、写 `last_retry_at`；`retry_count` 被写坏成非数字时按 0 处理并记 `[GC] retry_count_invalid`，不中断整轮；坏行（JSON 解析失败、缺 `job_id`）跳过并原样保留。
 - **并发约束**：清单是「读-改-写」（临时文件 + `os.replace`，清单清空后删文件），不要与应用的删除高峰并发运行，否则期间新追加的失败行可能被覆盖。
 - **重试成功后 `user_skills` 行仍是 `stopped`**：重试只清对象、不动 DB 行；该行继续以 `stopped` 出现在 `/api/user/skills`，`/download` 仍返回 410。彻底清行需要另一条 DB 清理动作，本脚本不做。
+- **技术债（当前只告警）**：`target` 指向某个布局、而该布局目录整体不存在时（布局目录配错或数据目录换了路径），现在判「确定不存在」、摘除条目并返回成功，同时按清单记录各打一条 `[GC] layout_missing`——仅 `--apply` 生效，dry-run 不跑还原分支，看不到这条告警。这会把「指错了地方」当成「已经清干净」；是否改成拦停整轮（fail closed）留待后续评估，本切片不改删除语义。后续可考虑：按 layout 去重避免刷屏；`keys=N` 兜底路径补同样告警；`--retry-failures` 的 dry-run 也输出布局体检；`tests/test_storage_gc_failures.py` 里的 `os.geteuid()` 用 `getattr` 兜底，以便将来多平台。
 
 ---
 

@@ -7,6 +7,7 @@
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -208,6 +209,9 @@ def test_retry_dry_run_then_idempotent_repeat(storage_gc, env, monkeypatch, caps
 
 def test_retry_keeps_entry_when_dir_unreadable(storage_gc, env, monkeypatch, capsys):
     """目录不可读 ≠ 已清理：计失败、保留条目、打 resolve_unavailable（P1）。"""
+    if os.geteuid() == 0:
+        # root 无视 000 权限，stat 仍成功，用例会退化成「假红」而不是验证行为
+        pytest.skip("root 下 chmod 000 不生效，跳过权限用例")
     root, failures = env
     owner, job_id = "user_+8613800138060_aa", "job-noperm-1"
     job_dir = _make_job_dir(root, "skills", owner, job_id)
@@ -229,6 +233,69 @@ def test_retry_keeps_entry_when_dir_unreadable(storage_gc, env, monkeypatch, cap
     assert len(kept) == 1 and kept[0]["job_id"] == job_id
     assert kept[0]["retry_count"] == 1
     assert job_dir.exists(), "读不到目录时不得删对象，也不得移除条目"
+
+
+def test_retry_warns_when_layout_dir_missing(storage_gc, env, monkeypatch, capsys):
+    """布局目录整体不存在时打 layout_missing 告警，删除语义不变（仍摘除条目）。"""
+    root, failures = env
+    owner, job_id = "user_+8613800138080_aa", "job-layout-1"
+    _make_job_dir(root, "uploads", owner, "job-other-1")   # 只有 uploads 布局
+    _write(failures, [_entry(f"skills/{owner}/{job_id}", job_id)])
+    storage = _FakeStorage()
+    monkeypatch.setattr(storage_gc, "get_storage", lambda: storage)
+
+    # dry-run 不跑还原分支，看不到这条告警
+    assert storage_gc.main(["--retry-failures"]) == storage_gc.EXIT_OK
+    assert "layout_missing" not in capsys.readouterr().out
+
+    code = storage_gc.main(["--retry-failures", "--apply"])
+    out = capsys.readouterr().out
+
+    assert code == storage_gc.EXIT_OK
+    assert "layout_missing layout=skills" in out
+    assert "cleaned=1" in out, "本切片不改删除语义：仍按「确定不存在」清理"
+    assert storage.prefix_calls == [] and storage.key_calls == []
+    assert not failures.exists()
+
+
+def test_retry_no_warning_when_layout_exists(storage_gc, env, monkeypatch, capsys):
+    """反向断言：布局目录健在时不得打 layout_missing（防「健康布局也报」的变异）。"""
+    root, failures = env
+    owner, job_id = "user_+8613800138090_aa", "job-healthy-1"
+    _make_job_dir(root, "skills", owner, job_id)
+    _write(failures, [_entry(f"skills/{owner}/{job_id}", job_id)])
+    storage = _FakeStorage()
+    monkeypatch.setattr(storage_gc, "get_storage", lambda: storage)
+
+    code = storage_gc.main(["--retry-failures", "--apply"])
+    out = capsys.readouterr().out
+
+    assert code == storage_gc.EXIT_OK and "cleaned=1" in out
+    assert storage.prefix_calls == [f"skills/{owner}/{job_id}"]
+    assert "layout_missing" not in out
+
+
+def test_retry_no_warning_when_layout_unstatable(storage_gc, env, monkeypatch, capsys):
+    """反向断言：布局目录 stat 失败属「无法判断」，只报 resolve_unavailable。
+
+    自指软链让 `stat` 抛 ELOOP（`unknown`），用来钉住「只有 absent 才告警」：
+    条件写成 `!= "dir"` 时这里会误报 layout_missing。
+    """
+    root, failures = env
+    owner, job_id = "user_+8613800138091_aa", "job-eloop-1"
+    (root / "skills").symlink_to("skills")
+    _write(failures, [_entry(f"skills/{owner}/{job_id}", job_id)])
+    storage = _FakeStorage()
+    monkeypatch.setattr(storage_gc, "get_storage", lambda: storage)
+
+    code = storage_gc.main(["--retry-failures", "--apply"])
+    out = capsys.readouterr().out
+
+    assert code == storage_gc.EXIT_FAILURES
+    assert "resolve_unavailable" in out
+    assert "layout_missing" not in out
+    assert storage.prefix_calls == [] and storage.key_calls == []
+    assert _read(failures)[0]["job_id"] == job_id
 
 
 def test_retry_count_non_numeric_is_tolerated(storage_gc, env, monkeypatch, capsys):
