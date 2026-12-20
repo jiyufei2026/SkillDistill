@@ -31,6 +31,10 @@ DEV_MODE=false python3 app.py
 - 执行 `git config --global fetch.prune true`。
 - 作用：fetch/pull 时自动清掉远端已删分支的本地引用，避免平台按本地 ref 把已删分支恢复。
 - 与既有规范的关系：仍需「先删本地、再删远端、最后 prune」，prune 只是兜底。
+- **合并收尾后复查头分支（硬性）**：自动删头分支实测有滞后（2 分钟到 21.6 小时），也出现过删掉后被平台按本地 ref 重建，prune 兜不住，合并后必须主动复查一次。
+  - 合并完成后等 60 秒，执行 `git ls-remote --heads origin <head 分支>`（head = 分支最新提交）。
+  - 输出为空：记录「远端分支已删」；非空：立即 `git push origin --delete <head 分支>`，并记录「手工补删 + 时间 + 原分支名」。
+  - 交付会话的汇报必须带上这一行的结果。
 
 ## 核心文件结构
 - `app.py` - Flask 主应用 (路由、认证、任务管理、S3 持久化、日志安全输出)
