@@ -50,11 +50,11 @@ def _upload(client, headers, pdf_bytes, filename):
     )
 
 
-def _wait_terminal(client, job_id, timeout=120):
+def _wait_terminal(client, job_id, headers, timeout=120):
     deadline = time.time() + timeout
     status = None
     while time.time() < deadline:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         status = resp.get_json()
         if status["status"] in ("completed", "failed", "stopped"):
@@ -128,7 +128,7 @@ def test_empty_skills_failure_persists_failed_row(
     assert body["remaining_tasks"] == 9, "上传时应先预占一次配额"
 
     try:
-        status = _wait_terminal(client, job_id)
+        status = _wait_terminal(client, job_id, headers)
         assert status["status"] == "failed", status
         assert status["reason"] == app_module.EMPTY_SKILLS_REASON_NO_TEXT
         assert "download_url" not in status
@@ -170,7 +170,7 @@ def test_exception_failure_persists_failed_row(
     job_id = resp.get_json()["job_id"]
 
     try:
-        status = _wait_terminal(client, job_id)
+        status = _wait_terminal(client, job_id, headers)
         assert status["status"] == "failed", status
         assert status["reason"] == app_module.FAILURE_REASON_PROCESSING_ERROR
         assert status["error"] == app_module.PUBLIC_ERROR_MESSAGE
@@ -244,7 +244,7 @@ def test_failed_row_write_error_keeps_job_failed(
     job_id = resp.get_json()["job_id"]
 
     try:
-        status = _wait_terminal(client, job_id)
+        status = _wait_terminal(client, job_id, headers)
         assert status["status"] == "failed", "写库失败不能把任务再打挂"
         assert "download_url" not in status
 

@@ -23,7 +23,7 @@ def test_upload_status_download_roundtrip(client, dev_login, small_pdf):
     status = None
     deadline = time.time() + 300
     while time.time() < deadline:
-        resp = client.get(f"/api/status/{job_id}")
+        resp = client.get(f"/api/status/{job_id}", headers=headers)
         assert resp.status_code == 200, resp.get_data(as_text=True)
         status = resp.get_json()
         if status["status"] in ("completed", "failed", "stopped"):
