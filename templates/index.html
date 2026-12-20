@@ -2267,6 +2267,12 @@
             font-family: 'Playfair Display', serif;
         }
 
+        /* 弹窗层级（自下而上，改数值前先对照这张表）：
+           2000  .skill-detail-modal            技能详情（全屏）
+           10000 .auth-modal                    登录弹窗
+           10100 .success/.error/.confirm-modal 提示弹窗：必须高于登录弹窗，
+                 否则登录时「验证码已发送」会被登录弹窗压住、按钮点不到
+           10200 .progress-modal                上传进度（最高的临时层，提示弹窗不能盖住它） */
         /* Upload Progress Modal (file upload stage only) */
         .progress-modal {
             position: fixed;
@@ -2276,7 +2282,7 @@
             height: 100%;
             justify-content: center;
             align-items: center;
-            z-index: 1100;
+            z-index: 10200;
             background: rgba(22, 20, 14, 0.92);
             backdrop-filter: blur(12px);
         }
@@ -2327,7 +2333,7 @@
             height: 100%;
             justify-content: center;
             align-items: center;
-            z-index: 1001;
+            z-index: 10100;
             animation: fadeIn 0.3s ease;
         }
 
@@ -2511,7 +2517,7 @@
             height: 100%;
             justify-content: center;
             align-items: center;
-            z-index: 1001;
+            z-index: 10100;
             animation: fadeIn 0.3s ease;
         }
 
@@ -2628,7 +2634,7 @@
             height: 100%;
             justify-content: center;
             align-items: center;
-            z-index: 1001;
+            z-index: 10100;
             animation: fadeIn 0.3s ease;
         }
 
