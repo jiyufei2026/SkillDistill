@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from storage.database.pg_client import (  # noqa: E402
-    DatabaseConnectionError, PostgresSupabaseClient)
+    DatabaseConnectionError, PostgresSupabaseClient, _adapt_params)
 class FakeConn:
     """同时充当 connection 与 cursor，记录 (sql, params) 调用。"""
     def __init__(self, columns=None, rows=(), rowcount=0, error=None):
@@ -76,6 +76,15 @@ def test_atomic_quota_ops_are_single_statement():
         assert conn.commits == 1
     empty, _ = _client(columns=["remaining_tasks"], rows=[])
     assert empty.consume_task_quota("u1") is None
+def test_adapt_params_scalars_unchanged_and_json_wrapped():
+    scalars = ["text", None, 7, True]
+    assert _adapt_params(scalars) == scalars
+    pytest.importorskip("psycopg.types.json")
+    from psycopg.types.json import Jsonb
+    adapted = _adapt_params([{"a": 1}, [1, 2], "text", None, 7, True])
+    assert isinstance(adapted[0], Jsonb) and isinstance(adapted[1], Jsonb)
+    assert adapted[0].obj == {"a": 1} and adapted[1].obj == [1, 2]
+    assert adapted[2:] == ["text", None, 7, True]
 def test_unsupported_calls_raise_explicitly():
     client, _ = _client()
     with pytest.raises(NotImplementedError): client.rpc("fn", {})

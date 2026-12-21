@@ -94,6 +94,11 @@ def test_insert_users_user_skills_jsonb_and_timestamptz_roundtrip(pg_client):
     row = pg_client.table("user_skills").select("*").eq("job_id", job_id).execute().data[0]
     assert row["skills_data"] == updated and row["status"] == "stopped"
 
+    list_data = [{"k": "中文"}, 1, True, None]
+    pg_client.table("user_skills").update({"skills_data": list_data}).eq("job_id", job_id).execute()
+    row = pg_client.table("user_skills").select("*").eq("job_id", job_id).execute().data[0]
+    assert row["skills_data"] == list_data
+
     user = pg_client.table("users").select("*").eq("id", user_id).execute().data[0]
     assert user["phone"] == phone and user["is_active"] is True
     assert user["remaining_tasks"] == 5 and user["total_tasks_used"] == 2

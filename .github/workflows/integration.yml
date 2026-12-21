@@ -58,12 +58,14 @@ jobs:
       - name: 启动 MinIO 并创建存储桶
         run: |
           set -euo pipefail
-          # 上游 minio/minio 已停止发布镜像（pull access denied），改用同协议兼容分支 pgsty/silo
+          # 镜像来源：github.com/pgsty/silo（PGSTY 社区维护的 MinIO 分支，AGPL-3.0）；
+          # 上游 minio/minio 社区镜像已停止发布并下架，改用同协议兼容分支；
+          # digest 来源：https://silo.pgsty.com/zh/compatibility/versions/（多架构索引摘要）
           docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER="$S3_ACCESS_KEY" \
             -e MINIO_ROOT_PASSWORD="$S3_SECRET_KEY" \
-            docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z server /data
+            docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z@sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f server /data
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null; then
+            if curl -fsS http://127.0.0.1:9000/minio/health/ready >/dev/null; then
               echo "MinIO 已就绪（第 ${i} 次探测）"
               break
             fi
@@ -78,6 +80,7 @@ jobs:
           import os
           import boto3
           from botocore.config import Config
+          from botocore.exceptions import ClientError
 
           client = boto3.client(
               "s3",
@@ -88,8 +91,12 @@ jobs:
               config=Config(s3={"addressing_style": "path"}),
           )
           bucket = os.environ["S3_BUCKET"]
-          client.create_bucket(Bucket=bucket)
-          print(f"created bucket {bucket} at {os.environ['S3_ENDPOINT_URL']}")
+          try:
+              client.head_bucket(Bucket=bucket)
+              print(f"bucket {bucket} already exists")
+          except ClientError:
+              client.create_bucket(Bucket=bucket)
+              print(f"created bucket {bucket} at {os.environ['S3_ENDPOINT_URL']}")
           PY
 
       - name: 执行数据库迁移（两次验证幂等）
@@ -99,4 +106,9 @@ jobs:
           python scripts/apply_migrations.py
 
       - name: 运行 PostgreSQL 与 MinIO 集成测试
-        run: pytest -v -s tests/test_pg_integration.py tests/test_s3_minio_integration.py
+        run: |
+          set -euo pipefail
+          : "${DATABASE_URL:?}"
+          : "${S3_ENDPOINT_URL:?}"
+          : "${S3_BUCKET:?}"
+          pytest -v -s tests/test_pg_integration.py tests/test_s3_minio_integration.py
