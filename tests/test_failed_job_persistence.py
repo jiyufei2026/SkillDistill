@@ -30,15 +30,11 @@ def _clean_quota_state(app_module):
 
 
 def _blank_pdf(pages=3):
-    """只画空白页：模拟无文本层 PDF（pdfplumber 提取不到任何文本）。"""
-    from reportlab.pdfgen import canvas
+    """读取夹具中的 3 页空白扫描件 PDF，缺失时直接失败。"""
+    import extractor_samples as samples
 
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf)
-    for _ in range(pages):
-        c.showPage()
-    c.save()
-    return buf.getvalue()
+    assert pages == 3, "夹具固定为 3 页"
+    return samples.scanned_blank_pdf_bytes()
 
 
 def _upload(client, headers, pdf_bytes, filename):
