@@ -372,11 +372,22 @@ def _load_quota_ledger():
 
 
 def _load_quota_committed():
-    """读已计次 job_id 集合（幂等键）；旧格式无此字段按空集合。"""
+    """读已计次 job_id（幂等键），保留落盘插入顺序并按上限裁剪。
+
+    旧格式无此字段按空列表；重复项以最后一次出现为准，裁剪规则与新写入一致
+    （超限时丢弃最旧条目）。
+    """
     entries = _read_quota_ledger_file().get('committed')
     if not isinstance(entries, list):
-        return set()
-    return {str(job_id) for job_id in entries if isinstance(job_id, str) and job_id}
+        return []
+    ordered = {}
+    for job_id in entries:
+        if isinstance(job_id, str) and job_id:
+            ordered.pop(job_id, None)
+            ordered[job_id] = None
+    if len(ordered) > _QUOTA_COMMITTED_LIMIT:
+        ordered = dict(list(ordered.items())[-_QUOTA_COMMITTED_LIMIT:])
+    return list(ordered)
 
 
 def _write_quota_ledger(entries):
@@ -669,6 +680,7 @@ def restore_quota_reservations():
     """
     entries = _load_quota_ledger()
     committed = _load_quota_committed()
+    committed_set = set(committed)
     with _QUOTA_LOCK:
         _quota_committed.clear()
         _quota_committed.update((job_id, None) for job_id in committed)
@@ -682,7 +694,7 @@ def restore_quota_reservations():
     refunded = 0
     leftovers = {}
     for job_id, user_id in entries.items():
-        if job_id in committed:
+        if job_id in committed_set:
             safe_log(f"[Quota] Skip refund for already-committed job={job_id}")
             continue
         try:
