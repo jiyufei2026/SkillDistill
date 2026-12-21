@@ -172,7 +172,13 @@ class BotoS3Backend:
             if not isinstance(payload, dict) or not payload.get("IsTruncated") or not next_token:
                 break
             if next_token in seen_tokens:
-                break
+                # 分页未推进：不能只删已列出的首页后当成清理成功
+                report.add_failure(prefix, "repeated_continuation_token")
+                safe_log(
+                    f"[Storage][delete] backend=s3 op=list prefix={mask_key(prefix)} "
+                    f"error=repeated_continuation_token"
+                )
+                return report
             seen_tokens.add(next_token)
             token = next_token
         if keys:

@@ -92,6 +92,29 @@ def test_boto_delete_prefix_list_failure_mid_pagination_reports_prefix():
     assert not any(call == "delete_object" for call, _ in client.calls)
 
 
+def test_boto_delete_prefix_repeated_continuation_token_fails_without_delete():
+    class _RepeatingTokenClient:
+        def __init__(self):
+            self.calls = []
+
+        def list_objects_v2(self, **kw):
+            self.calls.append(("list_objects_v2", kw))
+            return {"Contents": [{"Key": "skills/u1/j1/a"}],
+                    "IsTruncated": True, "NextContinuationToken": "stuck"}
+
+        def delete_object(self, **kw):
+            self.calls.append(("delete_object", kw))
+            return {}
+
+    client = _RepeatingTokenClient()
+    report = BotoS3Backend(client=client, bucket="bucket").delete_prefix("skills/u1/j1")
+
+    assert report.deleted == 0 and report.absent == 0
+    assert [target for target, _ in report.failed] == ["skills/u1/j1"]
+    assert "repeated_continuation_token" in report.failed[0][1]
+    assert not any(call == "delete_object" for call, _ in client.calls), "重复 token 不得半截删除"
+
+
 def test_boto_delete_prefix_delete_failure_mid_way_collects_failed_key():
     client = _FakeS3(objects={"skills/u1/j1/a", "skills/u1/j1/b", "skills/u1/j1/c"},
                      page_size=2, delete_error_keys={"skills/u1/j1/b"})
