@@ -28,17 +28,30 @@ def _clean_quota_reservations(app_module):
     """预占登记表是模块级内存状态 + 落盘台账，用例间必须都清空。"""
     with app_module._QUOTA_LOCK:
         app_module._quota_reservations.clear()
+        app_module._quota_committed.clear()
     app_module._QUOTA_LEDGER_FILE.unlink(missing_ok=True)
     yield
     with app_module._QUOTA_LOCK:
         app_module._quota_reservations.clear()
+        app_module._quota_committed.clear()
     app_module._QUOTA_LEDGER_FILE.unlink(missing_ok=True)
 
 
 def _ledger(app_module):
     if not app_module._QUOTA_LEDGER_FILE.exists():
         return {}
-    return json.loads(app_module._QUOTA_LEDGER_FILE.read_text(encoding="utf-8"))
+    raw = json.loads(app_module._QUOTA_LEDGER_FILE.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and isinstance(raw.get("reservations"), dict):
+        return raw["reservations"]
+    return raw
+
+
+def _committed_ledger(app_module):
+    if not app_module._QUOTA_LEDGER_FILE.exists():
+        return set()
+    raw = json.loads(app_module._QUOTA_LEDGER_FILE.read_text(encoding="utf-8"))
+    entries = raw.get("committed") if isinstance(raw, dict) else None
+    return set(entries) if isinstance(entries, list) else set()
 
 
 def _git_status(repo_root):
@@ -302,8 +315,201 @@ def test_commit_counts_usage_once(app_module, db_client, dev_login):
     # 已结算即出账：重启恢复也不能再把它当成残留在途任务
     assert _ledger(app_module) == {}
 
-    # 已结算：再 commit / 再 refund 都不再改动余额
+    # 已计次：再 commit 幂等返回成功、再 refund 不归还，余额都不变
+    assert job_id in _committed_ledger(app_module)
+    assert app_module._commit_quota(job_id) is True
+    assert app_module._refund_quota(job_id) is False
+    row = _user_row(db_client, user["id"])
+    assert row["remaining_tasks"] == 9
+    assert row["total_tasks_used"] == 1
+
+
+def test_commit_retries_after_transient_failure_and_counts_once(
+    app_module, db_client, dev_login, monkeypatch
+):
+    """计次瞬时抛错：退避重试成功，最终恰好计次 1 次且台账清空。"""
+    monkeypatch.setattr(app_module, "_QUOTA_COMMIT_BACKOFF_SECONDS", 0)
+    _token, user = dev_login()
+    job_id = f"quota-commit-retry-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+
+    real_record = app_module._record_task_used
+    calls = {"n": 0}
+
+    def flaky_record(client, user_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient db blip")
+        return real_record(client, user_id)
+
+    monkeypatch.setattr(app_module, "_record_task_used", flaky_record)
+
+    assert app_module._commit_quota(job_id) is True
+    assert calls["n"] == 2, "应在首次失败后重试一次"
+    row = _user_row(db_client, user["id"])
+    assert row["total_tasks_used"] == 1
+    assert row["remaining_tasks"] == 9
+    assert app_module._quota_reservations.get(job_id) is None
+    assert _ledger(app_module) == {}
+
+    # 不会重复计次：再次结算幂等成功、重启恢复不归还
+    assert app_module._commit_quota(job_id) is True
+    assert app_module.restore_quota_reservations() == 0
+    assert _user_row(db_client, user["id"])["total_tasks_used"] == 1
+
+
+def test_commit_exhausted_restores_ledger_for_restart_refund(
+    app_module, db_client, dev_login, monkeypatch
+):
+    """计次持续失败：不计次，条目回填内存表与台账，重启归还逻辑可接管。"""
+    monkeypatch.setattr(app_module, "_QUOTA_COMMIT_BACKOFF_SECONDS", 0)
+    _token, user = dev_login()
+    job_id = f"quota-commit-exhaust-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+    assert _ledger(app_module).get(job_id) == user["id"]
+
+    calls = {"n": 0}
+
+    def always_fail(client, user_id):
+        calls["n"] += 1
+        if calls["n"] > app_module._QUOTA_COMMIT_ATTEMPTS + 1:
+            raise SystemExit("retry loop is unbounded")  # 变异成无上限时快速失败
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(app_module, "_record_task_used", always_fail)
+
     assert app_module._commit_quota(job_id) is False
+    assert calls["n"] == app_module._QUOTA_COMMIT_ATTEMPTS, "应有有限次重试"
+    row = _user_row(db_client, user["id"])
+    assert row["total_tasks_used"] == 0
+    assert row["remaining_tasks"] == 9
+    assert app_module._quota_reservations.get(job_id) == user["id"]
+    assert _ledger(app_module).get(job_id) == user["id"], "台账必须仍持有该条目"
+    assert job_id not in _committed_ledger(app_module)
+
+    # 模拟进程重启：内存表清空，只剩磁盘台账，恢复逻辑能归还预占
+    with app_module._QUOTA_LOCK:
+        app_module._quota_reservations.clear()
+        app_module._quota_committed.clear()
+    assert app_module.restore_quota_reservations() == 1
+    row = _user_row(db_client, user["id"])
+    assert row["remaining_tasks"] == 10
+    assert row["total_tasks_used"] == 0
+    assert _ledger(app_module) == {}
+
+
+def test_commit_write_success_then_raise_does_not_double_count(
+    app_module, db_client, dev_login, monkeypatch
+):
+    """写库成功但外层抛错（响应丢失）：重试命中幂等键，total 只加 1。"""
+    monkeypatch.setattr(app_module, "_QUOTA_COMMIT_BACKOFF_SECONDS", 0)
+    _token, user = dev_login()
+    job_id = f"quota-commit-lost-response-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+
+    real_record = app_module._record_task_used
+    calls = {"n": 0}
+
+    def write_then_raise(client, user_id):
+        calls["n"] += 1
+        if calls["n"] > app_module._QUOTA_COMMIT_ATTEMPTS + 1:
+            raise SystemExit("retry loop is unbounded")
+        result = real_record(client, user_id)
+        if calls["n"] == 1:
+            raise RuntimeError("response lost after commit")
+        return result
+
+    monkeypatch.setattr(app_module, "_record_task_used", write_then_raise)
+
+    assert app_module._commit_quota(job_id) is True
+    assert calls["n"] >= 2, "抛错后应进入重试"
+    row = _user_row(db_client, user["id"])
+    assert row["total_tasks_used"] == 1, "重试不得重复计次"
+    assert row["remaining_tasks"] == 9
+    assert app_module._quota_reservations.get(job_id) is None
+    assert _ledger(app_module) == {}
+    assert job_id in _committed_ledger(app_module)
+
+    # 幂等入口：再次结算直接成功且不重复写库
+    assert app_module._commit_quota(job_id) is True
+    assert _user_row(db_client, user["id"])["total_tasks_used"] == 1
+
+
+def test_commit_baseline_unavailable_rereads_before_write(
+    app_module, db_client, dev_login, monkeypatch
+):
+    """写前基线首读缺失：补读后再写，写成功抛错也不重复计次。"""
+    monkeypatch.setattr(app_module, "_QUOTA_COMMIT_BACKOFF_SECONDS", 0)
+    _token, user = dev_login()
+    job_id = f"quota-commit-no-baseline-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+
+    real_read = app_module._read_total_tasks_used
+    reads = {"n": 0}
+
+    def first_read_missing(client, user_id):
+        reads["n"] += 1
+        return None if reads["n"] == 1 else real_read(client, user_id)
+
+    real_raw = app_module._record_task_used_raw
+    calls = {"n": 0}
+
+    def write_then_raise(client, user_id):
+        calls["n"] += 1
+        if calls["n"] > app_module._QUOTA_COMMIT_ATTEMPTS + 1:
+            raise SystemExit("retry loop is unbounded")
+        result = real_raw(client, user_id)
+        if calls["n"] == 1:
+            raise RuntimeError("response lost after commit")
+        return result
+
+    monkeypatch.setattr(app_module, "_read_total_tasks_used", first_read_missing)
+    monkeypatch.setattr(app_module, "_record_task_used_raw", write_then_raise)
+
+    assert app_module._commit_quota(job_id) is True
+    assert reads["n"] >= 2, "首读缺失应补读基线"
+    row = _user_row(db_client, user["id"])
+    assert row["total_tasks_used"] == 1
+    assert row["remaining_tasks"] == 9
+    assert job_id in _committed_ledger(app_module)
+
+
+def test_commit_written_then_errors_never_refunds(
+    app_module, db_client, dev_login, monkeypatch
+):
+    """写库已成功但后续重试全失败：不得回填预占（不能既计次又归还）。"""
+    monkeypatch.setattr(app_module, "_QUOTA_COMMIT_BACKOFF_SECONDS", 0)
+    _token, user = dev_login()
+    job_id = f"quota-commit-written-then-fail-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+
+    real_record = app_module._record_task_used
+    calls = {"n": 0}
+
+    def write_once_then_fail(client, user_id):
+        calls["n"] += 1
+        if calls["n"] > app_module._QUOTA_COMMIT_ATTEMPTS + 1:
+            raise SystemExit("retry loop is unbounded")
+        if calls["n"] == 1:
+            real_record(client, user_id)  # 首次真实写库成功
+        raise RuntimeError("all retries fail after first commit")
+
+    monkeypatch.setattr(app_module, "_record_task_used", write_once_then_fail)
+
+    assert app_module._commit_quota(job_id) is True
+    assert calls["n"] == app_module._QUOTA_COMMIT_ATTEMPTS
+    row = _user_row(db_client, user["id"])
+    assert row["total_tasks_used"] == 1
+    assert row["remaining_tasks"] == 9
+    assert app_module._quota_reservations.get(job_id) is None
+    assert _ledger(app_module) == {}, "已计次不得回填预占"
+    assert job_id in _committed_ledger(app_module)
+
+    # 模拟重启：已计次条目不会被归还逻辑退费，也不允许事后归还
+    with app_module._QUOTA_LOCK:
+        app_module._quota_reservations.clear()
+        app_module._quota_committed.clear()
+    assert app_module.restore_quota_reservations() == 0
     assert app_module._refund_quota(job_id) is False
     row = _user_row(db_client, user["id"])
     assert row["remaining_tasks"] == 9

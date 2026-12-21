@@ -314,10 +314,19 @@ FAILURE_REASON_PROCESSING_ERROR = "processing_error"
 # ============================================================================
 
 _QUOTA_LOCK = threading.Lock()
+# 单进程前提（.coze 以 `python3 app.py` 单实例运行）：多实例下台账各自独立，读回基线
+# 无法区分本任务写入与其它实例的增量，幂等与回滚假设不成立。分段锁只串行同一用户。
+_QUOTA_COMMIT_LOCKS = [threading.Lock() for _ in range(64)]
 # job_id -> user_id：已预占、尚未结算（成功计次或归还）的任务；pop 即结算一次
 _quota_reservations = {}
+# 已计次 job_id（幂等键，按插入序裁剪）：重复结算 / 写了但报错后的重放不重复累加
+_quota_committed = {}
+_QUOTA_COMMITTED_LIMIT = 1000
 # Supabase 侧条件更新（CAS）冲突时的重读次数
 _QUOTA_CAS_RETRIES = 5
+# 成功计次写库失败时的最大尝试次数与指数退避基数（秒）；耗尽则回填台账等重启归还
+_QUOTA_COMMIT_ATTEMPTS = 3
+_QUOTA_COMMIT_BACKOFF_SECONDS = 0.1
 # 预占台账：内存表是工作集，落盘文件才是重启后的唯一线索。
 # 少了它，进程重启会让所有在途任务「扣了不还」，而且没有任何恢复入口。
 # 路径跟随 LOCAL_DATA_DIR（本地存储 / 本地 DB 的同一约定），未设置时退回 data/；
@@ -336,16 +345,23 @@ class QuotaContentionError(RuntimeError):
     """
 
 
-def _load_quota_ledger():
-    """读预占台账；文件缺失或损坏按空表处理（不猜状态，宁可不重复归还）。"""
+def _read_quota_ledger_file():
+    """读台账原始 JSON；文件缺失或损坏按空表处理（不猜状态，宁可不重复归还）。"""
     try:
         if not _QUOTA_LEDGER_FILE.exists():
             return {}
         with open(_QUOTA_LEDGER_FILE, 'r', encoding='utf-8') as f:
-            entries = json.load(f)
+            data = json.load(f)
     except Exception as e:
         safe_log(f"[Quota] Failed to read reservation ledger: {e}")
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _load_quota_ledger():
+    """读预占台账；兼容旧版平铺格式 {job_id: user_id}。"""
+    raw = _read_quota_ledger_file()
+    entries = raw.get('reservations', raw)
     if not isinstance(entries, dict):
         return {}
     return {
@@ -353,6 +369,14 @@ def _load_quota_ledger():
         for job_id, user_id in entries.items()
         if isinstance(user_id, str) and user_id
     }
+
+
+def _load_quota_committed():
+    """读已计次 job_id 集合（幂等键）；旧格式无此字段按空集合。"""
+    entries = _read_quota_ledger_file().get('committed')
+    if not isinstance(entries, list):
+        return set()
+    return {str(job_id) for job_id in entries if isinstance(job_id, str) and job_id}
 
 
 def _write_quota_ledger(entries):
@@ -382,7 +406,21 @@ def _write_quota_ledger(entries):
 
 def _persist_reservations_locked():
     """把当前内存表整表写回台账；调用方必须已持有 `_QUOTA_LOCK`。"""
-    return _write_quota_ledger(dict(_quota_reservations))
+    return _write_quota_ledger({
+        'reservations': dict(_quota_reservations),
+        'committed': list(_quota_committed),
+    })
+
+
+def _mark_quota_committed(job_id):
+    """把 job_id 记入已计次集合并立刻落盘；重复调用幂等。"""
+    with _QUOTA_LOCK:
+        if job_id in _quota_committed:
+            return
+        _quota_committed[job_id] = None
+        while len(_quota_committed) > _QUOTA_COMMITTED_LIMIT:
+            _quota_committed.pop(next(iter(_quota_committed)))
+        _persist_reservations_locked()
 
 
 def _write_affected(result) -> int:
@@ -458,12 +496,67 @@ def _release_quota(client, user_id):
     return _cas_field_delta(client, user_id, 'remaining_tasks', 1)
 
 
-def _record_task_used(client, user_id):
-    """原子累加 total_tasks_used，返回累加后的值。"""
+def _record_task_used_raw(client, user_id):
+    """原子累加 total_tasks_used，返回累加后的值（不含 job_id 幂等包装）。"""
     atomic = getattr(client, 'record_task_used', None)
     if callable(atomic):
         return atomic(user_id)
     return _cas_field_delta(client, user_id, 'total_tasks_used', 1)
+
+
+def _record_task_used(client, user_id):
+    """原子累加 total_tasks_used，返回累加后的值。"""
+    return _record_task_used_raw(client, user_id)
+
+
+def _read_total_tasks_used(client, user_id):
+    """读用户当前已计次数；失败返回 None（调用方按不确定处理）。"""
+    try:
+        rows = client.table('users').select('total_tasks_used').eq('id', user_id).execute().data
+    except Exception:
+        return None
+    if not rows:
+        return None
+    value = rows[0].get('total_tasks_used')
+    return value if isinstance(value, int) else None
+
+
+class _IdempotentCommitClient:
+    """计次代理：写库成功立即记 job_id；重放命中幂等键不再累加。
+
+    写库异常/返回 None 时用写前基线读回，区分「没写进去」与「写了但响应丢失」。
+    """
+    def __init__(self, inner, job_id):
+        self._inner = inner
+        self._job_id = job_id
+
+    def record_task_used(self, user_id):
+        with _QUOTA_LOCK:
+            if self._job_id in _quota_committed:
+                return 1  # 已计次：幂等重放返回非 None 表示成功，不再写库
+        baseline = _read_total_tasks_used(self._inner, user_id)
+        if baseline is None:
+            baseline = _read_total_tasks_used(self._inner, user_id)
+        if baseline is None:
+            # 基线不可用就不写库：无法区分「没写」与「写了但响应丢失」，不冒险重试
+            safe_log(f"[Quota] Job {self._job_id}: baseline unavailable, skip write")
+            return None
+        try:
+            value = _record_task_used_raw(self._inner, user_id)
+        except Exception:
+            current = _read_total_tasks_used(self._inner, user_id)
+            if current is None or current <= baseline:
+                raise
+            _mark_quota_committed(self._job_id)
+            return current
+        if value is not None:
+            _mark_quota_committed(self._job_id)
+            return value
+        current = _read_total_tasks_used(self._inner, user_id)
+        if current is not None and current > baseline:
+            _mark_quota_committed(self._job_id)
+            return current
+        return None
 
 
 def _reserve_quota(job_id, user_info):
@@ -496,18 +589,50 @@ def _commit_quota(job_id):
     """任务成功：把预占转成已使用（total_tasks_used +1），此后不再归还。
 
     预占已被归还（停止/删除抢先）时返回 False，表示这次不再计费。
+    已计次按 job_id 幂等直接返回 True；写库成功后立即落台账，未计次时有限次
+    退避重试，耗尽后回填预占等重启恢复归还。
     """
     with _QUOTA_LOCK:
+        if job_id in _quota_committed:
+            return True
         user_id = _quota_reservations.pop(job_id, None)
         if user_id is None:
             return False
         _persist_reservations_locked()
-    try:
-        client = get_supabase_client(use_service_role=True)
-        return _record_task_used(client, user_id) is not None
-    except Exception as e:
-        safe_log(f"[Quota] Job {job_id}: failed to record usage: {e}")
-        return False
+
+    last_error = None
+    for attempt in range(_QUOTA_COMMIT_ATTEMPTS):
+        try:
+            commit_lock = _QUOTA_COMMIT_LOCKS[hash(user_id) % len(_QUOTA_COMMIT_LOCKS)]
+            with commit_lock:
+                client = get_supabase_client(use_service_role=True)
+                proxy = _IdempotentCommitClient(client, job_id)
+                if _record_task_used(proxy, user_id) is not None:
+                    _mark_quota_committed(job_id)
+                    return True
+            last_error = "record_task_used returned no row"
+        except Exception as e:
+            last_error = e
+        if attempt + 1 < _QUOTA_COMMIT_ATTEMPTS:
+            time.sleep(_QUOTA_COMMIT_BACKOFF_SECONDS * (2 ** attempt))
+
+    with _QUOTA_LOCK:
+        committed = job_id in _quota_committed
+    if committed:
+        safe_log(
+            f"[Quota] Job {job_id}: usage already recorded despite error, "
+            f"reservation not restored: {last_error}"
+        )
+        return True
+
+    safe_log(
+        f"[Quota] Job {job_id}: failed to record usage after "
+        f"{_QUOTA_COMMIT_ATTEMPTS} attempt(s), restoring reservation to ledger: {last_error}"
+    )
+    with _QUOTA_LOCK:
+        _quota_reservations[job_id] = user_id
+        _persist_reservations_locked()
+    return False
 
 
 def _refund_quota(job_id):
@@ -517,6 +642,8 @@ def _refund_quota(job_id):
     （只能等下次启动从台账补还）。
     """
     with _QUOTA_LOCK:
+        if job_id in _quota_committed:
+            return False  # 已计次不允许再归还，避免「既计次又归还」
         user_id = _quota_reservations.pop(job_id, None)
         if user_id is None:
             return False
@@ -538,9 +665,13 @@ def restore_quota_reservations():
     """启动恢复：归还上一进程遗留的预占，返回归还成功的条数。
 
     台账里的残留只可能属于在途任务——成功任务在终态已删除条目，失败/停止/删除
-    也已归还，因此残留项可无条件归还。归还后条目出表并落盘，避免重复归还。
+    也已归还，因此残留项可无条件归还。已计次 job_id 不归还，归还后出表落盘。
     """
     entries = _load_quota_ledger()
+    committed = _load_quota_committed()
+    with _QUOTA_LOCK:
+        _quota_committed.clear()
+        _quota_committed.update((job_id, None) for job_id in committed)
     if not entries:
         with _QUOTA_LOCK:
             _quota_reservations.clear()
@@ -551,6 +682,9 @@ def restore_quota_reservations():
     refunded = 0
     leftovers = {}
     for job_id, user_id in entries.items():
+        if job_id in committed:
+            safe_log(f"[Quota] Skip refund for already-committed job={job_id}")
+            continue
         try:
             client = get_supabase_client(use_service_role=True)
             if _release_quota(client, user_id) is None:
@@ -1465,8 +1599,14 @@ def process_pdf(job_id, pdf_path, language, user_id):
 
         # 终态已确定才把预占转成已使用：失败/停止/删除都已在上面归还，
         # 不会出现「扣了钱又没有结果」的窗口（审计 R7）。
-        _commit_quota(job_id)
-        safe_log(f"[Database] User tasks updated: {user_id}")
+        if _commit_quota(job_id):
+            safe_log(f"[Database] User tasks updated: {user_id}")
+        else:
+            # 可能已抢先归还或重试耗尽已回填台账；不在此额外归还，避免重复归还
+            safe_log(
+                f"[Quota] WARNING Job {job_id}: quota commit not completed "
+                "(already refunded or restored to ledger for restart refund)"
+            )
 
         safe_log(f"[Process] Job {job_id} completed: {total_skills} skills generated")
 
