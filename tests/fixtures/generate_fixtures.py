@@ -56,7 +56,7 @@ def build_normal_text_pdf_bytes():
     from reportlab.pdfgen import canvas
 
     buf = io.BytesIO()
-    c = canvas.Canvas(buf)
+    c = canvas.Canvas(buf, invariant=1)
     for n in (1, 2, 3):
         c.drawString(72, 760, f"Chapter {n}: Deterministic Heading")
         y = 730
@@ -73,20 +73,29 @@ def build_scanned_blank_pdf_bytes():
     from reportlab.pdfgen import canvas
 
     buf = io.BytesIO()
-    c = canvas.Canvas(buf)
+    c = canvas.Canvas(buf, invariant=1)
     for _ in range(3):
         c.showPage()
     c.save()
     return buf.getvalue()
 
 
+def _zip_info(name):
+    """固定时间戳与属性，保证同一份脚本每次生成的 ZIP 字节一致。"""
+    info = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_STORED
+    info.create_system = 3
+    info.extra = b""
+    return info
+
+
 def build_epub_bytes():
     """最小合法 EPUB 包（ZIP），用于 /api/upload 的 400 拒绝用例。"""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr(_zip_info("mimetype"), "application/epub+zip")
         zf.writestr(
-            "META-INF/container.xml",
+            _zip_info("META-INF/container.xml"),
             '<?xml version="1.0"?>\n'
             '<container version="1.0" '
             'xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
@@ -97,7 +106,7 @@ def build_epub_bytes():
             "</container>\n",
         )
         zf.writestr(
-            "OEBPS/content.opf",
+            _zip_info("OEBPS/content.opf"),
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">\n'
             '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
@@ -110,7 +119,7 @@ def build_epub_bytes():
             "</package>\n",
         )
         zf.writestr(
-            "OEBPS/chapter1.xhtml",
+            _zip_info("OEBPS/chapter1.xhtml"),
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<html xmlns="http://www.w3.org/1999/xhtml">\n'
             "<head><title>Chapter 1</title></head>\n"
