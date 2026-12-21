@@ -139,27 +139,42 @@ class BotoS3Backend:
                     safe_log(f"[S3Storage] delete failed key={mask_key(key)} error={type(e).__name__}")
         return report
     def delete_prefix(self, prefix: str) -> DeleteReport:
+        """ListObjectsV2 分页列出前缀下全部对象后逐个删除；失败项进 failed 报告。
+
+        先完整列举再删除：避免列举中途失败时删了一半、且分页游标不受删除影响；
+        不再依赖固定文件名清单（未配 endpoint 的旧路径见 s3_storage.S3Backend）。
+        """
         validate_prefix(prefix)
         report = DeleteReport(backend=self.backend)
         full_prefix = prefix + "/"
-        keys, token = [], None
-        try:
-            while True:
-                params = {"Bucket": self._bucket, "Prefix": full_prefix}
-                if token:
-                    params["ContinuationToken"] = token
+        keys, token, seen_tokens = [], None, set()
+        while True:
+            params = {"Bucket": self._bucket, "Prefix": full_prefix}
+            if token:
+                params["ContinuationToken"] = token
+            try:
                 payload = self.client.list_objects_v2(**params)
-                keys.extend(
-                    item["Key"] for item in payload.get("Contents") or []
-                    if isinstance(item.get("Key"), str) and item["Key"].startswith(full_prefix)
+            except Exception as e:
+                report.add_failure(prefix, f"{type(e).__name__}: {e}")
+                safe_log(
+                    f"[Storage][delete] backend=s3 op=list prefix={mask_key(prefix)} "
+                    f"error={type(e).__name__}"
                 )
-                token = payload.get("NextContinuationToken")
-                if not payload.get("IsTruncated") or not token:
-                    break
-        except Exception as e:
-            report.add_failure(prefix, f"{type(e).__name__}: {e}")
-            safe_log(f"[Storage][delete] backend=s3 op=list prefix={mask_key(prefix)} error={type(e).__name__}")
-            return report
+                return report
+            contents = payload.get("Contents") if isinstance(payload, dict) else []
+            keys.extend(
+                item["Key"] for item in (contents or [])
+                if isinstance(item, dict)
+                and isinstance(item.get("Key"), str)
+                and item["Key"].startswith(full_prefix)
+            )
+            next_token = payload.get("NextContinuationToken") if isinstance(payload, dict) else None
+            if not isinstance(payload, dict) or not payload.get("IsTruncated") or not next_token:
+                break
+            if next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+            token = next_token
         if keys:
             report.merge(self.delete(keys))
         return report
