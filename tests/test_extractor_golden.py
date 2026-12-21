@@ -22,6 +22,7 @@ import extractor_samples as samples  # noqa: E402
 from pdf_to_skills import (  # noqa: E402
     EXTRACT_REASON_GARBLED,
     EXTRACT_REASON_NO_TEXT,
+    EXTRACT_REASON_PARSE_ERROR,
     EXTRACT_REASON_UNSTRUCTURED,
     MIN_TEXT_LAYER_CHARS,
     PDF2SkillsPipeline,
@@ -67,6 +68,24 @@ def _write(tmp_path, name, data):
     path = tmp_path / name
     path.write_bytes(data)
     return path
+
+
+def _encrypted_pdf_bytes(password="fixture-password"):
+    """带打开密码的 PDF：固定密码 + invariant=1，保证每次生成字节一致。"""
+    import io
+
+    from reportlab.lib import pdfencrypt
+    from reportlab.pdfgen import canvas
+
+    buf = io.BytesIO()
+    encrypt = pdfencrypt.StandardEncryption(
+        password, canPrint=0, canModify=0, strength=40
+    )
+    c = canvas.Canvas(buf, invariant=1, encrypt=encrypt)
+    c.drawString(72, 760, "Chapter 1: Encrypted Heading")
+    c.showPage()
+    c.save()
+    return buf.getvalue()
 
 
 def _chaptered_pdf_bytes(chapter_count, body_lines):
@@ -203,15 +222,43 @@ def test_golden_cid_pdf_is_garbled(tmp_path):
     assert extractor.report.cleaned_quality.chars == 0
 
 
-def test_truncated_pdf_keeps_reason_unattributed(tmp_path):
-    """解析异常不做归因：reason 留空，让上层按 no_content 兜底而不是 no_text_layer。"""
+def test_truncated_pdf_reports_parse_error(tmp_path):
+    """截断 PDF 的解析异常必须归到 parse_error，且不泄漏原始异常文本。"""
     data = samples.normal_text_pdf_bytes()
     extractor = PDFExtractor(_write(tmp_path, "truncated.pdf", data[: len(data) // 2]))
     chapters = extractor.extract()
 
     assert chapters == []
+    assert extractor.report.reason == EXTRACT_REASON_PARSE_ERROR
     assert extractor.report.error, "截断文件应当在 report.error 留痕"
-    assert extractor.report.reason is None
+    assert "Unexpected EOF" not in extractor.report.error
+
+
+def test_non_pdf_input_reports_parse_error(tmp_path):
+    """非 PDF 输入（PDFSyntaxError）不能静默 0 章节，必须给出机器可读归因。"""
+    extractor = PDFExtractor(_write(tmp_path, "not_a.pdf", b"not a pdf at all"))
+    chapters = extractor.extract()
+
+    assert chapters == []
+    assert extractor.report.reason == EXTRACT_REASON_PARSE_ERROR
+    stage = extractor.report.as_dict()
+    assert stage["reason"] == EXTRACT_REASON_PARSE_ERROR
+    assert stage["error"]
+    assert "No /Root object" not in stage["error"], "原始异常文本不应进入结果"
+
+
+def test_encrypted_pdf_reports_parse_error(tmp_path):
+    """带打开密码的 PDF 必须归到 parse_error，error 只留异常类名。"""
+    extractor = PDFExtractor(_write(tmp_path, "encrypted.pdf", _encrypted_pdf_bytes()))
+    chapters = extractor.extract()
+
+    assert chapters == []
+    assert extractor.report.reason == EXTRACT_REASON_PARSE_ERROR
+    assert extractor.report.error == "PDFPasswordIncorrect"
+    stage = extractor.report.as_dict()
+    assert stage["reason"] == EXTRACT_REASON_PARSE_ERROR
+    assert stage["error"] == "PDFPasswordIncorrect"
+    assert "pdfminer" not in stage["error"], "不暴露异常模块/原始文本"
 
 
 def test_golden_report_serializes_into_stage(tmp_path):

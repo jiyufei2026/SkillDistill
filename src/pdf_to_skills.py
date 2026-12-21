@@ -30,6 +30,12 @@ import yaml
 
 # PDF processing
 import pdfplumber
+# pdfminer 解析异常（PDFSyntaxError / PSEOF / PDFEncryptionError 等）均继承自
+# PSException；单独收口，避免损坏或非 PDF 输入被宽泛 except 吞成无归因的 0 章节。
+from pdfminer.pdfparser import PDFSyntaxError
+from pdfminer.psparser import PSEOF, PSException
+
+PDF_PARSE_ERRORS = (PDFSyntaxError, PSEOF, PSException)
 
 # LLM integration
 from coze_coding_dev_sdk import LLMClient
@@ -338,10 +344,12 @@ SHORT_LINE_RUN_MAX = 5
 # 但必须计数留痕（report.dropped_short_chapters），不能像原来那样静默 pass。
 MIN_CHAPTER_KEEP_LINES = 10
 
-# extract 阶段 0 章节时的机器可读归因（app.py 的 reason 白名单只认这几个）
+# extract 阶段 0 章节时的机器可读归因（app.py 的 reason 白名单只认文本层三类；
+# parse_error 由上层按现有兜底口径映射，不新增对外 reason 取值）
 EXTRACT_REASON_NO_TEXT = 'no_text_layer'
 EXTRACT_REASON_GARBLED = 'garbled_text'
 EXTRACT_REASON_UNSTRUCTURED = 'unstructured_text'
+EXTRACT_REASON_PARSE_ERROR = 'parse_error'
 
 
 @dataclass(frozen=True)
@@ -519,8 +527,8 @@ class PDFExtractor:
     def _finalize(self, chapters: List[Chapter]) -> List[Chapter]:
         """0 章节时写入 reason 并输出指标；有章节则保持 reason 为空。
 
-        解析过程本身抛异常时（report.error 已置位）不做归因：把「文件打不开」
-        说成「疑似扫描版」会误导用户，这类留给上层按通用失败处理。
+        解析异常在 catch 点已写入 parse_error（report.error 同时置位），这里不再
+        按文本层质量归类：把「文件打不开」说成「疑似扫描版」会误导用户。
         """
         if chapters or self.report.error:
             return chapters
@@ -562,7 +570,8 @@ class PDFExtractor:
         4. Structure content into Chapter objects
 
         结果同时写入 ``self.report``；0 章节时 report.reason 给出归因
-        （no_text_layer / garbled_text / unstructured_text），供上层映射文案。
+        （no_text_layer / garbled_text / unstructured_text / parse_error），
+        供上层映射文案。
 
         Returns:
             List of Chapter objects
@@ -701,11 +710,16 @@ class PDFExtractor:
                 safe_log("[PDFExtractor] Only 1 chapter detected, splitting by page ranges")
                 structured_content = self._split_by_pages(pages_text)
 
+        except PDF_PARSE_ERRORS as e:
+            # 损坏/非 PDF 输入：保留机器可读归因；异常文本只进服务端日志，
+            # report.error 只记异常类名，避免原始文本泄漏到结果/用户侧。
+            safe_log(f"[PDFExtractor] Parse error: {type(e).__name__}: {e}")
+            structured_content = []
+            self.report.reason = EXTRACT_REASON_PARSE_ERROR
+            self.report.error = type(e).__name__
         except Exception as e:
-            safe_log(f"[PDFExtractor] Error: {e}")
-            import traceback
-            traceback.print_exc()
-            self.report.error = str(e)
+            safe_log(f"[PDFExtractor] Error: {type(e).__name__}: {e}")
+            self.report.error = type(e).__name__
 
         self.report.dropped_short_chapters = dropped_short_chapters
         if dropped_short_chapters:

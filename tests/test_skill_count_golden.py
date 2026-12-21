@@ -7,8 +7,8 @@ LLM 通过回放录制响应注入，不发真实请求；任何切章、密度�
 一旦改变最终技能数或技能来源章节，精确等值断言会立即变红。
 
 sample.epub 是合法 EPUB，但 PDFExtractor 只支持 PDF：这里断言它走的是
-「解析失败」路径（extract.error 非空、无 reason 归因、0 技能、不调 LLM），
-不把 0 技能当成 golden 成功基线。
+「解析失败」路径（extract.reason=parse_error、error 只留异常类名、0 技能、
+不调 LLM），不把 0 技能当成 golden 成功基线。
 """
 
 import json
@@ -21,7 +21,7 @@ sys.path.insert(0, str(TESTS_DIR / "stubs"))
 sys.path.insert(0, str(TESTS_DIR.parent / "src"))
 
 import pdf_to_skills  # noqa: E402
-from pdf_to_skills import PDF2SkillsPipeline  # noqa: E402
+from pdf_to_skills import EXTRACT_REASON_PARSE_ERROR, PDF2SkillsPipeline  # noqa: E402
 
 
 class _FakeResponse:
@@ -108,17 +108,14 @@ def test_golden_normal_pdf_skill_count_and_distribution(tmp_path, monkeypatch):
 
 
 def test_epub_reports_parse_error_without_skills_or_llm_calls(tmp_path, monkeypatch):
-    """EPUB 不是 golden 成功基线：必须落在解析失败路径。
-
-    已知缺口：PDFExtractor 的宽泛 except 吞掉 pdfplumber 的 PDFSyntaxError，
-    error 只有 pdfminer 原始异常文本，没有 EPUB/不支持 的机器可读 reason。
-    """
+    """EPUB 不是 golden 成功基线：必须落在可辨识的解析失败路径。"""
     results, client = _run_pipeline("sample.epub", tmp_path, monkeypatch)
     extract = results["stages"]["extract"]
 
     assert extract["chapters"] == 0
-    assert extract["error"] == "No /Root object! - Is this really a PDF?"
-    assert "reason" not in extract, "解析失败不应被归因成 no_text_layer 等文本层原因"
+    assert extract["reason"] == EXTRACT_REASON_PARSE_ERROR
+    assert extract["error"] == "PDFSyntaxError"
+    assert "No /Root object" not in extract["error"], "原始异常文本不应暴露"
     assert results["stages"]["density"] == {"analyzed": 0, "avg_density": 0}
     assert results["stages"]["fusion"] == {"groups": 0}
     assert results["stages"]["generation"] == {"skills": 0, "degraded": 0}
