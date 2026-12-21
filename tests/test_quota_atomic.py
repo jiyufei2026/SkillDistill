@@ -435,6 +435,45 @@ def test_commit_write_success_then_raise_does_not_double_count(
     assert _user_row(db_client, user["id"])["total_tasks_used"] == 1
 
 
+def test_commit_baseline_unavailable_rereads_before_write(
+    app_module, db_client, dev_login, monkeypatch
+):
+    """写前基线首读缺失：补读后再写，写成功抛错也不重复计次。"""
+    monkeypatch.setattr(app_module, "_QUOTA_COMMIT_BACKOFF_SECONDS", 0)
+    _token, user = dev_login()
+    job_id = f"quota-commit-no-baseline-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+
+    real_read = app_module._read_total_tasks_used
+    reads = {"n": 0}
+
+    def first_read_missing(client, user_id):
+        reads["n"] += 1
+        return None if reads["n"] == 1 else real_read(client, user_id)
+
+    real_raw = app_module._record_task_used_raw
+    calls = {"n": 0}
+
+    def write_then_raise(client, user_id):
+        calls["n"] += 1
+        if calls["n"] > app_module._QUOTA_COMMIT_ATTEMPTS + 1:
+            raise SystemExit("retry loop is unbounded")
+        result = real_raw(client, user_id)
+        if calls["n"] == 1:
+            raise RuntimeError("response lost after commit")
+        return result
+
+    monkeypatch.setattr(app_module, "_read_total_tasks_used", first_read_missing)
+    monkeypatch.setattr(app_module, "_record_task_used_raw", write_then_raise)
+
+    assert app_module._commit_quota(job_id) is True
+    assert reads["n"] >= 2, "首读缺失应补读基线"
+    row = _user_row(db_client, user["id"])
+    assert row["total_tasks_used"] == 1
+    assert row["remaining_tasks"] == 9
+    assert job_id in _committed_ledger(app_module)
+
+
 def test_commit_written_then_errors_never_refunds(
     app_module, db_client, dev_login, monkeypatch
 ):
