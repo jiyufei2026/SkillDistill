@@ -5,7 +5,7 @@ SkillDistill 最小冒烟测试（离线本地模式）
 前置条件：
   1. 服务已启动，且使用离线配置（DEV_MODE 默认已为 false，必须显式打开）：
        USE_LOCAL_DB=true USE_LOCAL_STORAGE=true LOCAL_DATA_DIR=<可写目录> DEV_MODE=true
-  2. 依赖已安装（requirements.txt，含 requests / reportlab）
+  2. 依赖已安装（requirements.txt，含 requests）
 
 运行：
   SMOKE_BASE_URL=http://127.0.0.1:5000 python3 tests/smoke_test.py
@@ -14,17 +14,17 @@ SkillDistill 最小冒烟测试（离线本地模式）
 每次运行使用随机手机号，避免任务配额耗尽，可在同一服务上重复执行。
 """
 
-import io
 import os
 import random
 import time
 import unittest
+from pathlib import Path
 
 import requests
-from reportlab.pdfgen import canvas
 
 BASE_URL = os.getenv("SMOKE_BASE_URL", "http://127.0.0.1:5000").rstrip("/")
 JOB_TIMEOUT = int(os.getenv("SMOKE_JOB_TIMEOUT", "180"))
+FIXTURE_PDF = Path(__file__).resolve().parent / "fixtures" / "normal_text_3page.pdf"
 
 
 def _random_phone() -> str:
@@ -33,23 +33,12 @@ def _random_phone() -> str:
 
 
 def _make_pdf_bytes() -> bytes:
-    """生成一个含真实章节结构的小 PDF，避免依赖外部样例文件。
+    """读取 3 页文字版夹具；夹具缺失直接失败，不现场生成回退。
 
     只有标题 + 一行正文的 PDF 会被章节检测丢弃，最终 0 技能判失败；
     冒烟用例要断言「转换成功」，样本必须能真正切出章节。
     """
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf)
-    c.drawString(72, 760, "Chapter 1: Smoke Test Chapter")
-    y = 730
-    for i in range(1, 19):
-        c.drawString(
-            72, y, f"Paragraph {i}: This paragraph exists only to exercise the upload pipeline."
-        )
-        y -= 16
-    c.showPage()
-    c.save()
-    return buf.getvalue()
+    return FIXTURE_PDF.read_bytes()
 
 
 class SmokeTest(unittest.TestCase):

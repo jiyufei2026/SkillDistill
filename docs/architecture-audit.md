@@ -42,7 +42,7 @@ app.py (1739 行, 16 路由)
 │   ├─ supabase_client.py (113 行)       按 USE_LOCAL_DB 返回 Supabase 或 SQLite 客户端
 │   ├─ local_db.py (165 行)              用 QueryBuilder 模拟 Supabase 链式 API
 │   └─ model.py (64 行)                  SQLAlchemy 模型（仅文档/建表参考）
-├── src/llm/local_llm.py (100 行)        OpenAI 兼容客户端，自带 3 次重试
+├── src/llm/local_llm.py (100 行)        OpenAI 兼容客户端（外层 3 次循环 × 每次 max_retries=2，最坏 9 次请求）
 └── templates/index.html (6868 行, 264KB) 原生 JS SPA，上传/轮询/预览逻辑各存在 2-3 份
 ```
 
@@ -208,12 +208,12 @@ GET /download/<job_id>                   app.py:862-919
 
 - 目标：先堵"未鉴权 + 令牌泄露 + 伪造管理员"三类洞。
 - 范围（每条独立提交、独立回滚）：
-  1. `/api/jobs` 加管理员鉴权 + 字段白名单（去掉 `token`、`user_id` 可选脱敏）；
+  1. `/api/jobs` 加登录鉴权 + 字段白名单，只返回当前用户自己的任务（不是管理员视图），响应字段限定为 `job_id/status/filename/progress/current_step/uploaded_at/total_skills/download_url`（不含 `token`/`user_id`/`phone`/`should_stop`）；
   2. `jobs` 不再保存 `token`（`process_pdf` 已不使用该参数）；
-  3. `dev_token_*` 仅在 `DEV_MODE` 下接受；管理员判定改为白名单用户 id，移除默认硬编码手机号；
+  3. `dev_token_*` 仅在 `DEV_MODE` 下接受；管理员判定改为 `ADMIN_PHONES` 环境变量中的完整手机号列表精确匹配（未配置则无管理员），移除默认硬编码手机号；
   4. `/download`、`/api/metadata`、`/api/skill`、`/api/local-download` 加"本人或管理员"校验；
   5. `send-code` 加冷却与单号码/单 IP 频控。
-- 验证：新增接口级测试（无 token → 401/403；他人 job → 403；`/api/jobs` 响应不含 `token`）；手工用两份 token 交叉访问。
+- 验证：新增接口级测试（未登录/无效 token → 401；他人 job → 403；`/api/jobs` 只返回本人任务且响应不含 `token`/`user_id`/`phone`）；手工用两份 token 交叉访问。
 - 回滚：按提交 revert；第 4 项若前端未带 token，需先确认前端所有调用都带 `Authorization`（当前 `index.html:4906/4963/5300` 的 `fetch` 部分未带头，**必须同批修改**）。
 
 ### 阶段 3：任务状态机与并发（3–4 天）
@@ -221,7 +221,7 @@ GET /download/<job_id>                   app.py:862-919
 - 目标：让 `jobs` 可被并发安全读写，终态不可逆。
 - 范围：抽出 `JobStore`（锁 + 状态迁移表 + 终态冻结）；`delete` 改为协作式取消（置标记 → 等线程退出 → 清文件）；`stop` 后禁止回写 `completed`；`/api/status` 错误信息脱敏；`process_pdf` 所有 `jobs[job_id]` 访问走 store。
 - 验证：并发测试（同时 5 上传 + 2 删除 + 轮询）；断言无异常日志、无 `KeyError`、状态不回退。
-- 回滚：保留旧实现于分支；`JobStore` 单点替换，回退只需换回字典访问层。
+- 回滚：仓库内没有保留旧实现（原 `jobs` 字典访问已在 #10 `5fbd486` 被 `JobStore` 整体替换，没有平行分支或开关），回滚只能按提交 `git revert <sha>`，不能靠换回字典访问层。
 
 ### 阶段 4：存储一致性（3 天）
 
@@ -240,7 +240,7 @@ GET /download/<job_id>                   app.py:862-919
 ### 阶段 6：解析与 LLM 质量（4–5 天）
 
 - 目标：让"失败"和"低质"可见，而不是伪装成成功。
-- 范围：EPUB 明确支持或明确 400 拒绝；乱码判定改为可解释指标并补扫描件检测（0 文本层 → 明确失败）；LLM 解析抽公共 `parse_json_block()`（去围栏、截断修复、schema 校验），解析失败一次即写 `degraded=true` 继续（解析层不重试，重试只在 `src/llm/local_llm.py` 的传输层做 3 次）；`Skill.to_markdown` 改用 YAML 序列化；去掉硬编码日期与模型名（走环境变量）。
+- 范围：EPUB 明确支持或明确 400 拒绝；乱码判定改为可解释指标并补扫描件检测（0 文本层 → 明确失败）；LLM 解析抽公共 `parse_json_block()`（去围栏、截断修复、schema 校验），解析失败一次即写 `degraded=true` 继续（解析层不重试；重试只在 `src/llm/local_llm.py` 的传输层：`LocalLLMClient.invoke()` 外层循环 `max_attempts=3`（L82-96），每次调用底层 `ChatOpenAI(max_retries=2)`（L50，1 次初始 + 2 次重试），最坏 3×3=9 次请求，本次不改该行为）；`Skill.to_markdown` 改用 YAML 序列化；去掉硬编码日期与模型名（走环境变量）。
 - 验证：golden 样例集对比（章节数、技能数、frontmatter 可被 YAML 解析、降级标记正确）。
 - 回滚：解析器与生成器均为纯函数级替换，按函数 revert。
 
@@ -256,6 +256,21 @@ GET /download/<job_id>                   app.py:862-919
   - [x] 下载 ZIP
   - [x] 上传途中重复触发应被在途守卫拒绝
 - 回滚：按 commit 回退，不设页面开关。收敛目标就是「一份实现」，新旧函数并存与这个目标天然冲突——并存期一旦开开关，两份实现都留活口，回退时也无法证明线上只跑了一份。精度要求：阶段 7 是多个 PR 合进来的，回退须按本阶段的合并提交列表逐个 revert（`git revert <sha1> <sha2> …`），只退最后一个会留下半套实现。
+- 阶段 7 相关合并提交清单（按 `git log --first-parent feature/local-storage` 核对）：
+
+  | PR | 提交 | 内容 | 回退归属 |
+  |----|------|------|----------|
+  | #40 | `91d742e` | 前端预览/卡片统一转义，事件改 data-* 委托（阶段 7 XSS） | 功能提交 |
+  | #45 | `d5df538` | 抽出 pollJob 单例（阶段7 轮询收敛 1/4） | 功能提交 |
+  | #50 | `745cdf5` | 首屏轮询迁移到 pollJob(silent)（阶段7 2/4） | 功能提交 |
+  | #52 | `35098fc` | 上传轮询迁移到 pollJob(notify)，轮询收敛完成（阶段7 3/4） | 功能提交 |
+  | #59 | `83baa6c` | 统一前端请求鉴权头（阶段7 4/4） | 功能提交 |
+  | #69 | `706f1c7` | 上传补在途单例守卫并新增契约测试（验收清单「在途守卫」） | 功能提交 |
+  | #70 | `d15311d` | 弹窗 helper 改 textContent，堵住上传/状态文案 XSS（验收记录） | 功能提交 |
+  | #74 | `1baa111` | 提示弹窗层级提到登录弹窗之上，登录时「验证码已发送」按钮可点 | 前端修复（PR 标题未标阶段 7） |
+  | #72 | `5d02a5c` | 阶段 7 收尾补验收记录与补丁代推入口 | 纯文档；其中 AGENTS.md 改动与阶段 7 无关，不要随功能一起 revert |
+
+  回退功能时按清单逐个 `git revert <sha>`（#40、#45、#50、#52、#59、#69、#70；#74 为登录弹窗层级修复，可视需要一并回退）；#72 仅文档，不参与功能回退。
 - 验收记录（2026-12-20，Playwright 驱动的真实 Chrome）：
   - 上述 5 条主路径 + 在途守卫全部通过；
   - 环境说明：当次没有真实 LLM Key，走离线降级（dummy Key + 不可达 endpoint），产物 `degraded=true`；阶段 7 验的是前端链路（上传、轮询、渲染、下载），降级产物不影响本阶段结论；
@@ -291,11 +306,11 @@ GET /download/<job_id>                   app.py:862-919
 ### 项 2：`/api/jobs` 收口 + 任务表不再存令牌（对应 R2、部分 R3/R8）
 
 - 涉及文件：`app.py:616-629`（写入）、`app.py:335-530`（`process_pdf` 不再需要 `token`）、`app.py:946-955`（读取）。
-- 预期改动：`jobs[job_id]` 删除 `token` 字段；`/api/jobs` 要求管理员身份并只返回白名单字段（`job_id/status/progress/filename/user_id/uploaded_at`）；保留 `thread` 过滤。
+- 预期改动：`jobs[job_id]` 删除 `token` 字段；`/api/jobs` 要求登录身份并只返回当前用户自己的任务（不做管理员视图），字段走白名单（`job_id/status/filename/progress/current_step/uploaded_at/total_skills/download_url`），不含 `token`/`user_id`/`phone`/`should_stop`。
 - 测试：`tests/test_jobs_endpoint.py`
-  - 无 token → 401；普通用户 → 403；管理员 → 200 且响应 JSON 中不含 `token`/`should_stop`；
+  - 无 token / 无效 token → 401；登录用户 → 200 且只能看到本人任务（他人任务不可见）；响应 JSON 中不含 `token`/`phone`/`user_id`/`should_stop`；
   - 上传后 `jobs[job_id]` 断言无 `token` 键。
-- 样例数据：`DEV_MODE=true` 下用固定码登录两个用户（其一为管理员号码）。
+- 样例数据：`DEV_MODE=true` 下用固定码登录两个用户；管理员身份由 `ADMIN_PHONES` 配置的完整手机号决定（未配置则无管理员）。
 - 回滚：单 commit revert；若前端有依赖 `/api/jobs` 的调试逻辑（当前仅内部使用），回退无副作用。
 
 ### 项 3：修掉 import 期 `NameError` 并把启动自检前置（对应 R6、R21）

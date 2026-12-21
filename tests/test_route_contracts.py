@@ -60,6 +60,8 @@ from pathlib import Path
 
 import pytest
 
+EPUB_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "sample.epub"
+
 
 # ---------------------------------------------------------------------------
 # 公共辅助
@@ -522,7 +524,7 @@ def test_upload_rejects_epub_without_side_effects(client, app_module, dev_login)
     resp = client.post(
         "/api/upload",
         headers=headers,
-        data={"file": (io.BytesIO(b"PK\x03\x04 fake epub payload"), "book.epub")},
+        data={"file": (io.BytesIO(EPUB_FIXTURE.read_bytes()), "book.epub")},
         content_type="multipart/form-data",
     )
 

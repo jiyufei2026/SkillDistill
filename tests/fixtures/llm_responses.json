@@ -1,0 +1,6 @@
+{
+  "note": "阶段 1 录制/伪造的 LLM 响应：离线固定值，非真实模型调用",
+  "density_batch": "{\"results\": [{\"index\": 0, \"density_score\": 88, \"key_concepts\": [\"定价锚点\", \"价值感知\"], \"trigger_scenarios\": [\"给新产品定价时\"]}]}",
+  "skill_generation": "{\"skill_id\": \"pricing-anchors\", \"name\": \"价格锚点\", \"description\": \"当需要为新产品定价时使用。\", \"use_when\": [\"给新产品定价时\"], \"core_principle\": \"价值先于价格。\", \"how_to_execute\": \"1. 找锚点\\n2. 定区间\", \"frameworks\": [], \"decision_rules\": [], \"mental_models\": [], \"common_pitfalls\": [\"只对比成本\"], \"examples\": [\"把高价套餐放最左\"]}",
+  "book_metadata": "{\"slug\": \"pricing-anchors\", \"description\": \"定价策略速查\", \"category\": \"marketing\", \"scenarios\": [\"给新产品定价时\"]}"
+}

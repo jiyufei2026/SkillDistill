@@ -1,6 +1,12 @@
-"""提取层测试用的最小 PDF 样例构造器（不落二进制，现场生成）。
+"""提取层测试样例：读取 tests/fixtures/ 落盘夹具，缺失时直接报错。
 
-三种字体对应三类文本层故障：
+夹具（随仓库提交）：
+- ``normal_text_3page.pdf``：3 页正常文字版；
+- ``scanned_blank_3page.pdf``：3 页空白扫描件；
+- ``sample.epub``：EPUB 拒绝用例。
+
+CID 乱码样例仍在下方内联构造；``tests/fixtures/generate_fixtures.py`` 可重新
+生成上述夹具，但读取层不做现场生成回退。三种字体对应三类文本层故障：
 - /F1：Type0 + Identity-H、无 ToUnicode → pdfminer 只能输出 ``(cid:NNNN)``；
 - /F2：Helvetica，正常可读文本；
 - /F3：Type0 + Identity-H + ToUnicode 指向 U+FFFD，模拟编码表损坏。
@@ -10,6 +16,19 @@
 """
 
 import io
+from pathlib import Path
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+
+def _read_fixture(name):
+    """读取落盘夹具；文件不存在直接抛错，不允许跳过或现场生成。"""
+    path = FIXTURES_DIR / name
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"缺少夹具文件: {path}（可用 tests/fixtures/generate_fixtures.py 重新生成）"
+        )
+    return path.read_bytes()
 
 # U+FFFD 的 ToUnicode 映射（让 /F3 的字形解码成替换字符）
 _TO_UNICODE_FFFD = b"""/CIDInit /ProcSet findresource begin
@@ -115,6 +134,21 @@ def identity_h_pdf_bytes():
         cid_run(b"4E00 4E8C 4E09 56DB 4E94", 720),
         cid_run(b"516D 4E03 516B 4E5D 5341", 720),
     ])
+
+
+def normal_text_pdf_bytes():
+    """读取 3 页文字版夹具，缺失时直接失败。"""
+    return _read_fixture("normal_text_3page.pdf")
+
+
+def scanned_blank_pdf_bytes():
+    """读取 3 页空白扫描件夹具，缺失时直接失败。"""
+    return _read_fixture("scanned_blank_3page.pdf")
+
+
+def epub_bytes():
+    """读取 EPUB 夹具，缺失时直接失败。"""
+    return _read_fixture("sample.epub")
 
 
 def partial_cid_book_pdf_bytes():
