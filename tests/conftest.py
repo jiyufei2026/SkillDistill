@@ -9,7 +9,6 @@
 """
 
 import importlib
-import io
 import os
 import random
 import sys
@@ -127,25 +126,16 @@ def dev_login(client, phone_factory):
 
 @pytest.fixture
 def small_pdf():
-    """生成一个含真实章节结构的最小 PDF，避免依赖外部样例文件。
+    """正常文字版 PDF：读取 tests/fixtures/ 夹具，缺失时回退现场生成。
 
-    每个章节必须有足够多的正文行：只有标题 + 一行正文的 PDF 会被章节检测
-    当成无效章节丢弃，产出 0 章节——那属于「空结果」样本，不能代表正常流程。
+    夹具为 3 页、每页 18 行正文；三章会被短章规则合并成 1 章，
+    能切出真实章节，代表正常上传流程。
     """
-    from reportlab.pdfgen import canvas
+    if str(TESTS_DIR) not in sys.path:
+        sys.path.insert(0, str(TESTS_DIR))
+    import extractor_samples
 
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf)
-    c.drawString(72, 760, "Chapter 1: Skeleton Test Chapter")
-    y = 730
-    for i in range(1, 19):
-        c.drawString(
-            72, y, f"Paragraph {i}: This sentence exists to exercise the upload pipeline."
-        )
-        y -= 16
-    c.showPage()
-    c.save()
-    return buf.getvalue()
+    return extractor_samples.normal_text_pdf_bytes()
 
 
 @pytest.fixture
