@@ -43,14 +43,16 @@ def _build_boto3_client():
     return boto3.client("s3", **kwargs)
 
 def _is_missing_error(error: Exception) -> bool:
+    """仅“对象不存在”为 True；403/5xx 与文本中的数字巧合一律不算 missing。"""
     response = getattr(error, "response", None)
-    if isinstance(response, dict):
-        code = str((response.get("Error") or {}).get("Code") or "")
+    if isinstance(response, dict) and response:
         status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
-        if status == 404 or code in ("404", "NoSuchKey", "NotFound"):
-            return True
-    text = f"{type(error).__name__}: {error}".lower()
-    return any(token in text for token in ("nosuchkey", "not found", "404"))
+        code = str((response.get("Error") or {}).get("Code") or "")
+        if status == 403 or (isinstance(status, int) and status >= 500):
+            return False
+        return status == 404 or code in ("404", "NoSuchKey", "NotFound")
+    # 非 botocore 结构化异常只认明确的缺失错误类型名，不做子串匹配
+    return type(error).__name__ in ("NoSuchKey", "NotFound")
 
 class BotoS3Backend:
     """`StoragePort` 的 boto3 实现；客户端可注入（离线测试用假 client，不触网）。"""
@@ -89,7 +91,11 @@ class BotoS3Backend:
             validate_key(key)
         except InvalidStorageKey:
             return False
-        head = getattr(self.client, "head_object", None)
+        try:
+            head = getattr(self.client, "head_object", None)
+        except Exception as e:
+            safe_log(f"[S3Storage] exists client failed key={mask_key(key)} error={type(e).__name__}")
+            return None
         if not callable(head):
             return None
         try:

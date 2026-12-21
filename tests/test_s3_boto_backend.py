@@ -15,14 +15,16 @@ from storage.s3_boto_backend import BotoS3Backend  # noqa: E402
 
 
 class _NotFound(Exception):
-    def __init__(self, code="404", status=404):
-        super().__init__(code)
-        self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+    def __init__(self, code="404", status=404, message=None):
+        super().__init__(message or code)
+        err = {"Code": code, **({"Message": message} if message else {})}
+        self.response = {"Error": err, "ResponseMetadata": {"HTTPStatusCode": status}}
 
 
 class FakeClient:
     def __init__(self, existing=(), head_error=None):
         self.existing, self.head_error, self.calls = set(existing), head_error, []
+        self.list_error = self.page_size = None
 
     def head_object(self, **kw):
         self.calls.append(("head_object", kw))
@@ -52,8 +54,18 @@ class FakeClient:
 
     def list_objects_v2(self, **kw):
         self.calls.append(("list_objects_v2", kw))
-        keys = sorted(k for k in self.existing if k.startswith(kw.get("Prefix", "")))
-        return {"Contents": [{"Key": k} for k in keys], "IsTruncated": False}
+        if self.list_error:
+            raise self.list_error
+        prefix = kw.get("Prefix", "")
+        keys = sorted(k for k in self.existing if k.startswith(prefix))
+        start = int(kw.get("ContinuationToken") or 0)
+        size = self.page_size or len(keys) or 1
+        page = keys[start:start + size]
+        truncated = start + size < len(keys)
+        result = {"Contents": [{"Key": k} for k in page], "IsTruncated": truncated}
+        if truncated:
+            result["NextContinuationToken"] = str(start + size)
+        return result
 
 
 def test_exists_three_states_and_invalid_key():
@@ -109,7 +121,8 @@ def test_invalid_prefix_rejected_without_client_calls(bad_prefix):
 
 def test_delete_counts_absent_and_delete_prefix_lists():
     client = FakeClient(existing={"skills/u1/j1/output.zip", "skills/u1/j1/metadata.json",
-                                  "skills/u2/j2/output.zip"})
+                                  "skills/u1/j1/index.md", "skills/u2/j2/output.zip"})
+    client.page_size = 1
     backend = BotoS3Backend(client=client, bucket="bucket")
     report = backend.delete(["skills/u1/j1/output.zip", "skills/u1/j1/absent.zip",
                              "skills/u1/j1/output.zip"])
@@ -119,10 +132,42 @@ def test_delete_counts_absent_and_delete_prefix_lists():
     assert not any(call == "delete_object" and kw["Key"].endswith("absent.zip") for call, kw in client.calls)
     client.calls.clear()
     report = backend.delete_prefix("skills/u1/j1")
-    assert report.deleted == 1 and report.failed == []
-    assert ("list_objects_v2", {"Bucket": "bucket", "Prefix": "skills/u1/j1/"}) in client.calls
+    assert report.deleted == 2 and report.failed == []
+    list_calls = [kw for call, kw in client.calls if call == "list_objects_v2"]
+    assert list_calls[0] == {"Bucket": "bucket", "Prefix": "skills/u1/j1/"}
+    assert list_calls[1]["ContinuationToken"] == "1"
     assert "skills/u1/j1/metadata.json" not in client.existing
+    assert "skills/u1/j1/index.md" not in client.existing
     assert "skills/u2/j2/output.zip" in client.existing
+
+
+def test_exists_403_5xx_and_text_404_are_unknown():
+    key = "skills/u1/j1/output.zip"
+    for err in (
+        _NotFound("AccessDenied", 403, "RequestId req-404-abc"),
+        _NotFound("InternalError", 502, "502 Bad Gateway: not found"),
+        RuntimeError("connect http://minio:4040/books failed"),
+    ):
+        assert BotoS3Backend(client=FakeClient(head_error=err), bucket="b").exists(key) is None
+
+
+def test_exists_returns_none_when_client_build_fails(monkeypatch):
+    import storage.s3_boto_backend as boto_mod
+
+    def boom():
+        raise ModuleNotFoundError("No module named 'boto3'")
+
+    monkeypatch.setattr(boto_mod, "_client_singleton", None)
+    monkeypatch.setattr(boto_mod, "_build_boto3_client", boom)
+    assert BotoS3Backend(bucket="bucket").exists("skills/u1/j1/output.zip") is None
+
+
+def test_delete_prefix_list_failure_is_reported():
+    client = FakeClient()
+    client.list_error = RuntimeError("AccessDenied")
+    report = BotoS3Backend(client=client, bucket="bucket").delete_prefix("skills/u1/j1")
+    assert report.deleted == 0 and report.failed == [("skills/u1/j1", "RuntimeError: AccessDenied")]
+    assert not any(call == "delete_object" for call, _ in client.calls)
 
 
 def test_bucket_required_when_env_missing(monkeypatch):
