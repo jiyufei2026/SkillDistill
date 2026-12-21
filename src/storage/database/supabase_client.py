@@ -65,6 +65,16 @@ def get_supabase_client(token: Optional[str] = None, use_service_role: bool = Fa
         use_service_role: If True, use service_role key to bypass RLS.
                          Only use this for backend operations that need full DB access.
     """
+    # Self-hosted PostgreSQL: DATABASE_URL wins; unset it to roll back to Supabase/SQLite.
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if database_url:
+        from storage.database.pg_client import PostgresSupabaseClient
+        return PostgresSupabaseClient(
+            token=token,
+            use_service_role=use_service_role,
+            dsn=database_url,
+        )
+
     # Local mode: return SQLite-backed client instead of real Supabase
     if _use_local_db():
         from storage.database.local_db import LocalSupabaseClient
