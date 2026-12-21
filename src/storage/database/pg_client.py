@@ -26,6 +26,15 @@ def _quote_ident(name: str) -> str:
     return f'"{name}"'
 
 
+def _adapt_params(params: list) -> list:
+    """psycopg does not adapt dict/list by default; wrap JSON values as Jsonb."""
+    if not any(isinstance(value, (dict, list)) for value in params):
+        return params
+    from psycopg.types.json import Jsonb
+
+    return [Jsonb(value) if isinstance(value, (dict, list)) else value for value in params]
+
+
 class _Result:
     """Mirrors PostgREST's .data / .count / .execute() result shape."""
 
@@ -66,7 +75,7 @@ class PostgresSupabaseClient:
         conn = self._get_conn()
         cur = conn.cursor()
         try:
-            cur.execute(sql, params)
+            cur.execute(sql, _adapt_params(params))
             rows = []
             if cur.description is not None:
                 cols = [desc[0] for desc in cur.description]
