@@ -7,15 +7,18 @@ from storage.database.pg_client import (  # noqa: E402
     DatabaseConnectionError, PostgresSupabaseClient)
 class FakeConn:
     """同时充当 connection 与 cursor，记录 (sql, params) 调用。"""
-    def __init__(self, columns=None, rows=(), rowcount=0):
+    def __init__(self, columns=None, rows=(), rowcount=0, error=None):
         self.columns, self.rows, self.rowcount = columns, list(rows), rowcount
-        self.log, self.commits = [], 0
+        self.log, self.commits, self.rollbacks = [], 0, 0
         self.description = [(c,) for c in columns] if columns else None
+        self.error = error
     def cursor(self): return self
-    def execute(self, sql, params): self.log.append((sql, list(params)))
+    def execute(self, sql, params):
+        if self.error is not None: raise self.error
+        self.log.append((sql, list(params)))
     def fetchall(self): return self.rows
     def commit(self): self.commits += 1
-    def rollback(self): pass
+    def rollback(self): self.rollbacks += 1
     def close(self): pass
 def _client(**kw):
     conn = FakeConn(**kw)
@@ -34,8 +37,10 @@ def test_select_eq_in_order_limit_parameterized():
     assert result.data == [{"id": 1}] and conn.commits == 1 and evil not in conn.log[0][0]
     client.table("users").select("*").in_("id", [evil, "b"]).execute()
     assert conn.log[-1] == ('SELECT * FROM "users" WHERE "id" IN (%s, %s)', [evil, "b"])
-    client.table("users").select("*").in_("id", []).execute()
-    assert conn.log[-1] == ('SELECT * FROM "users" WHERE FALSE', [])
+    with pytest.raises(ValueError): client.table("users").select("*").in_("id", [])
+    with pytest.raises(ValueError): client.table("users").update({"x": 1}).in_("id", [])
+    with pytest.raises(ValueError): client.table("users").delete().in_("id", [])
+    assert len(conn.log) == 2
 def test_insert_returns_row_and_execute_does_not_reinsert():
     client, conn = _client(columns=["id"], rows=[("u1",)], rowcount=1)
     result = client.table("users").insert({"id": "u1"})
@@ -77,6 +82,13 @@ def test_unsupported_calls_raise_explicitly():
     with pytest.raises(NotImplementedError): client.table("users").select("*").upsert({"id": 1})
     with pytest.raises(ValueError): client.table("users; DROP TABLE users").select("*")
     with pytest.raises(ValueError): client.table("users").eq("id = 1; --", "x")
+def test_execute_error_rolls_back_and_reraises():
+    err = RuntimeError("boom")
+    client, conn = _client(error=err)
+    with pytest.raises(RuntimeError, match="boom") as caught:
+        client.table("users").select("*").execute()
+    assert caught.value is err
+    assert conn.rollbacks == 1 and conn.commits == 0
 def test_connection_failure_raises_clear_exception():
     def boom():
         raise OSError("connection refused")

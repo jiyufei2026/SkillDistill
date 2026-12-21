@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Optional
 
 _TABLES = frozenset({"users", "user_skills"})
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 class DatabaseConnectionError(RuntimeError):
@@ -141,8 +141,10 @@ class QueryBuilder:
 
     def in_(self, column: str, values):
         col, vals = _quote_ident(column), list(values)
+        if not vals:
+            raise ValueError("in_() requires at least one value")
         marks = ", ".join(["%s"] * len(vals))
-        self._conditions.append((f"{col} IN ({marks})", vals) if vals else ("FALSE", []))
+        self._conditions.append((f"{col} IN ({marks})", vals))
         return self
 
     def order(self, column: str, desc: bool = False):
