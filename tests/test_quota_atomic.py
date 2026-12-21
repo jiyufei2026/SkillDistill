@@ -310,6 +310,76 @@ def test_commit_counts_usage_once(app_module, db_client, dev_login):
     assert row["total_tasks_used"] == 1
 
 
+def test_commit_retries_after_transient_failure_and_counts_once(
+    app_module, db_client, dev_login, monkeypatch
+):
+    """计次瞬时抛错：退避重试成功，最终恰好计次 1 次且台账清空。"""
+    monkeypatch.setattr(app_module, "_QUOTA_COMMIT_BACKOFF_SECONDS", 0)
+    _token, user = dev_login()
+    job_id = f"quota-commit-retry-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+
+    real_record = app_module._record_task_used
+    calls = {"n": 0}
+
+    def flaky_record(client, user_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient db blip")
+        return real_record(client, user_id)
+
+    monkeypatch.setattr(app_module, "_record_task_used", flaky_record)
+
+    assert app_module._commit_quota(job_id) is True
+    assert calls["n"] == 2, "应在首次失败后重试一次"
+    row = _user_row(db_client, user["id"])
+    assert row["total_tasks_used"] == 1
+    assert row["remaining_tasks"] == 9
+    assert app_module._quota_reservations.get(job_id) is None
+    assert _ledger(app_module) == {}
+
+    # 不会重复计次：再次结算 / 重启恢复都无效
+    assert app_module._commit_quota(job_id) is False
+    assert app_module.restore_quota_reservations() == 0
+    assert _user_row(db_client, user["id"])["total_tasks_used"] == 1
+
+
+def test_commit_exhausted_restores_ledger_for_restart_refund(
+    app_module, db_client, dev_login, monkeypatch
+):
+    """计次持续失败：不计次，条目回填内存表与台账，重启归还逻辑可接管。"""
+    monkeypatch.setattr(app_module, "_QUOTA_COMMIT_BACKOFF_SECONDS", 0)
+    _token, user = dev_login()
+    job_id = f"quota-commit-exhaust-{uuid.uuid4()}"
+    assert app_module._reserve_quota(job_id, user)[0] is True
+    assert _ledger(app_module).get(job_id) == user["id"]
+
+    calls = {"n": 0}
+
+    def always_fail(client, user_id):
+        calls["n"] += 1
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(app_module, "_record_task_used", always_fail)
+
+    assert app_module._commit_quota(job_id) is False
+    assert calls["n"] == app_module._QUOTA_COMMIT_ATTEMPTS, "应有有限次重试"
+    row = _user_row(db_client, user["id"])
+    assert row["total_tasks_used"] == 0
+    assert row["remaining_tasks"] == 9
+    assert app_module._quota_reservations.get(job_id) == user["id"]
+    assert _ledger(app_module).get(job_id) == user["id"], "台账必须仍持有该条目"
+
+    # 模拟进程重启：内存表清空，只剩磁盘台账，恢复逻辑能归还预占
+    with app_module._QUOTA_LOCK:
+        app_module._quota_reservations.clear()
+    assert app_module.restore_quota_reservations() == 1
+    row = _user_row(db_client, user["id"])
+    assert row["remaining_tasks"] == 10
+    assert row["total_tasks_used"] == 0
+    assert _ledger(app_module) == {}
+
+
 @pytest.fixture
 def slow_release(app_module, monkeypatch):
     """把归还写库放慢，把「终态已可见 / 归还未落库」的毫秒窗口放大到必然命中。

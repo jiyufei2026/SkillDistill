@@ -318,6 +318,9 @@ _QUOTA_LOCK = threading.Lock()
 _quota_reservations = {}
 # Supabase 侧条件更新（CAS）冲突时的重读次数
 _QUOTA_CAS_RETRIES = 5
+# 成功计次写库失败时的最大尝试次数与指数退避基数（秒）；耗尽则回填台账等重启归还
+_QUOTA_COMMIT_ATTEMPTS = 3
+_QUOTA_COMMIT_BACKOFF_SECONDS = 0.1
 # 预占台账：内存表是工作集，落盘文件才是重启后的唯一线索。
 # 少了它，进程重启会让所有在途任务「扣了不还」，而且没有任何恢复入口。
 # 路径跟随 LOCAL_DATA_DIR（本地存储 / 本地 DB 的同一约定），未设置时退回 data/；
@@ -496,18 +499,36 @@ def _commit_quota(job_id):
     """任务成功：把预占转成已使用（total_tasks_used +1），此后不再归还。
 
     预占已被归还（停止/删除抢先）时返回 False，表示这次不再计费。
+    计次写库失败时有限次退避重试；重试耗尽仍失败则把条目放回内存表并重新
+    落盘，保证「要么计次成功、要么台账仍持有该条目」，重启恢复可归还预占，
+    不会出现台账已删、计次却少 1 的漏计窗口。
     """
     with _QUOTA_LOCK:
         user_id = _quota_reservations.pop(job_id, None)
         if user_id is None:
             return False
         _persist_reservations_locked()
-    try:
-        client = get_supabase_client(use_service_role=True)
-        return _record_task_used(client, user_id) is not None
-    except Exception as e:
-        safe_log(f"[Quota] Job {job_id}: failed to record usage: {e}")
-        return False
+
+    last_error = None
+    for attempt in range(_QUOTA_COMMIT_ATTEMPTS):
+        try:
+            client = get_supabase_client(use_service_role=True)
+            if _record_task_used(client, user_id) is not None:
+                return True
+            last_error = "record_task_used returned no row"
+        except Exception as e:
+            last_error = e
+        if attempt + 1 < _QUOTA_COMMIT_ATTEMPTS:
+            time.sleep(_QUOTA_COMMIT_BACKOFF_SECONDS * (2 ** attempt))
+
+    safe_log(
+        f"[Quota] Job {job_id}: failed to record usage after "
+        f"{_QUOTA_COMMIT_ATTEMPTS} attempt(s), restoring reservation to ledger: {last_error}"
+    )
+    with _QUOTA_LOCK:
+        _quota_reservations[job_id] = user_id
+        _persist_reservations_locked()
+    return False
 
 
 def _refund_quota(job_id):
@@ -1465,8 +1486,16 @@ def process_pdf(job_id, pdf_path, language, user_id):
 
         # 终态已确定才把预占转成已使用：失败/停止/删除都已在上面归还，
         # 不会出现「扣了钱又没有结果」的窗口（审计 R7）。
-        _commit_quota(job_id)
-        safe_log(f"[Database] User tasks updated: {user_id}")
+        if _commit_quota(job_id):
+            safe_log(f"[Database] User tasks updated: {user_id}")
+        else:
+            # 可能是停止/删除抢先归还，也可能是计次重试耗尽已回填台账；
+            # 留下可观测告警，但不要在这里额外归还（条目可能仍在台账里，
+            # 重复归还会造成余额错账，重启恢复会接管）。
+            safe_log(
+                f"[Quota] WARNING Job {job_id}: quota commit not completed "
+                "(already refunded or restored to ledger for restart refund)"
+            )
 
         safe_log(f"[Process] Job {job_id} completed: {total_skills} skills generated")
 
