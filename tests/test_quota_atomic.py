@@ -548,6 +548,18 @@ def test_committed_order_survives_restart_and_trims_oldest(app_module, monkeypat
     ] == ["b", "c", "d"]
 
 
+def test_committed_duplicate_keeps_last_occurrence_position(app_module):
+    """台账里同一 job_id 重复出现：去重保留最后一次出现的位置，而不是首次。
+
+    `_mark_quota_committed` 对重复 job_id 幂等不刷新位置，但旧台账可能带重复项；
+    加载时按「最后一次出现」重排，裁剪顺序才与后续写入一致。变异成先出现优先时
+    结果会变成 ["a", "b", "c"]，本用例应红。
+    """
+    _seed_committed_ledger(app_module, ["a", "b", "a", "c", "b"])
+
+    assert app_module._load_quota_committed() == ["a", "c", "b"]
+
+
 def test_committed_ledger_over_limit_trimmed_on_load(app_module):
     """旧台账超过上限时加载阶段即裁剪，保留最后写入的 1000 条。"""
     limit = app_module._QUOTA_COMMITTED_LIMIT
