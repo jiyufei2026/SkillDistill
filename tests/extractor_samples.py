@@ -1,4 +1,4 @@
-"""提取层测试样例：优先读取 tests/fixtures/ 落盘夹具，缺失时现场生成回退。
+"""提取层测试样例：读取 tests/fixtures/ 落盘夹具，缺失时直接报错。
 
 夹具（随仓库提交）：
 - ``normal_text_3page.pdf``：3 页正常文字版；
@@ -6,7 +6,7 @@
 - ``sample.epub``：EPUB 拒绝用例。
 
 CID 乱码样例仍在下方内联构造；``tests/fixtures/generate_fixtures.py`` 可重新
-生成上述夹具，生成器同时保留为夹具缺失时的可选回退。三种字体对应三类文本层故障：
+生成上述夹具，但读取层不做现场生成回退。三种字体对应三类文本层故障：
 - /F1：Type0 + Identity-H、无 ToUnicode → pdfminer 只能输出 ``(cid:NNNN)``；
 - /F2：Helvetica，正常可读文本；
 - /F3：Type0 + Identity-H + ToUnicode 指向 U+FFFD，模拟编码表损坏。
@@ -16,16 +16,19 @@ CID 乱码样例仍在下方内联构造；``tests/fixtures/generate_fixtures.py
 """
 
 import io
-import zipfile
 from pathlib import Path
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
 def _read_fixture(name):
-    """读取落盘夹具；文件不存在返回 None，由调用方走生成回退。"""
+    """读取落盘夹具；文件不存在直接抛错，不允许跳过或现场生成。"""
     path = FIXTURES_DIR / name
-    return path.read_bytes() if path.is_file() else None
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"缺少夹具文件: {path}（可用 tests/fixtures/generate_fixtures.py 重新生成）"
+        )
+    return path.read_bytes()
 
 # U+FFFD 的 ToUnicode 映射（让 /F3 的字形解码成替换字符）
 _TO_UNICODE_FFFD = b"""/CIDInit /ProcSet findresource begin
@@ -133,88 +136,19 @@ def identity_h_pdf_bytes():
     ])
 
 
-def build_normal_text_pdf_bytes():
-    """正常文字版：3 页，各一条标准章节标题 + 18 行正文（三章会被合并成 1 章）。"""
-    from reportlab.pdfgen import canvas
-
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf)
-    for n in (1, 2, 3):
-        c.drawString(72, 760, f"Chapter {n}: Deterministic Heading")
-        y = 730
-        for i in range(1, 19):
-            c.drawString(72, y, f"Paragraph {i}: body text for the extraction baseline.")
-            y -= 16
-        c.showPage()
-    c.save()
-    return buf.getvalue()
-
-
 def normal_text_pdf_bytes():
-    """读取 3 页文字版夹具，缺失时回退现场生成。"""
-    return _read_fixture("normal_text_3page.pdf") or build_normal_text_pdf_bytes()
-
-
-def build_scanned_blank_pdf_bytes():
-    """扫描版最常见的形态：3 页空白，文本层一个字都没有。"""
-    from reportlab.pdfgen import canvas
-
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf)
-    for _ in range(3):
-        c.showPage()
-    c.save()
-    return buf.getvalue()
+    """读取 3 页文字版夹具，缺失时直接失败。"""
+    return _read_fixture("normal_text_3page.pdf")
 
 
 def scanned_blank_pdf_bytes():
-    """读取 3 页空白扫描件夹具，缺失时回退现场生成。"""
-    return _read_fixture("scanned_blank_3page.pdf") or build_scanned_blank_pdf_bytes()
-
-
-def build_epub_bytes():
-    """最小合法 EPUB 包（ZIP），用于 /api/upload 的 400 拒绝用例。"""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
-        zf.writestr(
-            "META-INF/container.xml",
-            '<?xml version="1.0"?>\n'
-            '<container version="1.0" '
-            'xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
-            "  <rootfiles>\n"
-            '    <rootfile full-path="OEBPS/content.opf" '
-            'media-type="application/oebps-package+xml"/>\n'
-            "  </rootfiles>\n"
-            "</container>\n",
-        )
-        zf.writestr(
-            "OEBPS/content.opf",
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">\n'
-            '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
-            "    <dc:title>Fixture EPUB</dc:title>\n"
-            "    <dc:language>en</dc:language>\n"
-            "  </metadata>\n"
-            '  <manifest><item id="c1" href="chapter1.xhtml" '
-            'media-type="application/xhtml+xml"/></manifest>\n'
-            '  <spine><itemref idref="c1"/></spine>\n'
-            "</package>\n",
-        )
-        zf.writestr(
-            "OEBPS/chapter1.xhtml",
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<html xmlns="http://www.w3.org/1999/xhtml">\n'
-            "<head><title>Chapter 1</title></head>\n"
-            "<body><h1>Chapter 1</h1><p>Fixture EPUB body text.</p></body>\n"
-            "</html>\n",
-        )
-    return buf.getvalue()
+    """读取 3 页空白扫描件夹具，缺失时直接失败。"""
+    return _read_fixture("scanned_blank_3page.pdf")
 
 
 def epub_bytes():
-    """读取 EPUB 夹具，缺失时回退现场生成。"""
-    return _read_fixture("sample.epub") or build_epub_bytes()
+    """读取 EPUB 夹具，缺失时直接失败。"""
+    return _read_fixture("sample.epub")
 
 
 def partial_cid_book_pdf_bytes():

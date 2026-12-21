@@ -2,7 +2,7 @@
 
 二进制夹具由 tests/fixtures/generate_fixtures.py 生成并随仓库提交；
 LLM 响应 JSON 为离线伪造/录制值，测试通过假 client 注入，不发真实请求。
-夹具尚未落盘时（单独运行本层）使用生成回退或跳过。
+夹具缺失时直接失败，不跳过、不现场生成。
 """
 
 import io
@@ -11,7 +11,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-import pytest
+import yaml
 
 TESTS_DIR = Path(__file__).resolve().parent
 FIXTURES_DIR = TESTS_DIR / "fixtures"
@@ -56,8 +56,6 @@ class _ReplayClient:
 
 
 def _load_llm_responses():
-    if not FIXTURES_DIR.exists():
-        pytest.skip("tests/fixtures 尚未落盘（由 PR2a 提供）")
     path = FIXTURES_DIR / "llm_responses.json"
     assert path.is_file(), f"缺少 LLM 响应夹具: {path}"
     return json.loads(path.read_text(encoding="utf-8"))
@@ -72,8 +70,6 @@ def _chapter():
 
 
 def test_fixture_files_exist():
-    if not FIXTURES_DIR.exists():
-        pytest.skip("tests/fixtures 尚未落盘（由 PR2a 提供）")
     missing = [name for name in FIXTURE_NAMES if not (FIXTURES_DIR / name).is_file()]
     assert not missing, f"缺少夹具: {missing}"
 
@@ -143,5 +139,14 @@ def test_recorded_metadata_response_drives_book_builder():
 
     files = builder.build([skill], [])
 
-    assert files["SKILL.md"].startswith("---\n")
-    assert "pricing-anchors" in files["SKILL.md"]
+    content = files["SKILL.md"]
+    assert content.startswith("---\n")
+    _, frontmatter_text, body = content.split("---\n", 2)
+    frontmatter = yaml.safe_load(frontmatter_text)
+    assert frontmatter["name"] == "pricing-anchors"
+    assert frontmatter["description"] == "定价策略速查"
+    assert frontmatter["metadata"]["category"] == "marketing"
+    when_section = body.split("## 什么时候用", 1)[1].split("## 核心框架索引", 1)[0]
+    scenarios = [line[2:] for line in when_section.splitlines() if line.startswith("- ")]
+    assert scenarios == ["给新产品定价时"]
+    assert builder.degradations == []

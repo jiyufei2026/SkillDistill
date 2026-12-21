@@ -126,7 +126,7 @@ def dev_login(client, phone_factory):
 
 @pytest.fixture
 def small_pdf():
-    """正常文字版 PDF：读取 tests/fixtures/ 夹具，缺失时回退现场生成。
+    """正常文字版 PDF：读取 tests/fixtures/ 夹具，缺失时直接失败。
 
     夹具为 3 页、每页 18 行正文；三章会被短章规则合并成 1 章，
     能切出真实章节，代表正常上传流程。
