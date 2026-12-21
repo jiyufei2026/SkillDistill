@@ -9,10 +9,12 @@ S3 / 本地对象存储后端（阶段 4 切片 3，见 docs/storage-consistency
   uploads/{user_id}/{job_id}/{filename}  - 原始上传文件
 
 下面的 6 个模块级函数是历史调用点的薄包装（app.py 与既有用例仍按函数名
-patch），内部统一转给 `get_storage()`；下一阶段可以整体删掉。
+patch），内部统一转给 `get_storage()`，本模块不再自行判断后端类型或直接
+调用 SDK；下一阶段可以整体删掉。
 
 `exists()` 的三态语义保持不变：None 表示后端无法判断存在性，调用方不得
-当成 missing（S3 无经过真实 bucket 验证的 head/list 能力，恒返回 None）。
+当成 missing。未配置 `S3_ENDPOINT_URL` 的旧 `S3Backend` 恒返回 None；配置后
+由 `BotoS3Backend` 用 head 给出 True / False / None。
 """
 
 import logging
@@ -21,8 +23,6 @@ import shutil
 import sys
 from pathlib import Path
 from typing import List, Optional, Sequence
-
-from coze_coding_dev_sdk.s3 import S3SyncStorage
 
 from storage.port import (
     BACKEND_LOCAL,
@@ -80,14 +80,20 @@ def _local_storage_root() -> Path:
     return local_storage_root()
 
 
-# Module-level singleton（S3 客户端）
-_storage_instance: Optional[S3SyncStorage] = None
+# Module-level singleton（旧 SDK 客户端；仅未配置 S3_ENDPOINT_URL 的旧路径使用）
+_storage_instance: Optional[object] = None
 
 
-def get_s3_storage() -> S3SyncStorage:
-    """Get or create the S3SyncStorage singleton instance."""
+def get_s3_storage():
+    """Get or create the legacy S3SyncStorage singleton instance.
+
+    延迟 import：模块本身不依赖 coze SDK，配置 `S3_ENDPOINT_URL` 走 boto3
+    后端时这条旧路径完全不会触发。
+    """
     global _storage_instance
     if _storage_instance is None:
+        from coze_coding_dev_sdk.s3 import S3SyncStorage
+
         _storage_instance = S3SyncStorage(
             endpoint_url=os.getenv("COZE_BUCKET_ENDPOINT_URL"),
             access_key="",
@@ -314,9 +320,11 @@ class S3Backend:
         return report
 
     def delete_prefix(self, prefix: str) -> DeleteReport:
-        """按前缀删除：能列举就列举；SDK 无 list 能力时退化为固定文件名。
+        """旧路径按前缀删除：能列举就列举；SDK 无 list 能力时退化为固定文件名。
 
-        退化模式**无法**清掉未知对象（例如将来新增的产物名），
+        与 boto3 后端（`S3_ENDPOINT_URL`，见 s3_boto_backend.py）的差异：那边用
+        ListObjectsV2 分页列出全部对象再删；这条旧路径没有经过验证的 list 能力，
+        只能按固定文件名退化，**无法**清掉未知对象（例如将来新增的产物名），
         PR 描述与日志都不得宣称“彻底清理”。
         """
         validate_prefix(prefix)
