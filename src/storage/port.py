@@ -204,14 +204,20 @@ def read_json(port: StoragePort, key: str) -> Optional[dict]:
 
 
 def get_storage() -> StoragePort:
-    """唯一工厂：按 `USE_LOCAL_STORAGE` 选择后端。
+    """唯一工厂：按 `USE_LOCAL_STORAGE` 与 `S3_ENDPOINT_URL` 选择后端。
 
-    延迟 import 避免 port 与 s3_storage 循环依赖；业务代码不得再自行判断环境变量。
+    `USE_LOCAL_STORAGE=true` 走本地；否则配置了 `S3_ENDPOINT_URL` 走 boto3 版
+    标准 S3 兼容后端，未配置维持原 `S3Backend`（清掉该环境变量即回滚）。
+    延迟 import 避免循环依赖；业务代码不得再自行判断环境变量。
     """
     from storage.s3_storage import LocalBackend, S3Backend
 
     if use_local_storage():
         return LocalBackend()
+    if (os.getenv("S3_ENDPOINT_URL") or "").strip():
+        from storage.s3_boto_backend import BotoS3Backend
+
+        return BotoS3Backend()
     return S3Backend()
 
 
