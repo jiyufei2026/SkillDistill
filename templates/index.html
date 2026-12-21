@@ -5426,22 +5426,6 @@
             return html;
         }
 
-        // Original markdown renderer (keep for code tab)
-        // LLM 产物 / 用户文件内容：必须先整体转义再套行内标记，
-        // 否则 `<img src=x onerror=...>` 会被 innerHTML 直接执行。
-        function renderMarkdown(text) {
-            return escapeHtml(text)
-                .replace(/^### (.*$)/gim, '<h3>$1</h3>')
-                .replace(/^## (.*$)/gim, '<h2>$1</h2>')
-                .replace(/^# (.*$)/gim, '<h1>$1</h1>')
-                .replace(/\*\*(.*)\*\*/gim, '<strong>$1</strong>')
-                .replace(/\*(.*)\*/gim, '<em>$1</em>')
-                .replace(/`([^`]+)`/gim, '<code>$1</code>')
-                .replace(/^- (.*$)/gim, '<li>$1</li>')
-                .replace(/^\d+\. (.*$)/gim, '<li>$1</li>')
-                .replace(/\n/gim, '<br>');
-        }
-
         // Switch skill tab
         function switchSkillTab(tab) {
             const codeTab = document.querySelector('.skill-tab');
