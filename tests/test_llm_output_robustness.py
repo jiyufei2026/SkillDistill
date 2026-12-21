@@ -23,6 +23,7 @@ sys.path.insert(0, str(TESTS_DIR.parent / "src"))
 
 from llm import config as llm_config  # noqa: E402
 from llm.json_output import parse_json_block, strip_code_fences  # noqa: E402
+import pdf_to_skills  # noqa: E402
 from pdf_to_skills import (  # noqa: E402
     BookSkillBuilder,
     Chapter,
@@ -353,10 +354,9 @@ class TestDegradationVisible:
         assert skill.degradation_reason == "llm_error:TimeoutError"
 
     def test_metadata_json_exposes_degraded(self, tmp_path):
-        pipeline = object.__new__(PDF2SkillsPipeline)
-        pipeline.output_dir = tmp_path
-        pipeline.pdf_path = Path("book.pdf")
-        pipeline.language = "zh"
+        pipeline = PDF2SkillsPipeline(
+            Path("book.pdf"), tmp_path, "zh", llm_client=_FakeClient("{}")
+        )
 
         pipeline._save_metadata(
             {
@@ -377,10 +377,9 @@ class TestDegradationVisible:
         assert "degraded" not in data["skills"][1]
 
     def test_metadata_json_clean_run_not_degraded(self, tmp_path):
-        pipeline = object.__new__(PDF2SkillsPipeline)
-        pipeline.output_dir = tmp_path
-        pipeline.pdf_path = Path("book.pdf")
-        pipeline.language = "zh"
+        pipeline = PDF2SkillsPipeline(
+            Path("book.pdf"), tmp_path, "zh", llm_client=_FakeClient("{}")
+        )
 
         pipeline._save_metadata({"skills": [_make_skill()]})
 
@@ -529,13 +528,9 @@ class TestDegradationConsistency:
     """B3/B4：SKILL.md 与 metadata.json 的降级原因、时间格式必须同口径。"""
 
     def _pipeline(self, tmp_path, client):
-        pipeline = object.__new__(PDF2SkillsPipeline)
-        pipeline.output_dir = tmp_path
-        pipeline.pdf_path = Path("book.pdf")
-        pipeline.language = "zh"
-        pipeline.book_title = "Book"
-        pipeline.llm_client = client
-        return pipeline
+        return PDF2SkillsPipeline(
+            Path("book.pdf"), tmp_path, "zh", book_title="Book", llm_client=client
+        )
 
     def test_save_results_keeps_same_degradation_reasons(self, tmp_path):
         metadata_json = json.dumps(
@@ -711,15 +706,37 @@ class TestSkillFieldsNormalized:
         )
         skill = StandardSkillGenerator(_FakeClient(payload)).generate([_chapter()])
 
-        pipeline = object.__new__(PDF2SkillsPipeline)
-        pipeline.output_dir = tmp_path
-        pipeline.pdf_path = Path("book.pdf")
-        pipeline.language = "zh"
-        pipeline.book_title = "Book"
-        pipeline.llm_client = _FakeClient(
-            json.dumps({"slug": "s", "description": "d", "category": "c"})
+        pipeline = PDF2SkillsPipeline(
+            Path("book.pdf"),
+            tmp_path,
+            "zh",
+            book_title="Book",
+            llm_client=_FakeClient(
+                json.dumps({"slug": "s", "description": "d", "category": "c"})
+            ),
         )
         # 旧行为：skill_id 带斜杠 → chapters/01-定价/策略.md → FileNotFoundError
         pipeline.save_results({"skills": [skill], "degradations": [], "stages": {}})
 
         assert (tmp_path / "chapters" / f"01-{skill.skill_id}.md").exists()
+
+
+# ---------------------------------------------------------------------------
+# 构造注入：测试直接传假 client，不再靠 object.__new__ 绕开初始化
+# ---------------------------------------------------------------------------
+
+def test_pipeline_accepts_injected_llm_client(tmp_path):
+    client = _FakeClient("{}")
+
+    pipeline = PDF2SkillsPipeline(Path("book.pdf"), tmp_path, "zh", llm_client=client)
+
+    assert pipeline.llm_client is client
+
+
+def test_pipeline_default_uses_get_llm_client(tmp_path, monkeypatch):
+    sentinel = object()
+    monkeypatch.setattr(pdf_to_skills, "_get_llm_client", lambda ctx: sentinel)
+
+    pipeline = PDF2SkillsPipeline(Path("book.pdf"), tmp_path, "zh")
+
+    assert pipeline.llm_client is sentinel
