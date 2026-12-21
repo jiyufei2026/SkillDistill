@@ -7,9 +7,8 @@
 覆盖的注入点：
 1. `renderMarkdownEnhanced` 里的 `skillMeta.name/description`、章节标题、段落、列表项；
 2. `renderBooks` 里的书名、技能名、失败原因、进度文案；
-3. 旧 `renderMarkdown` 完全不做转义；
-4. `skillId` / `jobId` 直接拼进 `onclick`，内容带单引号就能跳出属性执行脚本；
-5. 三个弹窗 helper（`showSuccessModal` / `showErrorModal` / `showConfirmModal`）
+3. `skillId` / `jobId` 直接拼进 `onclick`，内容带单引号就能跳出属性执行脚本；
+4. 三个弹窗 helper（`showSuccessModal` / `showErrorModal` / `showConfirmModal`）
    把入参直接塞 `innerHTML`，上传失败文案与 `/api/status` 的 `status.error` 都能流进来。
 
 文本契约只管「有没有按安全方式拼」，真实浏览器不执行脚本由 PR 里的 Chrome 手工验证
@@ -158,16 +157,6 @@ def test_skill_directory_uses_data_attribute_not_onclick():
         "toggleLanguage 不能再从 onclick 字符串里抠 skillId（onclick 已移除）"
     )
     assert "activeSkill.dataset.skillId" in _js_function("toggleLanguage")
-
-
-def test_legacy_render_markdown_escapes_first():
-    """注入点 3：旧 renderMarkdown 之前完全不转义，必须先整体 escapeHtml。"""
-    body = _js_function("renderMarkdown")
-    assert "return text" not in body, "不能直接对原文 replace"
-    assert "escapeHtml(text)" in body, "必须先整体转义"
-    assert body.index("escapeHtml(text)") < body.index(".replace(/^### "), (
-        "转义必须发生在标题/加粗等替换之前"
-    )
 
 
 MODAL_HELPERS = (

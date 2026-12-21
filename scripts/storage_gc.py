@@ -74,6 +74,7 @@ EXIT_OK = 0
 EXIT_FAILURES = 1
 EXIT_UNSUPPORTED_BACKEND = 2
 EXIT_DB_UNAVAILABLE = 3
+EXIT_LAYOUT_MISSING = 4
 
 
 def _db_job_ids() -> Set[str]:
@@ -302,8 +303,8 @@ def _resolve_targets(root: Path, entry: dict) -> Tuple[List[Tuple[str, str]], bo
     if len(parts) in (3, 4) and parts[0] in LAYOUT_PREFIXES:
         layout, masked_owner = parts[0], parts[1]
         if _path_kind(root / layout) == "absent":
-            # 布局目录整体不存在、清单里却有该布局条目：多半是布局目录指错。
-            # 删除语义不变（仍按「确定不存在」摘除条目），只告警便于发现配置错误。
+            # 仅 `--allow-missing-layout` 能走到这里：告警后沿用旧语义
+            # 按「确定不存在」摘除条目；默认已在体检阶段整轮拦停。
             print(f"[GC] layout_missing layout={layout} job={job_id}")
         dirs, unknown = _job_owner_dirs(root, layout, job_id, masked_owner)
         prefixes = [f"{layout}/{d.name}/{job_id}" for d in dirs]
@@ -319,6 +320,33 @@ def _resolve_targets(root: Path, entry: dict) -> Tuple[List[Tuple[str, str]], bo
         unresolved = unresolved or unknown
         targets.extend(("prefix", f"{layout}/{d.name}/{job_id}") for d in dirs)
     return targets, unresolved
+
+
+def _entry_layouts(entry: dict) -> List[str]:
+    """清单条目引用的布局键：3/4 段布局 target 取首段；兜底路径算两个布局。"""
+    parts = str(entry.get("target") or "").split("/")
+    if len(parts) in (3, 4) and parts[0] in LAYOUT_PREFIXES:
+        return [parts[0]]
+    return list(LAYOUT_PREFIXES)
+
+
+def _missing_layouts(root: Path, entries: List[dict]) -> List[Tuple[str, str]]:
+    """布局体检：返回 `[(layout, 触发条目 job_id)]`，只认 `_path_kind` 的 `absent`。
+
+    `unknown`（stat 失败，如自指软链/权限错误）不是「缺失」，不在这里拦停，
+    交给 `_job_owner_dirs` 走 `resolve_unavailable`。
+    """
+    missing: List[Tuple[str, str]] = []
+    seen: Set[str] = set()
+    for entry in entries:
+        job_id = str(entry.get("job_id"))
+        for layout in _entry_layouts(entry):
+            if layout in seen:
+                continue
+            if _path_kind(root / layout) == "absent":
+                seen.add(layout)
+                missing.append((layout, job_id))
+    return missing
 
 
 def _retry_entry(storage, root: Path, entry: dict) -> List[Tuple[str, str]]:
@@ -377,7 +405,7 @@ def _retry_count(entry: dict) -> int:
         return 0
 
 
-def _retry_failures(apply: bool, root: Path) -> int:
+def _retry_failures(apply: bool, root: Path, allow_missing_layout: bool = False) -> int:
     """重试失败清单：成功即移除，失败保留并累加 `retry_count`。"""
     # 与 app.py `_storage_failures_path` 同一路径
     path = local_storage_root(create=False).parent / FAILURES_FILE
@@ -389,6 +417,18 @@ def _retry_failures(apply: bool, root: Path) -> int:
             print(f"[GC] retry_candidate job={entry.get('job_id')} target={entry.get('target')}")
         print(f"[GC] dry-run retry_candidates={len(entries)} skipped_bad={len(bad)}")
         return EXIT_OK
+
+    if not allow_missing_layout:
+        # 真删前做布局体检：任一引用布局确定缺失就整轮拦停，不删对象、不动清单
+        missing = _missing_layouts(root, entries)
+        if missing:
+            for layout, job_id in missing:
+                print(f"[GC] layout_missing layout={layout} job={job_id}")
+            print(
+                f"[GC] layout_missing_abort layouts={','.join(l for l, _ in missing)} "
+                "hint=--allow-missing-layout"
+            )
+            return EXIT_LAYOUT_MISSING
 
     storage = get_storage()
     remaining: List[dict] = []
@@ -437,6 +477,10 @@ def _parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
         help="消费 storage_gc_failures.jsonl 并重试（仍需 --apply 才真删）",
     )
     parser.add_argument(
+        "--allow-missing-layout", action="store_true",
+        help="布局目录缺失时仅告警并继续（旧语义，默认整轮拦停退出 4）",
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=0,
@@ -477,7 +521,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # 因此直接跳过、不动清单。
             print(f"[GC] storage_root_missing path={root} retry_skipped")
             return EXIT_OK
-        return _retry_failures(apply, root)
+        return _retry_failures(apply, root, args.allow_missing_layout)
 
     if not root.is_dir():
         print(f"[GC] storage_root_missing path={root}")
