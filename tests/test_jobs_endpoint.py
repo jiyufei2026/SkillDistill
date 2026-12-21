@@ -24,7 +24,7 @@ def test_jobs_endpoint_requires_auth(client):
     assert resp.status_code == 401
 
 
-def test_jobs_endpoint_includes_uploaded_job(client, dev_login, small_pdf):
+def test_jobs_endpoint_includes_uploaded_job(client, app_module, dev_login, small_pdf):
     token, _user = dev_login()
     headers = {"Authorization": f"Bearer {token}"}
     resp = client.post(
@@ -37,6 +37,10 @@ def test_jobs_endpoint_includes_uploaded_job(client, dev_login, small_pdf):
     job_id = resp.get_json()["job_id"]
 
     try:
+        stored = app_module.job_store.get(job_id)
+        assert stored is not None, "上传后任务应已写入 job_store"
+        assert "token" not in stored, "jobs[job_id] 不得保存登录令牌"
+
         payload = client.get("/api/jobs", headers=headers).get_json()
         assert isinstance(payload, list)
         matched = [job for job in payload if job.get("filename", "").endswith("jobs-list.pdf")]
