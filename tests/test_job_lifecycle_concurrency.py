@@ -241,8 +241,20 @@ def test_delete_during_slow_persistence_leaves_no_ghost(
     headers = {"Authorization": f"Bearer {token}"}
     uploaded_keys = []
     storage_root = Path(os.environ["LOCAL_DATA_DIR"]) / "storage"
+    upload_started = threading.Event()
+
+    # 本用例只验证持久化阶段被删除，不验证离线 LLM 重试：让不可用模型立刻失败，
+    # 避免 3 次调用 × 内外层退避（约 20+ 秒）把进入持久化的时间拖到等待上限。
+    from llm.local_llm import LocalLLMClient
+
+    def fail_fast_invoke(self, *args, **kwargs):
+        raise ConnectionError("offline LLM disabled in lifecycle test")
+
+    monkeypatch.setattr(LocalLLMClient, "invoke", fail_fast_invoke)
 
     def slow_upload(user_id, job_id, output_dir):
+        # 进入 upload_job_outputs 即持久化开始的明确事件，替代轮询 progress 猜时间窗
+        upload_started.set()
         # 先把产物读进内存，模拟“上传已开始但尚未落地”
         zip_bytes = (output_dir / "skills_output.zip").read_bytes()
         metadata_bytes = (output_dir / "metadata.json").read_bytes()
@@ -273,17 +285,12 @@ def test_delete_during_slow_persistence_leaves_no_ghost(
     worker = app_module.job_store.get_thread(job_id)
     assert worker is not None
 
-    # 等线程进入 S3 阶段（progress=98 表示持久化开始）
-    deadline = time.time() + 30
-    progress = 0
-    while time.time() < deadline:
-        status = client.get(f"/api/status/{job_id}", headers=headers)
-        assert status.status_code == 200, status.get_data(as_text=True)
-        progress = status.get_json().get("progress", 0)
-        if progress >= 98:
-            break
-        time.sleep(0.05)
-    assert progress >= 98, f"worker 未进入持久化阶段: {progress}"
+    # 有界等待明确的持久化事件（progress=98 在调用 upload_job_outputs 前写入）
+    assert upload_started.wait(30), "worker 未进入持久化阶段（upload_job_outputs 未开始）"
+    status = client.get(f"/api/status/{job_id}", headers=headers)
+    assert status.status_code == 200, status.get_data(as_text=True)
+    progress = status.get_json().get("progress", 0)
+    assert progress >= 98, f"持久化已开始但进度未到 98: {progress}"
 
     resp = client.delete(f"/api/delete/{job_id}", headers=headers)
     assert resp.status_code == 200, resp.get_data(as_text=True)

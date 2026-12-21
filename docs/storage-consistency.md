@@ -304,7 +304,7 @@ uploads/{user_id}/{job_id}/{filename}
 - 成功即移除条目；失败保留并 `retry_count += 1`、写 `last_retry_at`；`retry_count` 被写坏成非数字时按 0 处理并记 `[GC] retry_count_invalid`，不中断整轮；坏行（JSON 解析失败、缺 `job_id`）跳过并原样保留。
 - **并发约束**：清单是「读-改-写」（临时文件 + `os.replace`，清单清空后删文件），不要与应用的删除高峰并发运行，否则期间新追加的失败行可能被覆盖。
 - **重试成功后 `user_skills` 行仍是 `stopped`**：重试只清对象、不动 DB 行；该行继续以 `stopped` 出现在 `/api/user/skills`，`/download` 仍返回 410。彻底清行需要另一条 DB 清理动作，本脚本不做。
-- **技术债（当前只告警）**：`target` 指向某个布局、而该布局目录整体不存在时（布局目录配错或数据目录换了路径），现在判「确定不存在」、摘除条目并返回成功，同时按清单记录各打一条 `[GC] layout_missing`——仅 `--apply` 生效，dry-run 不跑还原分支，看不到这条告警。这会把「指错了地方」当成「已经清干净」；是否改成拦停整轮（fail closed）留待后续评估，本切片不改删除语义。后续可考虑：按 layout 去重避免刷屏；`keys=N` 兜底路径补同样告警；`--retry-failures` 的 dry-run 也输出布局体检；`tests/test_storage_gc_failures.py` 里的 `os.geteuid()` 用 `getattr` 兜底，以便将来多平台。
+- **布局缺失默认拦停**：`--apply` 真删前做布局体检——从清单条目取引用的布局键（3/4 段 `target` 取首段；`keys=N` 兜底同时算 `skills` 与 `uploads`），用 `_path_kind()` 判定；任一引用布局为 `absent` 时整轮不删对象、不动清单，打印 `[GC] layout_missing` 与 `[GC] layout_missing_abort`，退出码 `4`（`EXIT_LAYOUT_MISSING`），避免把「布局目录配错/数据目录换了路径」当成「已清干净」。`unknown`（stat 失败，如自指软链、权限错误）不算缺失，仍走 `resolve_unavailable` 告警、不拦停。需要旧语义（告警后继续删、按「确定不存在」摘除条目）时显式加 `--allow-missing-layout`。dry-run 不跑还原分支，不做布局体检、行为不变。布局告警按 layout 去重，避免刷屏。
 
 ---
 

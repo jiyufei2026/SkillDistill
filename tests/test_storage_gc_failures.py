@@ -176,6 +176,7 @@ def test_retry_dry_run_then_idempotent_repeat(storage_gc, env, monkeypatch, caps
     owner = "user_+8613800138030_aa"
     live_id, gone_id = "job-live-1", "job-gone-2"
     _make_job_dir(root, "uploads", owner, live_id)
+    (root / "skills").mkdir(parents=True, exist_ok=True)   # 两布局都健在，不触发布局拦停
     _write(failures, [
         _entry(f"uploads/{owner}/{live_id}", live_id),
         _entry(f"skills/{owner}/{gone_id}", gone_id),   # 目录早已不在
@@ -235,14 +236,15 @@ def test_retry_keeps_entry_when_dir_unreadable(storage_gc, env, monkeypatch, cap
     assert job_dir.exists(), "读不到目录时不得删对象，也不得移除条目"
 
 
-def test_retry_warns_when_layout_dir_missing(storage_gc, env, monkeypatch, capsys):
-    """布局目录整体不存在时打 layout_missing 告警，删除语义不变（仍摘除条目）。"""
+def test_retry_aborts_when_layout_dir_missing(storage_gc, env, monkeypatch, capsys):
+    """布局目录整体不存在时整轮拦停：退出 4、backend 零调用、清单逐字节不变。"""
     root, failures = env
     owner, job_id = "user_+8613800138080_aa", "job-layout-1"
     _make_job_dir(root, "uploads", owner, "job-other-1")   # 只有 uploads 布局
     _write(failures, [_entry(f"skills/{owner}/{job_id}", job_id)])
     storage = _FakeStorage()
     monkeypatch.setattr(storage_gc, "get_storage", lambda: storage)
+    before = failures.read_bytes()
 
     # dry-run 不跑还原分支，看不到这条告警
     assert storage_gc.main(["--retry-failures"]) == storage_gc.EXIT_OK
@@ -251,9 +253,53 @@ def test_retry_warns_when_layout_dir_missing(storage_gc, env, monkeypatch, capsy
     code = storage_gc.main(["--retry-failures", "--apply"])
     out = capsys.readouterr().out
 
+    assert code == storage_gc.EXIT_LAYOUT_MISSING
+    assert "layout_missing layout=skills" in out
+    assert storage.prefix_calls == [] and storage.key_calls == []
+    assert failures.read_bytes() == before, "拦停时清单必须逐字节不变"
+
+
+def test_retry_aborts_round_when_one_layout_missing(storage_gc, env, monkeypatch, capsys):
+    """一布局健康一布局缺失：整轮拦停，健康布局的条目也不删（含 keys=N 兜底）。"""
+    root, failures = env
+    owner, live_id = "user_+8613800138085_aa", "job-live-1"
+    _make_job_dir(root, "uploads", owner, live_id)   # uploads 健康
+    _write(failures, [
+        _entry(f"uploads/{owner}/{live_id}", live_id),
+        # keys=N 兜底没有布局段，视为同时引用 skills + uploads
+        _entry("keys=2", "job-bulk-1", op="delete"),
+    ])
+    storage = _FakeStorage()
+    monkeypatch.setattr(storage_gc, "get_storage", lambda: storage)
+    before = failures.read_bytes()
+
+    code = storage_gc.main(["--retry-failures", "--apply"])
+    out = capsys.readouterr().out
+
+    assert code == storage_gc.EXIT_LAYOUT_MISSING
+    assert "layout_missing layout=skills" in out
+    assert storage.prefix_calls == [] and storage.key_calls == []
+    assert failures.read_bytes() == before
+    assert (root / "uploads" / owner / live_id).is_dir(), "健康布局的目录也不能删"
+
+
+def test_retry_allow_missing_layout_restores_legacy_semantics(
+    storage_gc, env, monkeypatch, capsys
+):
+    """显式 --allow-missing-layout 才回到旧语义：告警后继续删、照常摘除条目。"""
+    root, failures = env
+    owner, job_id = "user_+8613800138086_aa", "job-layout-2"
+    _make_job_dir(root, "uploads", owner, "job-other-1")
+    _write(failures, [_entry(f"skills/{owner}/{job_id}", job_id)])
+    storage = _FakeStorage()
+    monkeypatch.setattr(storage_gc, "get_storage", lambda: storage)
+
+    code = storage_gc.main(["--retry-failures", "--apply", "--allow-missing-layout"])
+    out = capsys.readouterr().out
+
     assert code == storage_gc.EXIT_OK
     assert "layout_missing layout=skills" in out
-    assert "cleaned=1" in out, "本切片不改删除语义：仍按「确定不存在」清理"
+    assert "cleaned=1" in out
     assert storage.prefix_calls == [] and storage.key_calls == []
     assert not failures.exists()
 
@@ -292,6 +338,7 @@ def test_retry_no_warning_when_layout_unstatable(storage_gc, env, monkeypatch, c
     out = capsys.readouterr().out
 
     assert code == storage_gc.EXIT_FAILURES
+    assert code != storage_gc.EXIT_LAYOUT_MISSING, "unknown 不得按 absent 拦停整轮"
     assert "resolve_unavailable" in out
     assert "layout_missing" not in out
     assert storage.prefix_calls == [] and storage.key_calls == []
