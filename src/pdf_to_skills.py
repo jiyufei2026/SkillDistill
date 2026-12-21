@@ -1813,7 +1813,8 @@ class PDF2SkillsPipeline:
         batch_size: int = 5,
         max_workers: int = 3,
         progress_callback=None,
-        book_title: str = None
+        book_title: str = None,
+        llm_client=None
     ):
         """
         Initialize pipeline.
@@ -1826,6 +1827,7 @@ class PDF2SkillsPipeline:
             max_workers: Maximum number of concurrent workers
             progress_callback: Optional callback function(progress, step) to update progress
             book_title: Optional book title (overrides pdf_path.stem)
+            llm_client: Optional LLM client override (defaults to _get_llm_client)
         """
         self.pdf_path = Path(pdf_path)
         self.output_dir = Path(output_dir)
@@ -1836,12 +1838,15 @@ class PDF2SkillsPipeline:
         self.book_title = book_title
 
         # Initialize LLM client
-        ctx = Context(
-            run_id=str(uuid.uuid4()),
-            space_id=os.getenv('COZE_PROJECT_SPACE_ID', ''),
-            project_id=os.getenv('COZE_PROJECT_ID', '')
-        )
-        self.llm_client = _get_llm_client(ctx)
+        if llm_client is not None:
+            self.llm_client = llm_client
+        else:
+            ctx = Context(
+                run_id=str(uuid.uuid4()),
+                space_id=os.getenv('COZE_PROJECT_SPACE_ID', ''),
+                project_id=os.getenv('COZE_PROJECT_ID', '')
+            )
+            self.llm_client = _get_llm_client(ctx)
 
     def run(self) -> Dict:
         """
