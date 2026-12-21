@@ -1,10 +1,12 @@
 """提取层 golden 样例与失败归因（阶段 6 后半 / 审计 R15）。
 
-样例全部现场生成、不往仓库塞二进制，单份 < 10KB：
-- normal / no-text / headings-only / messy：reportlab 绘制（见下方 _*_pdf 构造函数）；
-- six-chapter / short-line / tiny-chapter：reportlab 绘制，锁章节数与正文不丢；
-- CID 乱码：tests/extractor_samples.py 的手写最小 PDF（Type0 + Identity-H 无
-  ToUnicode），pdfminer 只能输出 ``(cid:NNNN)``。
+核心样例读取 tests/fixtures/ 落盘夹具，夹具缺失时直接失败，不跳过、不现场生成：
+- normal：3 页文字版 PDF（tests/fixtures/normal_text_3page.pdf）；
+- no-text：3 页空白扫描件（tests/fixtures/scanned_blank_3page.pdf）；
+- headings-only / messy / six-chapter / short-line / tiny-chapter：仍由下方
+  reportlab 构造函数现场生成，锁章节数与正文不丢；
+- CID 乱码：保持 tests/extractor_samples.py 内联手写最小 PDF（Type0 +
+  Identity-H 无 ToUnicode），pdfminer 只能输出 ``(cid:NNNN)``，未单独落盘夹具。
 
 每个用例同时锁住「章节数」与「0 章节时的 reason」，形成回归基线。
 """
@@ -40,26 +42,6 @@ def _canvas_pdf(pages):
         c.showPage()
     c.save()
     return buf.getvalue()
-
-
-def _normal_pdf_bytes():
-    """正常文字版：2 页，各一条标准章节标题 + 18 行正文（两章会被合并成 1 章）。"""
-    def make(n):
-        def draw(c):
-            c.drawString(72, 760, f"Chapter {n}: Deterministic Heading")
-            y = 730
-            for i in range(1, 19):
-                c.drawString(72, y, f"Paragraph {i}: body text for the extraction baseline.")
-                y -= 16
-
-        return draw
-
-    return _canvas_pdf([make(n) for n in (1, 2)])
-
-
-def _no_text_pdf_bytes():
-    """扫描版最常见的形态：3 页空白，文本层一个字都没有。"""
-    return _canvas_pdf([lambda c: None] * 3)
 
 
 def _headings_only_pdf_bytes():
@@ -118,13 +100,13 @@ def _short_line_body_pdf_bytes():
 
 
 def test_golden_normal_text_pdf(tmp_path):
-    extractor = PDFExtractor(_write(tmp_path, "normal.pdf", _normal_pdf_bytes()))
+    extractor = PDFExtractor(_write(tmp_path, "normal.pdf", samples.normal_text_pdf_bytes()))
     chapters = extractor.extract()
 
-    assert len(chapters) == 1, "两章各 18 行，18 < 20 会被短章规则并入前一章，这是既有基线"
+    assert len(chapters) == 1, "三章各 18 行，18 < 20 会被短章规则并入前一章，这是既有基线"
     assert extractor.report.reason is None
     assert extractor.report.garbled is False
-    assert extractor.report.pages_with_text == 2
+    assert extractor.report.pages_with_text == 3
     assert extractor.report.quality.cid_ratio == 0.0
     assert extractor.report.dropped_short_chapters == 0
 
@@ -160,7 +142,7 @@ def test_golden_short_line_body_is_kept(tmp_path):
 
 
 def test_golden_scanned_pdf_is_no_text_layer(tmp_path):
-    extractor = PDFExtractor(_write(tmp_path, "scanned.pdf", _no_text_pdf_bytes()))
+    extractor = PDFExtractor(_write(tmp_path, "scanned.pdf", samples.scanned_blank_pdf_bytes()))
     chapters = extractor.extract()
 
     assert chapters == []
@@ -223,7 +205,7 @@ def test_golden_cid_pdf_is_garbled(tmp_path):
 
 def test_truncated_pdf_keeps_reason_unattributed(tmp_path):
     """解析异常不做归因：reason 留空，让上层按 no_content 兜底而不是 no_text_layer。"""
-    data = _normal_pdf_bytes()
+    data = samples.normal_text_pdf_bytes()
     extractor = PDFExtractor(_write(tmp_path, "truncated.pdf", data[: len(data) // 2]))
     chapters = extractor.extract()
 
@@ -234,7 +216,7 @@ def test_truncated_pdf_keeps_reason_unattributed(tmp_path):
 
 def test_golden_report_serializes_into_stage(tmp_path):
     """指标要能进 results['stages']['extract']，否则上层只有章节数可看。"""
-    extractor = PDFExtractor(_write(tmp_path, "scanned.pdf", _no_text_pdf_bytes()))
+    extractor = PDFExtractor(_write(tmp_path, "scanned.pdf", samples.scanned_blank_pdf_bytes()))
     extractor.extract()
     stage = extractor.report.as_dict()
 
@@ -249,7 +231,7 @@ def test_pipeline_stage_carries_quality_and_reason(tmp_path, monkeypatch):
     import pdf_to_skills
 
     monkeypatch.setattr(pdf_to_skills, "_get_llm_client", lambda ctx: object())
-    pdf_path = _write(tmp_path, "scanned.pdf", _no_text_pdf_bytes())
+    pdf_path = _write(tmp_path, "scanned.pdf", samples.scanned_blank_pdf_bytes())
 
     pipeline = PDF2SkillsPipeline(pdf_path, tmp_path / "out", "zh")
     results = pipeline.run()
