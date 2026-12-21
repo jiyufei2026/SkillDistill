@@ -70,6 +70,24 @@ def _write(tmp_path, name, data):
     return path
 
 
+def _encrypted_pdf_bytes(password="fixture-password"):
+    """带打开密码的 PDF：固定密码 + invariant=1，保证每次生成字节一致。"""
+    import io
+
+    from reportlab.lib import pdfencrypt
+    from reportlab.pdfgen import canvas
+
+    buf = io.BytesIO()
+    encrypt = pdfencrypt.StandardEncryption(
+        password, canPrint=0, canModify=0, strength=40
+    )
+    c = canvas.Canvas(buf, invariant=1, encrypt=encrypt)
+    c.drawString(72, 760, "Chapter 1: Encrypted Heading")
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
 def _chaptered_pdf_bytes(chapter_count, body_lines):
     """chapter_count 章 × body_lines 行正文的标准书（每章一页，标题全规范）。"""
     def make(n):
@@ -227,6 +245,20 @@ def test_non_pdf_input_reports_parse_error(tmp_path):
     assert stage["reason"] == EXTRACT_REASON_PARSE_ERROR
     assert stage["error"]
     assert "No /Root object" not in stage["error"], "原始异常文本不应进入结果"
+
+
+def test_encrypted_pdf_reports_parse_error(tmp_path):
+    """带打开密码的 PDF 必须归到 parse_error，error 只留异常类名。"""
+    extractor = PDFExtractor(_write(tmp_path, "encrypted.pdf", _encrypted_pdf_bytes()))
+    chapters = extractor.extract()
+
+    assert chapters == []
+    assert extractor.report.reason == EXTRACT_REASON_PARSE_ERROR
+    assert extractor.report.error == "PDFPasswordIncorrect"
+    stage = extractor.report.as_dict()
+    assert stage["reason"] == EXTRACT_REASON_PARSE_ERROR
+    assert stage["error"] == "PDFPasswordIncorrect"
+    assert "pdfminer" not in stage["error"], "不暴露异常模块/原始文本"
 
 
 def test_golden_report_serializes_into_stage(tmp_path):
