@@ -516,6 +516,84 @@ def test_commit_written_then_errors_never_refunds(
     assert row["total_tasks_used"] == 1
 
 
+def _seed_committed_ledger(app_module, entries):
+    """直接写一份含 committed 的台账，模拟上一进程留下的磁盘状态。"""
+    app_module._QUOTA_LEDGER_FILE.write_text(
+        json.dumps({"reservations": {}, "committed": entries}),
+        encoding="utf-8",
+    )
+
+
+def test_committed_order_survives_restart_and_trims_oldest(app_module, monkeypatch):
+    """重启加载保留落盘顺序；超限裁剪与写入时一致，丢最旧、留最新。"""
+    monkeypatch.setattr(app_module, "_QUOTA_COMMITTED_LIMIT", 3)
+    _seed_committed_ledger(app_module, ["old", "a", "b", "c"])
+
+    assert app_module._load_quota_committed() == ["a", "b", "c"]
+
+    # 模拟重启：内存清空，从台账恢复
+    with app_module._QUOTA_LOCK:
+        app_module._quota_committed.clear()
+    assert app_module.restore_quota_reservations() == 0
+    assert list(app_module._quota_committed) == ["a", "b", "c"]
+    assert json.loads(app_module._QUOTA_LEDGER_FILE.read_text(encoding="utf-8"))[
+        "committed"
+    ] == ["a", "b", "c"]
+
+    # 恢复后再写入：仍按最旧优先裁剪，顺序不乱
+    app_module._mark_quota_committed("d")
+    assert list(app_module._quota_committed) == ["b", "c", "d"]
+    assert json.loads(app_module._QUOTA_LEDGER_FILE.read_text(encoding="utf-8"))[
+        "committed"
+    ] == ["b", "c", "d"]
+
+
+def test_committed_ledger_over_limit_trimmed_on_load(app_module):
+    """旧台账超过上限时加载阶段即裁剪，保留最后写入的 1000 条。"""
+    limit = app_module._QUOTA_COMMITTED_LIMIT
+    entries = [f"job-{i:04d}" for i in range(limit + 5)]
+    _seed_committed_ledger(app_module, entries)
+
+    assert app_module._load_quota_committed() == entries[-limit:]
+
+    with app_module._QUOTA_LOCK:
+        app_module._quota_committed.clear()
+    assert app_module.restore_quota_reservations() == 0
+    assert len(app_module._quota_committed) == limit
+    assert list(app_module._quota_committed) == entries[-limit:]
+    assert json.loads(app_module._QUOTA_LEDGER_FILE.read_text(encoding="utf-8"))[
+        "committed"
+    ] == entries[-limit:]
+
+
+def test_committed_idempotency_survives_restart(app_module, db_client, dev_login):
+    """重启加载后已计次仍幂等不重复写库；未计次 job 仍会写库。"""
+    _token, user = dev_login()
+    done_job = f"quota-restart-idem-{uuid.uuid4()}"
+    assert app_module._reserve_quota(done_job, user)[0] is True
+    assert app_module._commit_quota(done_job) is True
+    assert _user_row(db_client, user["id"])["total_tasks_used"] == 1
+
+    # 模拟重启：内存清空，只剩磁盘台账
+    with app_module._QUOTA_LOCK:
+        app_module._quota_reservations.clear()
+        app_module._quota_committed.clear()
+    assert app_module.restore_quota_reservations() == 0
+    assert done_job in app_module._quota_committed
+
+    assert app_module._commit_quota(done_job) is True
+    assert app_module._refund_quota(done_job) is False
+    assert _user_row(db_client, user["id"])["total_tasks_used"] == 1
+
+    fresh_job = f"quota-restart-fresh-{uuid.uuid4()}"
+    assert app_module._reserve_quota(fresh_job, user)[0] is True
+    assert app_module._commit_quota(fresh_job) is True
+    row = _user_row(db_client, user["id"])
+    assert row["total_tasks_used"] == 2
+    assert row["remaining_tasks"] == 8
+    assert fresh_job in app_module._quota_committed
+
+
 @pytest.fixture
 def slow_release(app_module, monkeypatch):
     """把归还写库放慢，把「终态已可见 / 归还未落库」的毫秒窗口放大到必然命中。
