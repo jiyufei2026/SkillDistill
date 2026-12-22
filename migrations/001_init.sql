@@ -42,7 +42,6 @@ CREATE TABLE IF NOT EXISTS user_skills (
     zip_storage_key           TEXT,
     metadata_storage_key      TEXT,
     original_file_storage_key TEXT,
-    storage_state             TEXT,
     created_at                TIMESTAMPTZ  NOT NULL DEFAULT now(),
     updated_at                TIMESTAMPTZ
 );
@@ -56,7 +55,6 @@ ALTER TABLE user_skills ADD COLUMN IF NOT EXISTS status VARCHAR(50) NOT NULL DEF
 ALTER TABLE user_skills ADD COLUMN IF NOT EXISTS zip_storage_key TEXT;
 ALTER TABLE user_skills ADD COLUMN IF NOT EXISTS metadata_storage_key TEXT;
 ALTER TABLE user_skills ADD COLUMN IF NOT EXISTS original_file_storage_key TEXT;
-ALTER TABLE user_skills ADD COLUMN IF NOT EXISTS storage_state TEXT;
 ALTER TABLE user_skills ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 ALTER TABLE user_skills ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
 

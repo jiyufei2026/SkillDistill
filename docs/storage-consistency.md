@@ -135,7 +135,7 @@ uploads/{user_id}/{job_id}/{filename}
 ### 2.4 本阶段不引入的
 
 - 不做 S3 key 布局迁移（历史对象保持可读）。
-- **不新增 `user_skills.storage_state` 列（该列未实现，属未来设计）**。当前口径是**下载时运行时推断**：`/download` 按 §3.1 的固定顺序逐层探测（DB `zip_storage_key` → 推导 key → 热文件），命中哪一层只写日志、不入库；`storage_state=local_only` 这类持久化标记现在既没有列也没有读写代码，不要在接口文档或运维口径里当成已有契约。将来实现需要 schema 迁移：Supabase 侧要 migration 脚本，`local_db.py:68` 的 `create_all` 不会给已存在的表加列，只改建表语句对存量库无效，会破坏“一轮完成”的前提。失败可观测性暂由日志 + 失败清单承担（§5.3）。
+- **不新增 `user_skills.storage_state` 列（方案已放弃，列定义与 `ADD COLUMN` 已从 `migrations/001_init.sql` 删除）**。本迁移没有执行 `DROP COLUMN`，此前已建出该列的存量库仍保留该列，只是不再有读写代码。下载走运行时推断（数据库 key → S3 → 本地 → 404），命中层级只记日志，不落状态位；`storage_state` 方案已放弃。`/download` 按 §3.1 的固定顺序逐层探测（DB `zip_storage_key` → 推导 key → 热文件），命中哪一层只写日志、不入库；`storage_state=local_only` 这类持久化标记新建库没有该列、存量库仅残留空列，且没有任何读写代码，不要在接口文档或运维口径里当成已有契约。失败可观测性暂由日志 + 失败清单承担（§5.3）。
 - 不做双写（S3 + 本地同时写）：当前 `USE_LOCAL_STORAGE` 是二选一，双写会放大一致性问题。
 
 ---
@@ -473,6 +473,6 @@ uploads/{user_id}/{job_id}/{filename}
 - `app.py` 拆分与路由分层：阶段 8。
 - 前端 `download_url` 处理、鉴权头注入：阶段 7。
 - S3 ↔ 本地迁移工具、key 布局升级、历史对象搬迁。
-- `user_skills.storage_state` 列与 Supabase 迁移（未实现，属未来设计；当前口径是运行时推断，见 §2.4）。
+- `user_skills.storage_state` 列（方案已放弃，列已从迁移删除；当前口径是运行时推断，见 §2.4）。
 - EPUB 解析、LLM 解析质量、`/api/featured-skills` 的 `select` 字段修复（S12 虽在存储域，但属“读修复”范畴，建议单独一个 `fix:` 小 PR，避免与结构改造混在一起）。
 - 全量 S3 GC（需先确认 SDK list/head 能力）。

@@ -226,7 +226,7 @@ GET /download/<job_id>                   app.py:862-919
 ### 阶段 4：存储一致性（3 天）
 
 - 目标：下载永远有确定的回退顺序，本地模式不再动态注册路由。
-- 范围：定义 `StoragePort`（`put/get_url/delete/read_json`）；下载链改为 `DB key → S3 → 本地 → 404` 并记录命中层级；本地模式统一走静态 `/api/local-download/<path>`；S3 失败时在 `user_skills` 标记 `storage_state=local_only`（**状态：未实现，属未来设计**——表里没有该列，也没有任何读写代码；当前口径是下载时运行时推断，命中层级只写日志不落库，落地需要 Supabase schema 迁移，详见 `docs/storage-consistency.md` §2.4）。
+- 范围：定义 `StoragePort`（`put/get_url/delete/read_json`）；下载链改为 `DB key → S3 → 本地 → 404` 并记录命中层级；本地模式统一走静态 `/api/local-download/<path>`；S3 失败时在 `user_skills` 标记 `storage_state=local_only`（**状态：方案已放弃**——该列已从 `migrations/001_init.sql` 删除，当前口径是下载时运行时推断，命中层级只写日志不落库，详见 `docs/storage-consistency.md` §2.4）。
 - 验证：三组用例（S3 正常 / S3 失败 / `/tmp` 被清）下载均成功或给出明确可诊断错误。
 - 回滚：`StoragePort` 默认实现即旧逻辑，切开关即回退。
 
