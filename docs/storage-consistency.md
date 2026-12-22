@@ -135,7 +135,7 @@ uploads/{user_id}/{job_id}/{filename}
 ### 2.4 本阶段不引入的
 
 - 不做 S3 key 布局迁移（历史对象保持可读）。
-- **不新增 `user_skills.storage_state` 列（方案已放弃，列定义与 `ADD COLUMN` 已从 `migrations/001_init.sql` 删除）**。本次没有执行 `DROP COLUMN`，此前已建出该列的存量库仍保留该列，只是不再有读写代码。下载走运行时推断（数据库 key → S3 → 本地 → 404），命中层级只记日志，不落状态位；`storage_state` 方案已放弃。`/download` 按 §3.1 的固定顺序逐层探测（DB `zip_storage_key` → 推导 key → 热文件），命中哪一层只写日志、不入库；`storage_state=local_only` 这类持久化标记既没有列也没有读写代码，不要在接口文档或运维口径里当成已有契约。失败可观测性暂由日志 + 失败清单承担（§5.3）。
+- **不新增 `user_skills.storage_state` 列（方案已放弃，列定义与 `ADD COLUMN` 已从 `migrations/001_init.sql` 删除）**。本迁移没有执行 `DROP COLUMN`，此前已建出该列的存量库仍保留该列，只是不再有读写代码。下载走运行时推断（数据库 key → S3 → 本地 → 404），命中层级只记日志，不落状态位；`storage_state` 方案已放弃。`/download` 按 §3.1 的固定顺序逐层探测（DB `zip_storage_key` → 推导 key → 热文件），命中哪一层只写日志、不入库；`storage_state=local_only` 这类持久化标记新建库没有该列、存量库仅残留空列，且没有任何读写代码，不要在接口文档或运维口径里当成已有契约。失败可观测性暂由日志 + 失败清单承担（§5.3）。
 - 不做双写（S3 + 本地同时写）：当前 `USE_LOCAL_STORAGE` 是二选一，双写会放大一致性问题。
 
 ---
